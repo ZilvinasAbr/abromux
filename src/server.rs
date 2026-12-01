@@ -1151,7 +1151,12 @@ impl AbroMux {
                 // to the server at once, whether or not the window draws.
                 let follow = p["from"].as_str().is_some_and(|f| f != "app");
                 if follow {
-                    self.follow_model(&events, window, cx);
+                    // Another machine's server: what's on it has no host
+                    // there, and is on that machine here.
+                    let on = str_param(p, "link")
+                        .filter(|l| *l != "local")
+                        .map(String::from);
+                    self.follow_model(&events, on.as_deref(), window, cx);
                 }
                 if let Some(l) = link {
                     l.apply_replica(&events);
@@ -4220,6 +4225,7 @@ impl AbroMux {
     pub(crate) fn follow_model(
         &mut self,
         events: &[abromux_model::Stamped],
+        on: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4270,7 +4276,7 @@ impl AbroMux {
                 }
                 Event::Selected { id: None } => {}
                 Event::Workspace { index, workspace } => {
-                    self.follow_workspace(*index, workspace, window, cx)
+                    self.follow_workspace(*index, workspace, on, window, cx)
                 }
             }
         }
@@ -4302,17 +4308,21 @@ impl AbroMux {
         &mut self,
         index: usize,
         m: &abromux_model::Workspace,
+        on: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A client may name a server (`docker`) or give its address; the
-        // views take the address, as the handlers do.
-        let address = |h: &Option<String>| {
-            h.as_deref().and_then(|h| match crate::servers::resolve(h) {
+        // views take the address, as the handlers do. No host, from another
+        // machine's server (`on`): that machine.
+        let on = on.map(String::from);
+        let address = move |h: &Option<String>| match h.as_deref() {
+            Some(h) => match crate::servers::resolve(h) {
                 Ok(a) => a,
                 // Not one it knows: the terminal says why it can't connect.
                 Err(_) => Some(h.to_string()),
-            })
+            },
+            None => on.clone(),
         };
         let host = address(&m.host);
         let mut fresh = None;
