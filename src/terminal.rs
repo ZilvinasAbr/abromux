@@ -191,6 +191,9 @@ pub struct TerminalView {
     pub attached: bool,
     /// Closed or left for the next launch: its reader's end isn't an exit.
     frozen: bool,
+    /// Leaving out the program's images while its tab can't be seen
+    /// (`skip_frames`).
+    frame_skip: Option<crate::frame_skip::FrameSkip>,
     focus: FocusHandle,
     /// Shared with the paint that draws it, so a paint doesn't copy it.
     frame: Rc<Frame>,
@@ -378,6 +381,7 @@ impl TerminalView {
             attached: opened.attached,
             feed,
             frozen: false,
+            frame_skip: None,
             focus,
             frame: Rc::default(),
             dirty: true,
@@ -485,6 +489,64 @@ impl TerminalView {
         app.downcast_mut()
     }
 
+    /// The tab's app as its concrete type, to read.
+    pub fn app_ref<A: TerminalApp>(&self) -> Option<&A> {
+        let app: &dyn Any = self.app.as_deref()?;
+        app.downcast_ref()
+    }
+
+    /// Whether the program's images are being left out ([`skip_frames`](Self::skip_frames)).
+    pub fn skips_frames(&self) -> bool {
+        self.frame_skip.is_some()
+    }
+
+    /// Leave out the program's Kitty images while `skip` (its tab isn't
+    /// drawn), so taking them in doesn't hold up the app; see
+    /// `crate::frame_skip`. Once they're let in again, a program that sent
+    /// some meanwhile is asked for its screen again: the terminal is a row
+    /// shorter for a moment, which terminal-browser redraws the page for.
+    pub fn skip_frames(&mut self, skip: bool, cx: &mut Context<Self>) {
+        if skip == self.frame_skip.is_some() {
+            return;
+        }
+        if skip {
+            self.frame_skip = Some(Default::default());
+            return;
+        }
+        let Some(f) = self.frame_skip.take() else {
+            return;
+        };
+        let dropped = f.dropped;
+        let held = f.finish();
+        if !held.is_empty() {
+            self.process(&held, cx);
+        }
+        let (cols, rows) = self.grid;
+        if dropped == 0 || rows < 2 {
+            return;
+        }
+        self.pty.resize(self.pty_size(cols, rows - 1));
+        cx.spawn(async move |this, cx| {
+            Timer::after(std::time::Duration::from_millis(150)).await;
+            let _ = this.update(cx, |t, _| {
+                let (cols, rows) = t.grid;
+                t.pty.resize(t.pty_size(cols, rows));
+            });
+        })
+        .detach();
+    }
+
+    /// The PTY size for a grid of `cols` × `rows` cells, in pixels too.
+    fn pty_size(&self, cols: u16, rows: u16) -> PtySize {
+        let (cw, ch) = self.cell_px;
+        PtySize {
+            rows,
+            cols,
+            pixel_width: cols * cw as u16,
+            pixel_height: rows * ch as u16,
+        }
+    }
+
     /// The app changed how the tab should look.
     pub fn app_changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(TerminalEvent::TitleChanged);
@@ -541,6 +603,10 @@ impl TerminalView {
         self.pending_paste = None;
         self.find.open = false;
         self.find.count = (0, None);
+        // What the old program left half-sent isn't the new one's.
+        if self.frame_skip.is_some() {
+            self.frame_skip = Some(Default::default());
+        }
         self.osc99 = Default::default();
         self.commands = Commands::default();
         let was = self.program.shown();
@@ -555,6 +621,14 @@ impl TerminalView {
     }
 
     fn process(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let kept;
+        let bytes = match &mut self.frame_skip {
+            Some(f) => {
+                kept = f.filter(bytes);
+                &kept[..]
+            }
+            None => bytes,
+        };
         let mut kitty = vec![];
         let was = self.program.shown();
         let mut status_changed = false;
@@ -1033,12 +1107,7 @@ impl TerminalView {
         self.grid = (cols, rows);
         self.cell_px = (cw, ch);
         self.term.resize(cols, rows, cw, ch);
-        self.pty.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: cols * cw as u16,
-            pixel_height: rows * ch as u16,
-        });
+        self.pty.resize(self.pty_size(cols, rows));
         // A program with in-band size reports (mode 2048) gets its report
         // now, not when it next prints.
         let reply = self.term.take_pty_response();

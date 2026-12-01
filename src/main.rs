@@ -17,6 +17,7 @@ mod editor;
 mod events;
 mod find_bar;
 mod forward;
+mod frame_skip;
 mod gitlab;
 mod icon;
 mod ipc;
@@ -561,6 +562,20 @@ impl AbroMux {
                     }
                 });
                 if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Also while the window isn't drawing (behind others, minimized),
+        // which is when render doesn't run it.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_secs(1)).await;
+                if this
+                    .update(cx, |this, cx| this.sync_frame_skipping(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -2785,6 +2800,31 @@ impl AbroMux {
         }
     }
 
+    /// terminal-browser tabs that aren't on screen (another workspace, a
+    /// tab behind another in its pane, a pane hidden by a zoomed one, or a
+    /// pinned tab closed with ⌘W) leave out the frames their page sends,
+    /// which would only load the main thread; see `crate::frame_skip`.
+    fn sync_frame_skipping(&self, cx: &mut App) {
+        for (wi, ws) in self.workspaces.iter().enumerate() {
+            let in_panes = ws.panes().flat_map(|p| {
+                let pane_shown = wi == self.active && ws.shows(p.id);
+                p.tabs
+                    .iter()
+                    .enumerate()
+                    .map(move |(ti, s)| (s, pane_shown && ti == p.active))
+            });
+            let tabs = in_panes.chain(ws.hidden.iter().map(|h| (&h.surface, false)));
+            for (s, shown) in tabs {
+                let Surface::Terminal(t) = s else { continue };
+                let v = t.read(cx);
+                let skip = !shown && v.app_ref::<terminal_browser::Tab>().is_some();
+                if v.skips_frames() != skip {
+                    t.update(cx, |t, cx| t.skip_frames(skip, cx));
+                }
+            }
+        }
+    }
+
     fn branch(&self, cwd: &str) -> Option<String> {
         let mut cache = self.branches.borrow_mut();
         if let Some((at, b)) = cache.get(cwd)
@@ -3333,6 +3373,7 @@ impl Render for AbroMux {
             self.ws_drop = None;
         }
         self.sync_webviews(cx);
+        self.sync_frame_skipping(cx);
         self.sync_mr_views(window, cx);
         self.tick_spinner(cx);
         let notifications = self
