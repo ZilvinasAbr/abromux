@@ -420,7 +420,7 @@ same program and serve phones the same way, so the phone app connects to
 either. Phone access moves out of the app into the server; the simple web
 client of Phase 6 goes, replaced by the phone app itself.
 
-- [ ] **Phone access is the server's.** `src/remote` (the phone app's
+- [x] **Phone access is the server's.** `src/remote` (the phone app's
       files, `/api/ws`, push notifications, `tailscale serve`, keeping the
       machine awake) moves into abromux-server. Its settings are the
       server's own (`phone.json` beside its socket): on a Mac the app's
@@ -428,12 +428,12 @@ client of Phase 6 goes, replaced by the phone app itself.
       Phone Access and `abromux remote …` (now on Linux too) ask the
       server (`phone.*` methods). `/api/ws` relays to the server's control
       socket, as it relayed to the app's.
-- [ ] **HTTPS through `tailscale serve`, on Linux too.** The phone app is
+- [x] **HTTPS through `tailscale serve`, on Linux too.** The phone app is
       installed to the Home Screen and gets push notifications only from
       an `https://` page. On Linux, `tailscale serve` needs root or
       `tailscale set --operator=$USER`; the server says which when it
       can't. The `--tailnet` listener stays, for apps (`tailnet://`).
-- [ ] **The server answers the phone with no app.** What the phone app
+- [x] **The server answers the phone with no app.** What the phone app
       calls, from the model and the server's terminals:
       - `workspace.tree`, `group.list`, `events.subscribe` (the model's
         changes, notifications, agents), `notification.*`;
@@ -449,10 +449,26 @@ client of Phase 6 goes, replaced by the phone app itself.
         (`surface.chat`, `surface.stream --claude`), browser and plugin
         tabs. The phone app hides them when the server says there's no
         app (`/api/info`).
-- [ ] **With an app on the same machine** (the Mac), the server passes the
+- [x] **With an app on the same machine** (the Mac), the server passes the
       phone's calls to it as before, so nothing a Mac phone does today is
       lost. An app linked from another machine isn't asked: a phone on a
-      VPS sees that server, whether a Mac is connected or not.
+      VPS sees that server, whether a Mac is connected or not. (The app's
+      `owner`, hostname and uid, is the server's own.)
+- [x] **What a phone made with no app is there when it comes.** The server
+      keeps those changes and sends them to the next app to attach, as a
+      client's (`applied`, from `client`): it follows them, attaching the
+      server's terminals. A view stands for a model tab only if it is that
+      terminal (`is_tab`), so a new workspace's own first shell, which can
+      have the tab's number, doesn't take its place.
+- [x] Checked: `tests/phone.rs` on `abromux-server` (with a stand-in
+      `tailscale`): `tailscale serve` set up and taken down, the page for
+      the owner only, the WebSocket from the page only; with no app, a
+      workspace made, its terminal streamed, typed into and sized, a tab
+      made and closed, the workspace gone when its shell exits. On the
+      Mac, a private instance of the app: the phone through the app; the
+      app quit, the server answering (the app's own terminal typed into,
+      a workspace made); the app back, showing that workspace on the same
+      shell with what the phone typed.
 
 ## Decided along the way
 

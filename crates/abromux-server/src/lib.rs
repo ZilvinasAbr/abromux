@@ -43,6 +43,7 @@
 //! - `{"op":"status"}` (the connection's terminal, once its output ended)
 //!   → `{"ok":true,"code":n|null}`: its exit status, null if a signal ended it
 
+mod alone;
 pub mod control;
 pub mod folder;
 pub mod http;
@@ -430,6 +431,7 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
         ending: HashMap::new(),
         statuses: Vec::new(),
         next_exec: 0,
+        away: Vec::new(),
     };
     // Phone access, as `phone.json` beside the socket says: it relays to
     // the control socket, so only with one.
@@ -440,6 +442,7 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
             nightly: s.opts.nightly,
             dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
             control: c.clone(),
+            socket: path.to_path_buf(),
         });
     }
     let mut idle_since = Instant::now();
@@ -447,10 +450,16 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
 
     loop {
         // Programs that ended while nobody was attached are dropped.
-        s.terms.retain(|_, t| {
+        let mut ended = vec![];
+        s.terms.retain(|id, t| {
             let exited = t.eof || matches!(t.child.try_wait(), Ok(Some(_)));
-            !(exited && t.holder.is_none() && t.streams.is_empty())
+            let gone = exited && t.holder.is_none() && t.streams.is_empty();
+            if gone {
+                ended.push(id.clone());
+            }
+            !gone
         });
+        s.drop_ended(&ended);
         // Sleep until something happens; only an idle server wakes on a timer.
         let timeout = if s.opts.idle_exit
             && s.terms.is_empty()
@@ -622,6 +631,9 @@ struct Server {
     /// Where an app leaves a terminal's screen when it lets go
     /// (abromux_term::hold::snapshot_path), and the server leaves its own.
     held_dir: PathBuf,
+    /// Changes clients made while no app was attached (a phone's new
+    /// workspace): the next app follows them, as it would have live.
+    away: Vec<abromux_model::Stamped>,
 }
 
 impl Server {
@@ -680,6 +692,7 @@ impl Server {
             return self.flush(cid);
         }
         self.app = Some(cid);
+        self.note_app();
         let pending: Vec<u64> = self
             .clients
             .iter()
@@ -690,8 +703,12 @@ impl Server {
         let c = self.clients.get_mut(&cid).unwrap();
         c.mode = Mode::App;
         c.reply(json!({ "ok": true }));
-        // The server's model is where the app's copy starts.
+        // The server's model is where the app's copy starts; what clients
+        // changed while it was away, its views follow.
         c.reply(model);
+        if !self.away.is_empty() {
+            c.reply(json!({ "applied": std::mem::take(&mut self.away), "from": "client" }));
+        }
         for p in pending {
             c.reply(json!({ "open": p }));
         }
@@ -1436,6 +1453,7 @@ impl Server {
             // The app went away: the server answers what was waiting for it.
             Mode::App if self.app == Some(cid) => {
                 self.app = None;
+                self.note_app();
                 // Model methods it was carrying out: their callers hear so.
                 for (_, (c, id)) in std::mem::take(&mut self.execs) {
                     if let Some(cl) = self.clients.get_mut(&c) {
@@ -1486,6 +1504,8 @@ impl Server {
             // Tell the streamed apps how it ended, then forget the terminal.
             if !streams.is_empty() {
                 let mut t = self.terms.remove(id).unwrap();
+                // With no app to close its tab, the server does.
+                self.drop_ended(&[id.to_string()]);
                 match reaped(&mut t) {
                     Some(code) => self.send_exit(&streams, code),
                     // Not reaped yet: the loop looks again (settle_endings).
@@ -1617,10 +1637,31 @@ impl Server {
     /// model changed and stamped, and the app told to mirror it (or the call
     /// kept for it). None for any other request, or one about a workspace
     /// the server's model doesn't have (the app answers those).
+    /// Whether the app attached is this machine's (it answers a phone's
+    /// calls), for phone access.
+    fn note_app(&self) {
+        let here = self.app.is_some()
+            && self.app_owner.as_deref() == Some(abromux_core::dial::owner().as_str());
+        phone::set_local_app(here);
+    }
+
     fn own(&mut self, req: &Value) -> Option<Value> {
         let method = req["method"].as_str()?;
         // Phone access is the server's, with an app attached or not.
         if let Some(r) = phone::call(method, req.get("params").unwrap_or(&Value::Null)) {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            return Some(match r {
+                Ok(v) => json!({ "id": id, "ok": true, "result": v }),
+                Err(e) => json!({ "id": id, "ok": false, "error": e }),
+            });
+        }
+        // A phone, with no app on this machine to answer it: the server
+        // does (alone.rs).
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+        if alone::from_phone(&params)
+            && !phone::local_app()
+            && let Some(r) = self.alone(method, &params)
+        {
             let id = req.get("id").cloned().unwrap_or(Value::Null);
             return Some(match r {
                 Ok(v) => json!({ "id": id, "ok": true, "result": v }),

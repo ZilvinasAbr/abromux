@@ -35,6 +35,7 @@
 //! whenever they change. The push keys and the phones that subscribed are
 //! `push.json` beside it.
 
+mod alone;
 pub mod push;
 pub mod tailscale;
 mod web;
@@ -69,6 +70,8 @@ pub struct Host {
     pub dir: PathBuf,
     /// Its control socket, which the phone's calls go to.
     pub control: PathBuf,
+    /// Its own socket: streaming terminals with no app here (`alone`).
+    pub socket: PathBuf,
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -81,6 +84,7 @@ pub fn host() -> &'static Host {
         nightly: false,
         dir: std::env::temp_dir().join("abromux-phone"),
         control: std::env::temp_dir().join("abromux-phone/abromux.sock"),
+        socket: std::env::temp_dir().join("abromux-phone/server.sock"),
     })
 }
 
@@ -288,6 +292,18 @@ struct Running {
     error: Option<String>,
     /// `tailscale serve`: None while it's being checked, then its outcome.
     serve: Option<Result<(), String>>,
+}
+
+/// The app attached is this machine's: it answers the phone's calls.
+/// Without one, the server does (`alone`, and crate::alone).
+static LOCAL_APP: AtomicBool = AtomicBool::new(false);
+
+pub fn set_local_app(on: bool) {
+    LOCAL_APP.store(on, Ordering::Relaxed);
+}
+
+pub fn local_app() -> bool {
+    LOCAL_APP.load(Ordering::Relaxed)
 }
 
 /// Phone access is on (the server stays up for it).
@@ -717,6 +733,7 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
     let client = format!("phone:{}", NEXT_CLIENT.fetch_add(1, Ordering::Relaxed) + 1);
     let visible = Arc::new(AtomicBool::new(false));
     let subs: Arc<Mutex<HashMap<u64, UnixStream>>> = Arc::default();
+    let inputs: Arc<alone::Inputs> = Arc::default();
     let done = Arc::new(AtomicBool::new(false));
     {
         // Pings keep proxies and the phone's network from timing it out,
@@ -771,8 +788,16 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
         if let Some(p) = params.as_object_mut() {
             p.insert("client".into(), json!(client));
         }
-        let req = json!({ "id": 1, "method": method, "params": params });
         let (writer, subs) = (writer.clone(), subs.clone());
+        // No app on this machine: the server's terminals, streamed here.
+        if !local_app() && alone::METHODS.contains(&method) {
+            let (method, inputs) = (method.to_string(), inputs.clone());
+            std::thread::spawn(move || {
+                alone::relay(&method, &params, &id, &writer, &subs, &inputs)
+            });
+            continue;
+        }
+        let req = json!({ "id": 1, "method": method, "params": params });
         let sub = matches!(method, "events.subscribe" | "surface.stream");
         std::thread::spawn(move || relay(req, id, sub, &writer, &subs));
     }

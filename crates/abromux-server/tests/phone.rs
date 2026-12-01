@@ -1,7 +1,8 @@
 //! Phone access on `abromux-server` (src/phone), as on any server: with a
 //! stand-in `tailscale` (this machine is box.tail1.ts.net, mine), the server
 //! sets up `tailscale serve`, serves the phone app to me and not to others,
-//! and relays the phone's calls over its WebSocket.
+//! and relays the phone's calls over its WebSocket; with no app, it answers
+//! them itself: workspaces and terminals made, streamed and typed into.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -75,6 +76,8 @@ struct Ws {
     s: TcpStream,
     r: BufReader<TcpStream>,
     next: u64,
+    /// Messages a call went past while waiting for its answer.
+    skipped: std::collections::VecDeque<Value>,
 }
 
 impl Ws {
@@ -98,7 +101,7 @@ impl Ws {
         if !head.starts_with("HTTP/1.1 101") {
             return Err(head);
         }
-        Ok(Ws { s, r, next: 0 })
+        Ok(Ws { s, r, next: 0, skipped: Default::default() })
     }
 
     /// A masked text frame, as a browser sends.
@@ -118,8 +121,11 @@ impl Ws {
         self.s.write_all(&frame).unwrap();
     }
 
-    /// The next text message.
+    /// The next text message (one a call went past first).
     fn recv(&mut self) -> Value {
+        if let Some(v) = self.skipped.pop_front() {
+            return v;
+        }
         loop {
             let mut h = [0u8; 2];
             self.r.read_exact(&mut h).expect("a frame");
@@ -149,12 +155,16 @@ impl Ws {
         self.next += 1;
         let id = self.next;
         self.send(&json!({ "id": id, "method": method, "params": params }));
-        loop {
+        let mut past = vec![];
+        let answer = loop {
             let v = self.recv();
             if v["id"] == id {
-                return v;
+                break v;
             }
-        }
+            past.push(v);
+        };
+        self.skipped.extend(past);
+        answer
     }
 }
 
@@ -240,5 +250,94 @@ fn a_server_serves_the_phone_app() {
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("phone.json")).unwrap()).unwrap();
     assert_eq!(saved["enabled"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `{"sub":n,"data":…}` messages of subscription `n`, until `done`
+/// says it has what it waited for.
+fn until(ws: &mut Ws, n: u64, mut done: impl FnMut(&Value) -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < end, "never came");
+        let v = ws.recv();
+        if v["sub"] == n && done(&v["data"]) {
+            return;
+        }
+    }
+}
+
+#[test]
+fn with_no_app_the_server_answers_the_phone() {
+    use base64::Engine as _;
+    let (_server, dir, port) = phone_server("b");
+    let mut ws = Ws::open(port, ORIGIN).unwrap();
+
+    // Changes to come, as events.
+    let ev = ws.call("events.subscribe", json!({}));
+    assert_eq!(ev["ok"], true, "{ev}");
+    let events = ev["id"].as_u64().unwrap();
+
+    // A workspace, with a shell on this machine.
+    let made = ws.call("workspace.create", json!({ "name": "from the phone", "focus": false }));
+    let wref = made["result"]["ref"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+    until(&mut ws, events, |d| d["event"].as_str().is_some_and(|e| e.starts_with("model.")));
+    let tree = ws.call("workspace.tree", json!({ "all": true }));
+    let w = tree["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["ref"] == wref)
+        .unwrap_or_else(|| panic!("{tree}"))
+        .clone();
+    assert_eq!(w["name"], "from the phone");
+    let surface = w["panes"][0]["surfaces"][0]["ref"].as_str().unwrap().to_string();
+    assert_eq!(w["panes"][0]["surfaces"][0]["type"], "terminal");
+
+    // Its terminal: streamed, typed into, sized.
+    let start = ws.call("surface.stream", json!({ "surface": surface }));
+    assert_eq!(start["ok"], true, "{start}");
+    assert!(start["result"]["vt"].is_string(), "{start}");
+    let stream = start["id"].as_u64().unwrap();
+    let own = ws.call("surface.own", json!({ "surface": surface, "cols": 60, "rows": 20, "take": true }));
+    assert!(own["result"]["owner"].as_str().is_some_and(|o| o.starts_with("phone:")), "{own}");
+    let typed = ws.call("surface.send_text", json!({ "surface": surface, "text": "echo from-the-phone-$((6*7))", "raw": true }));
+    assert_eq!(typed["ok"], true, "{typed}");
+    let key = ws.call("surface.send_key", json!({ "surface": surface, "key": "enter" }));
+    assert_eq!(key["ok"], true, "{key}");
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut seen = Vec::new();
+    until(&mut ws, stream, |d| {
+        if let Some(o) = d["output"].as_str() {
+            seen.extend(b64.decode(o).unwrap());
+        }
+        String::from_utf8_lossy(&seen).contains("from-the-phone-42")
+    });
+
+    // A second tab, then closed: the tab and its terminal go.
+    let tab = ws.call("surface.create", json!({ "workspace": wref, "type": "terminal", "focus": false }));
+    let tref = tab["result"]["ref"].as_str().unwrap_or_else(|| panic!("{tab}")).to_string();
+    let tree = ws.call("workspace.tree", json!({ "workspace": wref }));
+    assert_eq!(tree["result"][0]["panes"][0]["surfaces"].as_array().unwrap().len(), 2, "{tree}");
+    let closed = ws.call("surface.close", json!({ "surface": tref }));
+    assert_eq!(closed["ok"], true, "{closed}");
+    let tree = ws.call("workspace.tree", json!({ "workspace": wref }));
+    assert_eq!(tree["result"][0]["panes"][0]["surfaces"].as_array().unwrap().len(), 1, "{tree}");
+
+    // What only the app does says so.
+    assert_eq!(ws.call("action.list", json!({}))["result"], json!([]));
+    let browser = ws.call("surface.create", json!({ "workspace": wref, "type": "browser" }));
+    assert!(browser["error"].as_str().unwrap().contains("AbroMux app"), "{browser}");
+
+    // The shell ends (exit): its workspace goes with its last tab.
+    ws.call("surface.send_text", json!({ "surface": surface, "text": "exit\r", "raw": true }));
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let tree = ws.call("workspace.tree", json!({ "all": true }));
+        if !tree["result"].as_array().unwrap().iter().any(|w| w["ref"] == wref) {
+            break;
+        }
+        assert!(Instant::now() < end, "still there: {tree}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

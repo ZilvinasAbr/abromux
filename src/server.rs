@@ -4383,9 +4383,18 @@ impl AbroMux {
         }
     }
 
+    /// View `s` is the model's tab `t`: a terminal the server keeps is that
+    /// one (a new workspace's own first shell may have the same number).
+    fn is_tab(&self, s: &Surface, t: &abromux_model::Tab, cx: &App) -> bool {
+        match (s, &t.held) {
+            (Surface::Terminal(v), Some(h)) => v.read(cx).held_id().as_deref() == Some(h.as_str()),
+            _ => true,
+        }
+    }
+
     /// Whether workspace `wi`'s panes are already `m`: the same splits,
-    /// panes, tabs in order and active tabs.
-    fn has_layout(&self, n: &crate::workspace::Node, m: &abromux_model::Node) -> bool {
+    /// panes, tabs (and terminals) in order and active tabs.
+    fn has_layout(&self, n: &crate::workspace::Node, m: &abromux_model::Node, cx: &App) -> bool {
         use crate::workspace::Node as V;
         use abromux_model::Node as M;
         match (n, m) {
@@ -4395,6 +4404,7 @@ impl AbroMux {
                     && p.tabs.len() == tabs.len()
                     && p.tabs.iter().zip(tabs).all(|(s, t)| {
                         self.surface_refs.get(&s.entity_id()).map(|&n| n as u64) == Some(t.surface)
+                            && self.is_tab(s, t, cx)
                     })
             }
             (
@@ -4412,8 +4422,8 @@ impl AbroMux {
             ) => {
                 matches!(axis, Axis::Vertical) == *vertical
                     && (ratio - r).abs() < 1e-3
-                    && self.has_layout(&children[0], &c[0])
-                    && self.has_layout(&children[1], &c[1])
+                    && self.has_layout(&children[0], &c[0], cx)
+                    && self.has_layout(&children[1], &c[1], cx)
             }
             _ => false,
         }
@@ -4435,7 +4445,7 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_layout(&self.workspaces[wi].root, layout) {
+        if self.has_layout(&self.workspaces[wi].root, layout, cx) {
             return;
         }
         let number =
@@ -4530,8 +4540,15 @@ impl AbroMux {
                 let mut out = vec![];
                 for t in tabs {
                     if let Some(s) = pool.remove(&t.surface) {
-                        out.push(s);
-                        continue;
+                        if self.is_tab(&s, t, cx) {
+                            out.push(s);
+                            continue;
+                        }
+                        // Not that terminal (a new shell with its number):
+                        // it goes, and the model's is attached instead, with
+                        // the number.
+                        self.surface_refs.remove(&s.entity_id());
+                        pool.insert(t.surface + (1 << 40), s);
                     }
                     // A page, or a plugin's tab, from what the model says. The
                     // built-in browser, whatever `browser.engine` says: a
