@@ -4315,6 +4315,7 @@ impl AbroMux {
         // A client may name a server (`docker`) or give its address; the
         // views take the address, as the handlers do. No host, from another
         // machine's server (`on`): that machine.
+        let remote = on.is_some();
         let on = on.map(String::from);
         let address = move |h: &Option<String>| match h.as_deref() {
             Some(h) => match crate::servers::resolve(h) {
@@ -4326,13 +4327,22 @@ impl AbroMux {
         };
         let host = address(&m.host);
         let mut fresh = None;
-        let wi = match self.workspaces.iter().position(|w| w.id as u64 == m.id) {
+        // Another machine's server numbers its workspaces itself: one here
+        // with that id is the same only if it's on that server.
+        let same = |w: &crate::workspace::Workspace| {
+            w.id as u64 == m.id && (!remote || w.host == host)
+        };
+        let wi = match self.workspaces.iter().position(same) {
             Some(i) => i,
             None => {
-                // The id the client gave it (no workspace here has it), so
-                // the server's model and the views agree.
+                // The id the client gave it, if no workspace here has it, so
+                // the server's model and the views agree; else one of its
+                // own, which goes back to the server with the next proposal.
+                let taken = self.workspaces.iter().any(|w| w.id as u64 == m.id);
                 let next = self.next_ws;
-                self.next_ws = (m.id as usize).saturating_sub(1);
+                if !taken {
+                    self.next_ws = (m.id as usize).saturating_sub(1);
+                }
                 self.building_host = host.clone();
                 let wi = self.create_workspace(
                     m.cwd.clone().filter(|_| host.is_none()),
@@ -4368,7 +4378,8 @@ impl AbroMux {
         };
         self.rebuild_layout(wi, &m.layout, fresh, &ctx, window, cx);
         // Where it goes in the list.
-        let Some(wi) = self.workspaces.iter().position(|w| w.id as u64 == m.id) else {
+        let id = self.workspaces[wi].id;
+        let Some(wi) = self.workspaces.iter().position(|w| w.id == id) else {
             return;
         };
         let to = index.min(self.workspaces.len() - 1);
