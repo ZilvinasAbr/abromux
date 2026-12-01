@@ -222,7 +222,12 @@ impl Model {
                 let i = (*index).min(self.workspaces.len());
                 self.workspaces.insert(i, (**workspace).clone());
             }
-            Event::Removed { id } => self.workspaces.retain(|w| w.id != *id),
+            Event::Removed { id } => {
+                self.workspaces.retain(|w| w.id != *id);
+                if self.selected == Some(*id) {
+                    self.selected = None;
+                }
+            }
             Event::Selected { id } => self.selected = *id,
         }
         self.seq = e.seq;
@@ -257,7 +262,11 @@ impl Model {
         if let Some(w) = caller.and_then(|s| self.workspace_of(s)) {
             return Some(w.id);
         }
-        self.selected.or(self.workspaces.first().map(|w| w.id))
+        // The selection, if it's one of these: an app with workspaces on
+        // several servers selects one on another server, too.
+        self.selected
+            .filter(|s| self.workspace(*s).is_some())
+            .or(self.workspaces.first().map(|w| w.id))
     }
 
     /// The workspace tab `surface` is in.
@@ -312,6 +321,22 @@ pub fn stamp(seq: u64, events: Vec<Event>) -> Vec<Stamped> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selection that isn't one of this server's workspaces (an app
+    /// selected one on another server, or it was removed) isn't a target.
+    #[test]
+    fn a_selection_elsewhere_isnt_a_target() {
+        let mut m = Model {
+            workspaces: vec![ws(63, "here", &[1])],
+            selected: Some(53),
+            ..Default::default()
+        };
+        assert_eq!(m.target(&serde_json::json!({})), Some(63));
+        m.selected = Some(63);
+        m.apply(&Stamped { seq: 1, event: Event::Removed { id: 63 } }).unwrap();
+        assert_eq!(m.selected, None);
+        assert_eq!(m.target(&serde_json::json!({})), None);
+    }
 
     fn ws(id: u64, name: &str, surfaces: &[u64]) -> Workspace {
         Workspace {
