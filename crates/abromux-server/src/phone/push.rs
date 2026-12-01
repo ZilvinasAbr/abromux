@@ -57,7 +57,7 @@ struct Stored {
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn path() -> PathBuf {
-    crate::channel::support_dir().join("push.json")
+    super::host().dir.join("push.json")
 }
 
 fn load() -> Stored {

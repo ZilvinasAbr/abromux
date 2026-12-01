@@ -750,7 +750,6 @@ impl AbroMux {
                 crate::startup_trace::mark("system.ping answered");
                 json!("pong")
             }
-            "remote.status" => crate::remote::status(),
             "remote.reload" => {
                 let s = crate::settings::load().map_err(anyhow::Error::msg)?;
                 crate::settings_window::apply(s, cx);

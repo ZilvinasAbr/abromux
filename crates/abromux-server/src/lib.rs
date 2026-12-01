@@ -48,8 +48,8 @@ pub mod folder;
 pub mod http;
 pub mod owned;
 pub mod service;
+pub mod phone;
 pub mod tailnet;
-pub mod web;
 pub mod ws;
 
 use abromux_core::wire::{self, Decoder, Size};
@@ -108,8 +108,14 @@ pub struct Options {
     /// `abromux.sock`. None: no control socket.
     pub control: Option<PathBuf>,
     /// Exit once nothing has run and nobody has been connected for a while
-    /// (started on demand); false for a service.
+    /// (started on demand); false for a service. Never while phone access
+    /// is on.
     pub idle_exit: bool,
+    /// What the phone app calls this server ([`phone`]): `AbroMux`,
+    /// `AbroMux Nightly`, `abromux server`.
+    pub name: String,
+    /// The nightly app's server: the nightly's phone ports and icons.
+    pub nightly: bool,
 }
 
 impl Default for Options {
@@ -118,6 +124,8 @@ impl Default for Options {
             version: String::new(),
             control: None,
             idle_exit: true,
+            name: "abromux server".into(),
+            nightly: false,
         }
     }
 }
@@ -428,6 +436,17 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
         statuses: Vec::new(),
         next_exec: 0,
     };
+    // Phone access, as `phone.json` beside the socket says: it relays to
+    // the control socket, so only with one.
+    if let Some(c) = &s.opts.control {
+        phone::init(phone::Host {
+            name: s.opts.name.clone(),
+            version: s.opts.version.clone(),
+            nightly: s.opts.nightly,
+            dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            control: c.clone(),
+        });
+    }
     let mut idle_since = Instant::now();
     let mut buf = vec![0u8; 1 << 16];
 
@@ -438,7 +457,11 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
             !(exited && t.holder.is_none() && t.streams.is_empty())
         });
         // Sleep until something happens; only an idle server wakes on a timer.
-        let timeout = if s.opts.idle_exit && s.terms.is_empty() && s.clients.is_empty() {
+        let timeout = if s.opts.idle_exit
+            && s.terms.is_empty()
+            && s.clients.is_empty()
+            && !phone::serving()
+        {
             let left = IDLE_EXIT.saturating_sub(idle_since.elapsed());
             if left.is_zero() {
                 let _ = std::fs::remove_file(path);
@@ -1601,6 +1624,14 @@ impl Server {
     /// the server's model doesn't have (the app answers those).
     fn own(&mut self, req: &Value) -> Option<Value> {
         let method = req["method"].as_str()?;
+        // Phone access is the server's, with an app attached or not.
+        if let Some(r) = phone::call(method, req.get("params").unwrap_or(&Value::Null)) {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            return Some(match r {
+                Ok(v) => json!({ "id": id, "ok": true, "result": v }),
+                Err(e) => json!({ "id": id, "ok": false, "error": e }),
+            });
+        }
         if !owned::OWNED.contains(&method) && !owned::READS.contains(&method) {
             return None;
         }

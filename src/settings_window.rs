@@ -1792,7 +1792,7 @@ fn phone_status() -> AnyElement {
     let problem = st["error"]
         .as_str()
         .or(st["serve_error"].as_str())
-        .map(str::to_string);
+        .map(String::from);
     if let Some(e) = problem {
         let link = link_in(&e);
         return div()
@@ -1957,8 +1957,12 @@ fn phone_page(allow_input: &Entity<InputState>, cx: &App) -> Page {
                 .into_any_element()
         },
     )]);
-    let phones = crate::remote::push_subscriptions().len();
-    let cfg = crate::remote::Config::from(r);
+    let phones = crate::remote::push_count();
+    // The ports the server serves on: the settings', or its channel's.
+    let ports = (
+        st["port"].as_u64().map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+        st["https_port"].as_u64().map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+    );
     Page {
         title: "Phone Access",
         icon: "icons/smartphone.svg",
@@ -2009,19 +2013,11 @@ fn phone_page(allow_input: &Entity<InputState>, cx: &App) -> Page {
                                 .gap(px(6.))
                                 .when(phones > 0, |d| {
                                     d.child(button("send-test", "Send Test").on_click(|_, _, _| {
-                                        std::thread::spawn(|| {
-                                            crate::remote::push_all(&json!({
-                                                "title": channel::app_name(),
-                                                "body": "Notifications from this Mac work.",
-                                            }))
-                                        });
+                                        crate::remote::push_test()
                                     }))
                                     .child(
                                         button("forget-phones", "Forget All").on_click(
-                                            |_, _, cx| {
-                                                let _ = crate::remote::push_clear();
-                                                cx.refresh_windows();
-                                            },
+                                            |_, _, _| crate::remote::push_clear(),
                                         ),
                                     )
                                 })
@@ -2056,7 +2052,7 @@ fn phone_page(allow_input: &Entity<InputState>, cx: &App) -> Page {
                                 .text_color(rgb(pal().muted))
                                 .child(format!(
                                     "127.0.0.1:{} → tailnet :{}",
-                                    cfg.port, cfg.https_port
+                                    ports.0, ports.1
                                 ))
                                 .into_any_element()
                         },

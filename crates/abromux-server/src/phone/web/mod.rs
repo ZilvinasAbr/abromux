@@ -1,10 +1,20 @@
 //! The phone app's files, built into the binary: a plain web app (no build
 //! step) with xterm.js 5.5.0 (MIT, `vendor/xterm-LICENSE`) drawing terminals.
-//! Claude tabs show in it as the Mac's own chat page (`claude_chat/`), in a
-//! frame, with `chat-shim.js` standing in for the web view's IPC.
+//! Claude tabs show in it as the Mac's own chat page (the app's
+//! `src/claude_chat/`), in a frame, with `chat-shim.js` standing in for the
+//! web view's IPC.
 
-use crate::claude_chat;
 use std::sync::OnceLock;
+
+/// The app's Claude chat page, which the phone shows Claude tabs in.
+mod claude_chat {
+    pub const PAGE_HTML: &str = include_str!("../../../../../src/claude_chat/page.html");
+    pub const PAGE_CSS: &str = include_str!("../../../../../src/claude_chat/page.css");
+    pub const PAGE_JS: &str = include_str!("../../../../../src/claude_chat/page.js");
+    pub const LOGO_SVG: &str = include_str!("../../../../../assets/icons/claude.svg");
+    pub const HIGHLIGHT_JS: &str =
+        include_str!("../../../../../src/claude_chat/vendor/highlight.min.js");
+}
 
 /// Scripts and styles from the page itself only; the WebSocket to it.
 /// Images in Claude's replies may come from the web, as in the Mac's tab.
@@ -40,7 +50,7 @@ const PNG: &str = "image/png";
 
 /// A file by its path: its content type and bytes.
 pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
-    let nightly = crate::channel::nightly();
+    let nightly = super::host().nightly;
     let icon = |release: &'static [u8], night: &'static [u8]| if nightly { night } else { release };
     Some(match path {
         "/" | "/index.html" => (HTML, include_bytes!("index.html")),
@@ -54,8 +64,8 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/__chat/page.css" => (CSS, claude_chat::PAGE_CSS.as_bytes()),
         "/__chat/hl.js" => (JS, claude_chat::HIGHLIGHT_JS.as_bytes()),
         "/__chat/logo.svg" => ("image/svg+xml", claude_chat::LOGO_SVG.as_bytes()),
-        "/vendor/xterm.js" => (JS, abromux_server::web::XTERM_JS.as_bytes()),
-        "/vendor/xterm.css" => (CSS, abromux_server::web::XTERM_CSS.as_bytes()),
+        "/vendor/xterm.js" => (JS, include_bytes!("vendor/xterm.js")),
+        "/vendor/xterm.css" => (CSS, include_bytes!("vendor/xterm.css")),
         "/manifest.webmanifest" => (
             "application/manifest+json",
             if nightly {
@@ -90,36 +100,38 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
 }
 
 /// The Mac app's own icons (`assets/icons/`), which the phone paints as
-/// masks in its colors (reusing the single embedded copy in `crate::Assets`).
+/// masks in its colors.
 fn mac_icon(path: &str) -> Option<(&'static str, &'static [u8])> {
-    let rel = path.strip_prefix('/')?;
-    let name = rel.strip_prefix("icons/")?.strip_suffix(".svg")?;
-    let allowed = matches!(
-        name,
-        "bell"
-            | "bot"
-            | "check"
-            | "chevron-down"
-            | "chevron-left"
-            | "chevron-right"
-            | "claude"
-            | "codex"
-            | "folder"
-            | "git-branch"
-            | "gitlab"
-            | "globe"
-            | "keyboard"
-            | "markdown"
-            | "panel-left"
-            | "plus"
-            | "search"
-            | "terminal"
-            | "x"
+    macro_rules! icons {
+        ($($name:literal),*) => {
+            match path.strip_prefix("/icons/")?.strip_suffix(".svg")? {
+                $($name => include_bytes!(concat!("../../../../../assets/icons/", $name, ".svg")).as_slice(),)*
+                _ => return None,
+            }
+        };
+    }
+    let svg = icons!(
+        "bell",
+        "bot",
+        "check",
+        "chevron-down",
+        "chevron-left",
+        "chevron-right",
+        "claude",
+        "codex",
+        "folder",
+        "git-branch",
+        "gitlab",
+        "globe",
+        "keyboard",
+        "markdown",
+        "panel-left",
+        "plus",
+        "search",
+        "terminal",
+        "x"
     );
-    allowed
-        .then(|| crate::Assets::embedded(rel))
-        .flatten()
-        .map(|svg| ("image/svg+xml", svg))
+    Some(("image/svg+xml", svg))
 }
 
 const MANIFEST: &str = r##"{

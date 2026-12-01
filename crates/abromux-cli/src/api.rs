@@ -466,10 +466,36 @@ pub const METHODS: &[Method] = &[
          client?:string A phone typing (phone access sets it): the size is its again (surface.own)",
     ),
     m(
-        "remote.status",
+        "phone.status",
         "remote status",
-        "Phone access (remote.rs): whether it's listening, its URL, phones connected.",
+        "Phone access (the server's): its settings, whether it's listening, its URL, phones connected.",
         "",
+    ),
+    m(
+        "phone.set",
+        "remote enable",
+        "Change one phone access setting (phone.json beside the server's socket), and serve as it now says.",
+        "key:string The setting, as phone.json names it (enabled, allow, httpsPort...);\
+         value?:any Its value; none puts back the default",
+    ),
+    m(
+        "phone.configure",
+        "",
+        "All of phone access's settings at once: the Mac app's Settings › Phone Access sends them.",
+        "enabled?:boolean;allow?:array;allMethods?:boolean;keepAwake?:boolean;\
+         pushWhenIdle?:number;pushPreview?:boolean;port?:number;httpsPort?:number",
+    ),
+    m(
+        "phone.retry",
+        "",
+        "Set up tailscale serve again, as the settings are.",
+        "",
+    ),
+    m(
+        "phone.push",
+        "remote push",
+        "The phones that get notifications: list them, send them a test, or forget them.",
+        "action?:string list, test or clear;body?:string A test's text",
     ),
     m(
         "remote.reload",
