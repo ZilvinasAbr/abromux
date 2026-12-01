@@ -113,7 +113,11 @@ impl GitLabView {
                 .borrow_mut()
                 .insert((group, row), text.to_string());
         }
-        let mut highlights = highlights;
+        let at = match group {
+            Group::Diff(side) => Some((row, side)),
+            Group::Block(_) => None,
+        };
+        let mut highlights = self.find_marks(&text, at, highlights);
         if let Some(r) = self
             .sel
             .and_then(|s| s.range(group, row, text.len()))

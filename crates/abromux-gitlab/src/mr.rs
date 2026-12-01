@@ -873,7 +873,10 @@ impl GitLabView {
         }
         let main = list(
             self.overview_list.clone(),
-            cx.processor(|v, ix: usize, window, cx| v.overview_item(ix, window, cx)),
+            cx.processor(|v, ix: usize, window, cx| {
+                let item = v.overview_item(ix, window, cx);
+                v.find_ring(Section::Overview, ix, item)
+            }),
         )
         .flex_1()
         .min_w(px(0.))
@@ -1417,6 +1420,19 @@ impl GitLabView {
     }
 
     /// The activity's entries, filtered and in order.
+    /// The texts of each activity entry, as `activity_entries` orders them.
+    pub(crate) fn activity_texts<'a>(&self, r: &'a Review) -> Vec<Vec<&'a str>> {
+        self.activity_entries(r)
+            .iter()
+            .map(|e| match e {
+                Entry::System(n) => vec![n.body.as_str()],
+                Entry::General(d) | Entry::OnLine(_, _, _, d) | Entry::Outdated(d) => {
+                    d.notes.iter().map(|n| n.body.as_str()).collect()
+                }
+            })
+            .collect()
+    }
+
     fn activity_entries<'a>(&self, r: &'a Review) -> Vec<Entry<'a>> {
         let mut entries: Vec<Entry> = r.system.iter().map(Entry::System).collect();
         entries.extend(r.general.iter().map(Entry::General));

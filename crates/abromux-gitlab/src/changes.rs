@@ -503,7 +503,10 @@ impl GitLabView {
             .child(
                 list(
                     self.diff_list.clone(),
-                    cx.processor(|v, ix: usize, window, cx| v.row(ix, window, cx)),
+                    cx.processor(|v, ix: usize, window, cx| {
+                        let row = v.row(ix, window, cx);
+                        v.find_ring(crate::Section::Changes, ix, row)
+                    }),
                 )
                 .size_full(),
             );
@@ -2873,6 +2876,7 @@ impl GitLabView {
     /// Recompute the rows after folding or opening something, keeping the
     /// row at the top of the view where it is.
     pub(crate) fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
+        self.find.stale = true;
         let Some(r) = self.shown() else {
             self.rows.clear();
             self.diff_list.reset(0);
