@@ -469,6 +469,20 @@ client of Phase 6 goes, replaced by the phone app itself.
       app quit, the server answering (the app's own terminal typed into,
       a workspace made); the app back, showing that workspace on the same
       shell with what the phone typed.
+- [x] **An app follows another machine's server onto that machine.** A
+      workspace a phone makes on a VPS has no host in that server's model
+      (it's on the server itself); an app linked from elsewhere took that
+      as its own machine and made a local shell. Changes from a link to
+      another machine now put what has no host on that machine.
+- [x] On the real tailnet (hermes-agent, x86_64 Ubuntu, `--tailnet` as a
+      systemd service): `abromux remote enable` set up `tailscale serve`
+      on :8443; from the Mac, over HTTPS with Tailscale's certificate, the
+      page, `/api/info` and the WebSocket: the tree in ~55 ms, a workspace
+      made, a terminal streamed, sized and typed into, its echo back 70 ms
+      after Enter, with a Mac app linked from another machine (not asked).
+      Found there: a server whose model's selection is another server's
+      workspace crashed on a method with no workspace given (a Phase 2
+      `unwrap`); fixed, with a test.
 
 ## Decided along the way
 
