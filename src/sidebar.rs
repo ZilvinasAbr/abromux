@@ -320,6 +320,29 @@ impl AbroMux {
         });
     }
 
+    /// Move workspace `from` out of its group to the end of the list (above
+    /// the cleanup group, which stays last); dropped below the last row.
+    pub(crate) fn drop_workspace_at_end(&mut self, from: usize, cx: &mut Context<Self>) {
+        let n = self.workspaces.len();
+        if from >= n {
+            return;
+        }
+        let cleanup = self
+            .groups
+            .iter()
+            .find(|g| g.cleanup)
+            .and_then(|g| group_span(&self.workspaces, g.id));
+        // An index into the list without it.
+        let to = match cleanup {
+            Some((start, _)) if from < start => start - 1,
+            Some((start, _)) => start,
+            None => n - 1,
+        };
+        self.rearrange(cx, |ws, groups| {
+            workspace::move_workspace(ws, groups, from, to, None)
+        });
+    }
+
     /// Move group `group` as a block: past one neighbor, or to the top or
     /// bottom (above the cleanup group).
     pub(crate) fn move_group(&mut self, group: usize, to: GroupMove, cx: &mut Context<Self>) {
@@ -984,7 +1007,22 @@ impl AbroMux {
             if i == self.active {
                 active_row = Some(rows.len() - 1);
                 if let Some(links) = self.render_links(i, cx) {
-                    rows.push(links);
+                    // A group dropped on the pinned links lands as if on
+                    // their workspace's row.
+                    let id = ws.id;
+                    rows.push(
+                        div()
+                            .id(("ws-links", id))
+                            .rounded(px(6.))
+                            .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                            .on_drop(cx.listener(move |this, d: &DraggedGroup, _, cx| {
+                                if let Some(onto) = this.ws_index(id) {
+                                    this.drop_group(d.id, onto, cx);
+                                }
+                            }))
+                            .child(links)
+                            .into_any_element(),
+                    );
                 }
             }
         }
@@ -1023,6 +1061,29 @@ impl AbroMux {
                     .on_mouse_down(MouseButton::Left, |ev, window, _| {
                         titlebar::drag_or_zoom(ev, window)
                     })
+                    // A group or workspace dropped above the first row goes
+                    // to the top of the list.
+                    .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                    .on_drop(cx.listener(|this, d: &DraggedGroup, _, cx| {
+                        this.move_group(d.id, GroupMove::Top, cx);
+                    }))
+                    .on_drag_move(cx.listener(
+                        |this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| {
+                            if ev.bounds.contains(&ev.event.position) && this.ws_drop.is_some() {
+                                this.ws_drop = None;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .drag_over::<DraggedWorkspace>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                    .on_drop(cx.listener(|this, d: &DraggedWorkspace, _, cx| {
+                        this.ws_drop = None;
+                        if let Some(from) = this.ws_index(d.id) {
+                            this.rearrange(cx, |ws, groups| {
+                                workspace::move_workspace(ws, groups, from, 0, None)
+                            });
+                        }
+                    }))
                     .children(self.titlebar_buttons(cx)),
             )
             .child(
@@ -1036,7 +1097,38 @@ impl AbroMux {
                     .flex_col()
                     .gap(px(2.))
                     .pb_2()
-                    .children(rows),
+                    .children(rows)
+                    // The space below the last row: a group or workspace
+                    // dropped here goes to the end of the list.
+                    .child(
+                        div()
+                            .id("sidebar-end")
+                            .flex_1()
+                            .min_h(px(24.))
+                            .mx(px(8.))
+                            .rounded(px(6.))
+                            .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                            .on_drop(cx.listener(|this, d: &DraggedGroup, _, cx| {
+                                this.move_group(d.id, GroupMove::Bottom, cx);
+                            }))
+                            .on_drag_move(cx.listener(
+                                |this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| {
+                                    if ev.bounds.contains(&ev.event.position)
+                                        && this.ws_drop.is_some()
+                                    {
+                                        this.ws_drop = None;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .drag_over::<DraggedWorkspace>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                            .on_drop(cx.listener(|this, d: &DraggedWorkspace, _, cx| {
+                                this.ws_drop = None;
+                                if let Some(from) = this.ws_index(d.id) {
+                                    this.drop_workspace_at_end(from, cx);
+                                }
+                            })),
+                    ),
             )
             // The update pill, while there's an update to tell about (update.rs).
             .children(crate::update::pill(cx).map(|p| {
@@ -1136,19 +1228,11 @@ impl AbroMux {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(g.color.map_or(rgb(pal().muted), rgb))
             .hover(|s| s.bg(rgba(pal().hover)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    if ev.click_count >= 2 {
-                        // The double-click's first click folded or unfolded
-                        // the group; put it back as it was.
-                        this.toggle_group(gid, cx);
-                        this.start_group_rename(gid, window, cx);
-                    } else {
-                        this.toggle_group(gid, cx);
-                    }
-                }),
-            )
+            // On release, not press, so dragging the header doesn't fold
+            // or unfold it (a drag cancels the click).
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.toggle_group(gid, cx);
+            }))
             .on_drag(
                 DraggedGroup {
                     id: gid,
@@ -1389,11 +1473,8 @@ impl AbroMux {
             .when(!filled, |s| s.hover(|s| s.bg(rgba(pal().hover))))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    let Some(i) = this.ws_index(id) else { return };
-                    if ev.click_count >= 2 {
-                        this.start_rename(i, window, cx);
-                    } else {
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    if let Some(i) = this.ws_index(id) {
                         this.select_workspace(i, window, cx);
                     }
                 }),
