@@ -413,6 +413,47 @@ replica followed a rename live on a VPS's server (`subscribe`).
       (`tailnet://hermes-agent`), its shell there; that server's own app
       link (another app) was kept, a second one refused.
 
+### Phase 7: one server everywhere, and the phone app on it
+
+The server on a Mac (the app's own) and `abromux-server` on Linux are the
+same program and serve phones the same way, so the phone app connects to
+either. Phone access moves out of the app into the server; the simple web
+client of Phase 6 goes, replaced by the phone app itself.
+
+- [ ] **Phone access is the server's.** `src/remote` (the phone app's
+      files, `/api/ws`, push notifications, `tailscale serve`, keeping the
+      machine awake) moves into abromux-server. Its settings are the
+      server's own (`phone.json` beside its socket): on a Mac the app's
+      `"remote"` settings and `push.json` move there once. Settings ›
+      Phone Access and `abromux remote …` (now on Linux too) ask the
+      server (`phone.*` methods). `/api/ws` relays to the server's control
+      socket, as it relayed to the app's.
+- [ ] **HTTPS through `tailscale serve`, on Linux too.** The phone app is
+      installed to the Home Screen and gets push notifications only from
+      an `https://` page. On Linux, `tailscale serve` needs root or
+      `tailscale set --operator=$USER`; the server says which when it
+      can't. The `--tailnet` listener stays, for apps (`tailnet://`).
+- [ ] **The server answers the phone with no app.** What the phone app
+      calls, from the model and the server's terminals:
+      - `workspace.tree`, `group.list`, `events.subscribe` (the model's
+        changes, notifications, agents), `notification.*`;
+      - `surface.stream`: the screen as VT text (its parsed copy), then
+        the output, in the app's stream format; `surface.own` (who sets
+        the size: the phone, while no app shows it);
+      - `surface.send_text`, `surface.send_key` (keys encoded for the
+        terminal's modes, which the server's parser knows);
+      - `workspace.create`, `surface.create`, `surface.close`: the server
+        starts the shell and changes the model; an app that attaches later
+        follows the model (Phase 2).
+      - Only the app can: `action.*` (init.lua), the Claude chat view
+        (`surface.chat`, `surface.stream --claude`), browser and plugin
+        tabs. The phone app hides them when the server says there's no
+        app (`/api/info`).
+- [ ] **With an app on the same machine** (the Mac), the server passes the
+      phone's calls to it as before, so nothing a Mac phone does today is
+      lost. An app linked from another machine isn't asked: a phone on a
+      VPS sees that server, whether a Mac is connected or not.
+
 ## Decided along the way
 
 - **TERM on hosts:** `xterm-256color`, the same as local terminals (the
@@ -441,8 +482,8 @@ replica followed a rename live on a VPS's server (`subscribe`).
     `identify`, `list-workspaces`, `tree`, `new-split`, `new-workspace`
     (its shell on the VPS), `browser open`, `notify`, `set-status`,
     `log`, `folder`, `call`, `rpc`; `edit` said it needs the app.
-- **The phone:** the Mac's phone access (main's) and the server's web client
-  serve different machines; the web client is for a host without a Mac in
-  front of it. They share the HTTP and WebSocket code.
+- **The phone:** at first the Mac's phone access (the app's) and the
+  server's web client served different machines. Replaced by Phase 7: one
+  phone app, served by every server.
 - **Multi-user servers** (Rex's login server): out of scope; one server per
   user account, which is what ssh and Tailscale identity give.

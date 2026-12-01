@@ -35,7 +35,6 @@ impl abromux_cli::Host for App {
             "markdown" | "md" => done(markdown(pos, opts)),
             "claude" | "claude-tab" => done(claude(pos, opts)),
             "do" => crate::lua::run_do(pos, &opts, as_json),
-            "remote" => done(crate::remote::cli(&pos, &opts, as_json)),
             // An action of init.lua: `abromux folder add ~/repos/x --branch y`
             // runs action `folder` with args { "add", "~/repos/x", branch = "y" }.
             _ => {
@@ -48,6 +47,16 @@ impl abromux_cli::Host for App {
 
     fn key_label(&self, name: &str) -> String {
         crate::keymap::default_label(name)
+    }
+
+    /// The Mac's phone settings are the config file's `"remote"` (Settings ›
+    /// Phone Access): changed there, then sent to the server, and the
+    /// running app reloads them.
+    fn phone_set(&self, key: &str, value: Option<Value>) -> Result<(), String> {
+        let s = crate::settings::edit(&["remote", key], value)?;
+        crate::remote::configure(&s.remote)?;
+        let _ = crate::ipc::call("remote.reload", serde_json::json!({}));
+        Ok(())
     }
 
     fn named_source(&self, from: &str) -> bool {

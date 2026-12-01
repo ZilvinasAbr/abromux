@@ -44,6 +44,10 @@ mod tests {
             assert!(find(h).is_some(), "{h} is handled but not in api.rs");
         }
         for m in METHODS {
+            // Phone access is the server's, with the app there or not.
+            if abromux_server::phone::METHODS.contains(&m.name) {
+                continue;
+            }
             assert!(
                 handled.iter().any(|h| h == m.name),
                 "{} is described in api.rs but not handled",

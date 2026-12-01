@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod ipc;
+pub mod remote;
 pub mod servers;
 pub mod skills;
 
@@ -165,7 +166,7 @@ Commands:
   --server <name> <command>...                               (run the command against that server: its app, or the
                                                              server itself while the app is closed)
   remote [status]                                            (phone access over Tailscale: its URL, phones connected)
-  remote enable [--https-port <443|8443|10000>] [--port <n>] (serve the phone app on this Mac's tailnet address with
+  remote enable [--https-port <443|8443|10000>] [--port <n>] (serve the phone app on this machine's tailnet address with
                                                              `tailscale serve`, for its Tailscale user; prints a QR code)
   remote disable | pair                                      (stop serving phones; show the URL and QR code again)
   remote allow|deny <login>                                  (let another Tailscale user in, or not)
@@ -302,7 +303,7 @@ pub trait Host: Send + Sync {
     /// The control socket this CLI talks to.
     fn socket_path(&self) -> std::path::PathBuf;
     /// A command of this binary's own: the app's that need it on this
-    /// machine (`open` a file, `edit`, `config`, `do`, `remote`, `diff`...),
+    /// machine (`open` a file, `edit`, `config`, `do`, `diff`...),
     /// its init.lua actions, or the server's (`folder`). None: not one.
     fn command(
         &self,
@@ -327,6 +328,14 @@ pub trait Host: Send + Sync {
     /// The app's viewer for a Markdown file or image here, if it has one.
     fn view_url(&self, _path: &Path) -> Option<String> {
         None
+    }
+    /// `abromux remote …` changes a phone setting (`phone.json`'s camelCase
+    /// key; None: its default): the server's own, unless the app keeps them
+    /// (a Mac's Settings › Phone Access).
+    fn phone_set(&self, key: &str, value: Option<Value>) -> Result<(), String> {
+        ipc::call("phone.set", json!({ "key": key, "value": value }))
+            .map(drop)
+            .map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -1372,7 +1381,8 @@ fn dispatch(
             return wait_surface(opts, as_json);
         }
         "events" => return events(opts, as_json),
-        "do" | "remote" => return app_only(cmd, pos, opts, as_json),
+        "remote" => return remote::run(&pos, &opts, as_json),
+        "do" => return app_only(cmd, pos, opts, as_json),
         _ => {
             // An action of init.lua: `abromux folder add ~/repos/x --branch y`
             // runs action `folder` with args { "add", "~/repos/x", branch = "y" }.

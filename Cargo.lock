@@ -15,26 +15,20 @@ dependencies = [
  "abromux-plugin",
  "abromux-server",
  "abromux-term",
- "aes-gcm",
  "anyhow",
  "base64",
  "futures",
- "getrandom 0.2.17",
  "gpui",
  "gpui-component",
- "hkdf",
  "http",
  "image",
  "libc",
  "markdown",
  "mlua",
- "p256",
  "portable-pty",
  "qrcode",
  "serde",
  "serde_json",
- "sha1_smol",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -61,6 +55,7 @@ dependencies = [
  "abromux-core",
  "anyhow",
  "libc",
+ "qrcode",
  "serde",
  "serde_json",
 ]
@@ -142,12 +137,18 @@ dependencies = [
  "abromux-core",
  "abromux-model",
  "abromux-vt",
+ "aes-gcm",
  "anyhow",
  "base64",
+ "getrandom 0.2.17",
+ "hkdf",
  "libc",
+ "p256",
  "portable-pty",
+ "serde",
  "serde_json",
  "sha1_smol",
+ "sha2 0.10.9",
 ]
 
 [[package]]

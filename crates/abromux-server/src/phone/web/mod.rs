@@ -1,10 +1,20 @@
 //! The phone app's files, built into the binary: a plain web app (no build
 //! step) with xterm.js 5.5.0 (MIT, `vendor/xterm-LICENSE`) drawing terminals.
-//! Claude tabs show in it as the Mac's own chat page (`claude_chat/`), in a
-//! frame, with `chat-shim.js` standing in for the web view's IPC.
+//! Claude tabs show in it as the Mac's own chat page (the app's
+//! `src/claude_chat/`), in a frame, with `chat-shim.js` standing in for the
+//! web view's IPC.
 
-use crate::claude_chat;
 use std::sync::OnceLock;
+
+/// The app's Claude chat page, which the phone shows Claude tabs in.
+mod claude_chat {
+    pub const PAGE_HTML: &str = include_str!("../../../../../src/claude_chat/page.html");
+    pub const PAGE_CSS: &str = include_str!("../../../../../src/claude_chat/page.css");
+    pub const PAGE_JS: &str = include_str!("../../../../../src/claude_chat/page.js");
+    pub const LOGO_SVG: &str = include_str!("../../../../../assets/icons/claude.svg");
+    pub const HIGHLIGHT_JS: &str =
+        include_str!("../../../../../src/claude_chat/vendor/highlight.min.js");
+}
 
 /// Scripts and styles from the page itself only; the WebSocket to it.
 /// Images in Claude's replies may come from the web, as in the Mac's tab.
@@ -40,7 +50,7 @@ const PNG: &str = "image/png";
 
 /// A file by its path: its content type and bytes.
 pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
-    let nightly = crate::channel::nightly();
+    let nightly = super::host().nightly;
     let icon = |release: &'static [u8], night: &'static [u8]| if nightly { night } else { release };
     Some(match path {
         "/" | "/index.html" => (HTML, include_bytes!("index.html")),
@@ -95,7 +105,7 @@ fn mac_icon(path: &str) -> Option<(&'static str, &'static [u8])> {
     macro_rules! icons {
         ($($name:literal),*) => {
             match path.strip_prefix("/icons/")?.strip_suffix(".svg")? {
-                $($name => include_bytes!(concat!("../../../assets/icons/", $name, ".svg")).as_slice(),)*
+                $($name => include_bytes!(concat!("../../../../../assets/icons/", $name, ".svg")).as_slice(),)*
                 _ => return None,
             }
         };

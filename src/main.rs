@@ -4086,13 +4086,15 @@ fn server_command(args: &[String]) -> i32 {
             version: env!("ABROMUX_VERSION").into(),
             control,
             idle_exit: tailnet.is_none(),
+            name: channel::app_name().into(),
+            nightly: channel::nightly(),
         };
         if let Some(cfg) = &tailnet {
             match abromux_server::tailnet::start(cfg, &socket) {
                 Ok(addrs) => {
                     for a in addrs {
                         eprintln!(
-                            "abromux server: on the tailnet at {a} (web client: http://{a}/)"
+                            "abromux server: on the tailnet at {a}"
                         );
                     }
                 }

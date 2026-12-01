@@ -740,7 +740,6 @@ impl AbroMux {
         let p = named.as_ref().unwrap_or(p);
         let v = match method {
             "system.ping" => json!("pong"),
-            "remote.status" => crate::remote::status(),
             "remote.reload" => {
                 let s = crate::settings::load().map_err(anyhow::Error::msg)?;
                 crate::settings_window::apply(s, cx);
