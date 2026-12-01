@@ -236,6 +236,8 @@ pub struct GitLabView {
     pub(crate) hovered_line: Option<crate::edit::LineKey>,
     /// The file browser's search field.
     pub(crate) tree_search: Entity<InputState>,
+    /// ⌘F's bar and what it found (find.rs).
+    pub(crate) find: crate::find::Find,
     /// The merge request list's filter field.
     pub(crate) list_search: Entity<InputState>,
     /// GitLab's "Search or go to…" over the tab (`/`), while open.
@@ -275,6 +277,7 @@ impl GitLabView {
         if loc.host.is_none() && std::env::var_os("ABROMUX_GITLAB_TOKEN").is_none() {
             loc.host = auth::saved_host();
         }
+        let find = crate::find::Find::new(window, cx);
         let tree_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search (e.g. *.rs)"));
         cx.subscribe(&tree_search, |_, _, _: &InputEvent, cx| cx.notify())
@@ -392,6 +395,7 @@ impl GitLabView {
             pending_path: None,
             width: Rc::new(std::cell::Cell::new(px(1600.))),
             tree_search,
+            find,
             compare: Compare::default(),
             compared: Load::Idle,
             menu: None,
@@ -1225,6 +1229,24 @@ impl GitLabView {
                 cx.stop_propagation();
                 return;
             }
+            // ⌘F finds in the merge request, ⌘G / ⇧⌘G step through it.
+            match k.key.as_str() {
+                "f" if !k.modifiers.shift && self.in_mr() && self.sign_in.is_none() => {
+                    self.open_find(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "g" if self.find.open => {
+                    self.find_step(!k.modifiers.shift, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Typing in the find bar: the keys are its.
+        if self.find_focused(window, cx) {
+            return;
         }
         // Typing in a comment: the keys are the text's.
         if self.boxes.typing(window, cx) || self.more_typing(window, cx) {
@@ -1312,6 +1334,11 @@ impl GitLabView {
             cx.stop_propagation();
             return;
         }
+        if k.key == "escape" && self.find.open {
+            self.close_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // The single-key shortcuts below are letters: in a text field
         // (the file tree's search, say) they're the field's.
         if !self.in_mr() || k.modifiers.modified() || in_field {
@@ -1341,6 +1368,7 @@ impl GitLabView {
         let focused = |f: &Entity<InputState>| f.read(cx).focus_handle(cx).is_focused(window);
         focused(&self.list_search)
             || focused(&self.tree_search)
+            || self.find_focused(window, cx)
             || self
                 .sign_in
                 .as_ref()
@@ -1413,7 +1441,7 @@ impl GitLabView {
         })
     }
 
-    fn in_mr(&self) -> bool {
+    pub(crate) fn in_mr(&self) -> bool {
         self.loc.iid.is_some()
     }
 
@@ -3410,6 +3438,14 @@ impl Render for GitLabView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The selectable lines this frame draws register themselves anew.
         self.sel_drawn.borrow_mut().clear();
+        // Rows that changed since the last search are searched again.
+        self.refresh_find(false, cx);
+        if std::mem::take(&mut self.find.reveal_pending) {
+            cx.on_next_frame(window, |v, _, cx| {
+                v.reveal_in_row();
+                cx.notify();
+            });
+        }
         if let Some(r) = self.review.ready().cloned() {
             self.more_for(&r, window, cx);
             if self.loc.section == Section::Pipelines {
@@ -3511,6 +3547,7 @@ impl Render for GitLabView {
             .line_height(px(21.))
             .text_color(c(TEXT))
             .when(self.sign_in.is_none(), |d| d.child(self.breadcrumb(cx)))
+            .children(self.find_bar(cx))
             .child(div().flex_1().min_h(px(0.)).child(page))
             .children(self.search_overlay(cx));
         Zoomed::new(root, window)

@@ -26,6 +26,7 @@ mod duo;
 mod edit;
 mod emoji;
 mod filter;
+mod find;
 mod gfm;
 pub mod highlight;
 mod jobs;
