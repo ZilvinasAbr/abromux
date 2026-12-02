@@ -188,7 +188,6 @@ impl AbroMux {
                         local: f.local,
                     })
                     .collect(),
-                hidden_links: ws.hidden_links.clone(),
                 pinned: pin_states(ws, scrollback, &self.surface_refs, cx),
                 group: ws
                     .group
@@ -464,7 +463,6 @@ impl AbroMux {
                     self.forwards.entry(id).or_default().push(fw);
                 }
             }
-            ws.hidden_links = state.hidden_links;
             for pin in state.pinned {
                 if let Some((pane, tab)) = pin.at {
                     let id = ws
@@ -474,9 +472,6 @@ impl AbroMux {
                         .map(|s| s.entity_id());
                     if let Some(id) = id {
                         ws.pin(id);
-                        if let Some(l) = pin.link {
-                            ws.pinned_for.insert(id, l);
-                        }
                     }
                 } else if let Some(tab) = pin.hidden {
                     let surface = self.build_tab(tab, id, window, cx);
@@ -488,9 +483,6 @@ impl AbroMux {
                         .and_then(|i| ws.panes().nth(i))
                         .map_or(ws.focused_pane, |p| p.id);
                     ws.pin(surface.entity_id());
-                    if let Some(l) = pin.link {
-                        ws.pinned_for.insert(surface.entity_id(), l);
-                    }
                     ws.hidden.push(crate::workspace::Hidden {
                         surface,
                         pane,
@@ -732,7 +724,6 @@ fn pin_states(
                     hidden: Some(tab_state(&h.surface, scrollback, refs, cx)),
                     pane: panes.iter().position(|p| p.id == h.pane),
                     index: h.index.min(u32::MAX as usize),
-                    link: ws.pinned_for.get(&id).cloned(),
                 });
             }
             panes.iter().enumerate().find_map(|(pi, p)| {
@@ -742,7 +733,6 @@ fn pin_states(
                     hidden: None,
                     pane: None,
                     index: 0,
-                    link: ws.pinned_for.get(&id).cloned(),
                 })
             })
         })

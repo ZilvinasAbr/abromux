@@ -128,23 +128,18 @@ Polling or watching something (PRs, a deploy, CI) with a background command, a m
 
 Clear status pills and progress you set once they no longer apply.
 
-## Pin the tickets, merge requests and tabs you work on
+## Pin the tabs you work on
 
-The user's sidebar lists your workspace's pinned tabs under its row (⌥⌘1…9 and ⌘P show one). Closing a pinned tab only hides it: it keeps running and comes back from the sidebar. When you start on a ticket, or open a merge request, pin it:
+The user's sidebar lists your workspace's pinned tabs under its row (⌥⌘1…9 and ⌘P show one). Closing a pinned tab only hides it: it keeps running and comes back from the sidebar. Pin the tabs your work is about (a ticket's or merge request's page, a server, a long task's terminal):
 
 ```bash
-abromux link add PAY-1423                  # opens it in a hidden pinned tab (a Jira key, a Jira or GitLab URL, or group/project!12)
-abromux link add https://gitlab.example.com/acme/api/-/merge_requests/812
-abromux link                               # the list: the pinned tabs (--json for more)
-abromux link remove PAY-1423               # unpin it: no longer part of this work
-abromux link open PAY-1423 --focus false   # show its tab (made if missing), focus stays put
-abromux tab pin [--surface <ref>]          # pin any tab: a server or a long task's terminal
+abromux tab pin [--surface <ref>]          # pin a tab (default: the one you run in)
 abromux tab unpin [--surface <ref>]        # a hidden one closes
 abromux tab list                           # the pinned tabs, hidden ones too
 abromux close-surface --unpin --surface <ref>   # close a pinned tab for good
 ```
 
-Tabs showing a ticket or merge request are pinned on their own.
+Tabs are pinned by hand only.
 
 ## Other commands
 

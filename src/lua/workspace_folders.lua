@@ -59,20 +59,13 @@ out; `abromux folder repos` lists git repos it knows of on this machine.
 
 Commit in the worktrees as usual: the commits land in the original repo.
 
-## Tickets and merge requests
+## Pinned tabs
 
-Pin the Jira tickets and GitLab merge requests this work is for, so they
-show under the workspace in the sidebar. Each opens in a pinned tab, hidden
-until the user shows it:
-
-    abromux link add PAY-1423
-    abromux link add https://gitlab.example.com/group/project/-/merge_requests/12
-
-Any tab can be pinned, a terminal running a long task too:
-`abromux tab pin [--surface <ref>]`. Closing a pinned tab only hides it.
-`abromux link` lists the pinned tabs; `abromux link remove <key>` (or
-`abromux tab unpin --surface <ref>`) unpins one that's no longer part of the
-work.
+Pin the tabs this work is about (a ticket's or merge request's page, a
+terminal running a long task), so they show under the workspace in the
+sidebar: `abromux tab pin [--surface <ref>]`. Closing a pinned tab only
+hides it. `abromux tab list` lists them; `abromux tab unpin --surface <ref>`
+unpins one that's no longer part of the work.
 
 ## Resources outside this folder
 

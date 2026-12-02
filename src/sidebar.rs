@@ -5,10 +5,9 @@
 //! (`settings::SidebarSettings`), cmux's names for the same things.
 
 use crate::{
-    AbroMux, Hints, SIDEBAR_WIDTH, TITLEBAR_H, focus_selected, hint_pill,
-    links::{DIGITS, Kind, mr_title},
-    one_line,
+    AbroMux, Hints, SIDEBAR_WIDTH, TITLEBAR_H, focus_selected, hint_pill, one_line,
     paths::tilde,
+    pins::DIGITS,
     select_all_on_double_click,
     settings::{IndicatorStyle, Placement, Settings},
     shortcut_digit,
@@ -1349,9 +1348,9 @@ impl AbroMux {
         let active = i == self.active;
         let name = ws.name(cx);
         let claude_running = ws.claude_running(cx);
-        // The selected workspace's links list marks the page on screen, so
-        // a focused link isn't named here too (and the row keeps its height
-        // going from one link to another).
+        // The selected workspace's pinned list marks the tab on screen, so
+        // a focused pinned tab isn't named here too (and the row keeps its
+        // height going from one to another).
         let subtitle = ws
             .focused_surface()
             .filter(|s| !(active && self.is_listed_tab(i, s, cx)))
@@ -1799,7 +1798,7 @@ impl<E: IntoElement> OwnId for E {}
 impl AbroMux {
     /// The selected workspace's pinned tabs, under its row in the sidebar.
     pub(crate) fn render_links(&self, wi: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let items = self.sidebar_items(wi, cx);
+        let items = self.workspaces[wi].pinned_surfaces();
         if items.is_empty() || !cx.global::<Settings>().sidebar.show_links {
             return None;
         }
@@ -1809,10 +1808,9 @@ impl AbroMux {
         let ws = &self.workspaces[wi];
         let grouped = ws.group.is_some();
         let mut rows: Vec<AnyElement> = vec![];
-        for (i, (item, depth)) in items.into_iter().enumerate() {
-            let id = item.tab.entity_id();
+        for (i, (tab, hidden)) in items.into_iter().enumerate() {
+            let id = tab.entity_id();
             let shown = visible.contains(&id);
-            let hidden = item.hidden;
             let group: SharedString = format!("link-{i}").into();
             let fg = if shown {
                 rgb(pal().text)
@@ -1825,26 +1823,13 @@ impl AbroMux {
                 .iter()
                 .find(|st| st.owner == Some(id))
                 .map(|st| st.value.clone());
-            let (icon_name, icon_color) = match &item.link {
-                Some(l) if l.kind != Kind::Web => (l.kind.icon(), l.kind.color()),
-                _ => (item.tab.icon(cx), None),
+            let icon_name = tab.icon(cx);
+            let tab_title = tab.title(cx);
+            let tooltip: SharedString = if hidden {
+                format!("{tab_title} (hidden)").into()
+            } else {
+                tab_title.clone().into()
             };
-            let tab_title = item.tab.title(cx);
-            let tooltip: SharedString = {
-                let what = match &item.link {
-                    Some(l) if l.kind != Kind::Web => match l.label() {
-                        Some(t) => format!("{} · {t}", l.key),
-                        None => l.key.clone(),
-                    },
-                    _ => tab_title.clone(),
-                };
-                if hidden {
-                    format!("{what} (hidden)").into()
-                } else {
-                    what.into()
-                }
-            };
-            let open = item.clone();
             rows.push(
                 div()
                     .id(("link", i))
@@ -1862,67 +1847,21 @@ impl AbroMux {
                     .hover(|d| d.bg(rgba(pal().hover)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let wi = this.active;
-                        this.open_item(wi, &open, true, window, cx);
+                        this.show_pinned(id, true, window, cx);
                     }))
                     .tooltip(move |window, cx| {
                         gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
                     })
-                    // Stacked on the one above: in from it, with a turn.
-                    .when(depth > 0, |d| {
-                        d.ml(px(14. * (depth - 1) as f32 * z)).child(
-                            icon("corner-down-right")
-                                .size(px(11. * z))
-                                .text_color(rgb(pal().muted)),
-                        )
-                    })
+                    .child(icon(icon_name).size(px(12. * z)).text_color(fg))
                     .child(
-                        icon(icon_name)
-                            .size(px(12. * z))
-                            .text_color(icon_color.map_or(fg, rgb)),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11. * z))
+                            .text_color(fg)
+                            .child(tab_title),
                     )
-                    .map(|d| match &item.link {
-                        // A merge request: just what it's about, without the draft
-                        // marker, the ticket or its number (the tooltip has them).
-                        Some(l) if l.kind == Kind::Mr && l.label().is_some() => d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11. * z))
-                                .text_color(fg)
-                                .child(mr_title(l.label().unwrap()).0),
-                        ),
-                        Some(l) if l.kind == Kind::Jira => d
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(130. * z))
-                                    .truncate()
-                                    .text_size(px(11. * z))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(l.short_key()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11. * z))
-                                    .text_color(rgb(pal().muted))
-                                    .children(l.label().map(str::to_string)),
-                            ),
-                        _ => d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11. * z))
-                                .text_color(fg)
-                                .child(tab_title.clone()),
-                        ),
-                    })
                     .children(status.map(|st| {
                         div()
                             .flex_none()

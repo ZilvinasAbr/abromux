@@ -489,7 +489,6 @@ pub fn allowed(method: &str, all: bool) -> bool {
         "events.subscribe",
         "group.list",
         "status.list",
-        "link.list",
         "log.list",
         // init.lua's actions (New Workspace Folder…): a phone can already
         // type into terminals, which is as much as an action can do.

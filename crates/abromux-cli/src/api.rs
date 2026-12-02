@@ -969,30 +969,6 @@ pub const METHODS: &[Method] = &[
         "ref?:string This one",
     ),
     m(
-        "link.list",
-        "link list",
-        "A workspace's sidebar list: its pinned tabs.",
-        "@workspace",
-    ),
-    m(
-        "link.add",
-        "link add",
-        "Open a link in a hidden pinned tab of a workspace, unless a tab shows it.",
-        "@workspace;ref:string A URL, PAY-123 or group/project!iid",
-    ),
-    m(
-        "link.remove",
-        "link remove",
-        "Unpin a listed tab.",
-        "@workspace;ref:string Its number, key, URL or tab ref",
-    ),
-    m(
-        "link.open",
-        "link open",
-        "Show a listed link: its tab, else a new pinned one.",
-        "@workspace;ref?:string Its number, key or URL;all?:boolean Every one;focus?:boolean Focus it",
-    ),
-    m(
         "debug.frame",
         "",
         "Debugging: the last frame's timings.",

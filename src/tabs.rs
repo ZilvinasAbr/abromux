@@ -199,9 +199,6 @@ impl AbroMux {
         if self.workspaces[from].is_pinned(id) {
             self.workspaces[from].pinned.retain(|p| *p != id);
             self.workspaces[to].pin(id);
-            if let Some(l) = self.workspaces[from].pinned_for.remove(&id) {
-                self.workspaces[to].pinned_for.insert(id, l);
-            }
         }
         let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.workspaces[from].status)
             .into_iter()

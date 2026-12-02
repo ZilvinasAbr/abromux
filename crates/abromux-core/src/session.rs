@@ -106,9 +106,6 @@ pub struct WorkspaceState {
     /// port here it was reached at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<ForwardState>,
-    /// Keys of links unpinned here, not pinned again on their own.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hidden_links: Vec<String>,
     /// Its pinned tabs, in the sidebar's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<PinState>,
@@ -137,9 +134,6 @@ pub struct PinState {
     pub pane: Option<usize>,
     #[serde(default)]
     pub index: usize,
-    /// The ticket or merge request it was pinned for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<crate::links::Link>,
 }
 
 impl PinState {
@@ -394,14 +388,12 @@ mod tests {
                     port: 3000,
                     local: 53000,
                 }],
-                hidden_links: vec!["acme/api!3".into()],
                 pinned: vec![
                     PinState {
                         at: Some((0, 1)),
                         hidden: None,
                         pane: None,
                         index: 0,
-                        link: None,
                     },
                     PinState {
                         at: None,
@@ -413,12 +405,6 @@ mod tests {
                         }),
                         pane: Some(0),
                         index: 2,
-                        link: Some(crate::links::Link {
-                            kind: crate::links::Kind::Jira,
-                            key: "PAY-1".into(),
-                            url: "https://acme.atlassian.net/browse/PAY-1".into(),
-                            title: Some("Fix login".into()),
-                        }),
                     },
                 ],
                 focused: 1,

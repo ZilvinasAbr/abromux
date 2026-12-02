@@ -25,7 +25,6 @@ mod keymap;
 mod keys;
 mod layout;
 mod link;
-mod links;
 mod lua;
 mod markdown;
 mod menu;
@@ -377,9 +376,6 @@ struct AbroMux {
     /// The pane area, for drops on its outer edges.
     main_bounds: Rc<Cell<Bounds<Pixels>>>,
     branches: RefCell<HashMap<String, (Instant, Option<String>)>>,
-    /// The Jira a ticket tab was last seen on (`links::sync_links`), for
-    /// bare keys when the config names none.
-    jira_seen: Option<String>,
     hints: Option<Hints>,
     /// Bumped on every modifier change so a stale delayed show does nothing.
     hint_gen: usize,
@@ -467,7 +463,6 @@ impl AbroMux {
             tab_drop: None,
             main_bounds: Default::default(),
             branches: Default::default(),
-            jira_seen: None,
             hints: None,
             hint_gen: 0,
             flash: None,
@@ -601,7 +596,6 @@ impl AbroMux {
                 let synced = this.update_in(cx, |this, window, cx| {
                     this.sync_mr_views(window, cx);
                     this.sync_mr_workspaces(cx);
-                    this.sync_links(cx);
                 });
                 if synced.is_err() {
                     break;
@@ -1576,10 +1570,6 @@ impl AbroMux {
         else {
             return;
         };
-        // A ticket or page this workspace has a tab for already: that tab.
-        if self.reuse_link_tab(wi, &url, window, cx) {
-            return;
-        }
         let ws = &self.workspaces[wi];
         // A link a plugin shows itself (a GitLab merge request) opens as its
         // tab, where a browser would: in a pane of those to the right.
@@ -1630,9 +1620,6 @@ impl AbroMux {
         }) else {
             return;
         };
-        if focus && self.reuse_link_tab(wi, url, window, cx) {
-            return;
-        }
         let claimed = plugins::claiming(url, cx)
             .map(|p| self.make_plugin(p.id, &serde_json::json!({ "url": url }), window, cx));
         let surface = match claimed {
@@ -1678,7 +1665,6 @@ impl AbroMux {
             self.surface_refs.remove(&id);
             let ws = &mut self.workspaces[wi];
             ws.pinned.retain(|p| *p != id);
-            ws.pinned_for.remove(&id);
             let h = ws.hidden.remove(ws.hidden_index(id).unwrap());
             match h.surface {
                 Surface::Terminal(t) => t.update(cx, |t, _| t.close()),
@@ -1696,7 +1682,6 @@ impl AbroMux {
         self.agent_pending.remove(&id);
         let ws = &mut self.workspaces[wi];
         ws.pinned.retain(|p| *p != id);
-        ws.pinned_for.remove(&id);
         self.surface_refs.remove(&id);
         let pane_id = ws
             .panes()
@@ -3598,19 +3583,19 @@ impl Render for AbroMux {
             .on_action(cx.listener(|this, _: &Tab7, w, cx| this.select_tab(Some(6), w, cx)))
             .on_action(cx.listener(|this, _: &Tab8, w, cx| this.select_tab(Some(7), w, cx)))
             .on_action(cx.listener(|this, _: &Tab9, w, cx| this.select_tab(None, w, cx)))
-            .on_action(cx.listener(|this, _: &Link1, w, cx| this.show_link_at(0, w, cx)))
-            .on_action(cx.listener(|this, _: &Link2, w, cx| this.show_link_at(1, w, cx)))
-            .on_action(cx.listener(|this, _: &Link3, w, cx| this.show_link_at(2, w, cx)))
-            .on_action(cx.listener(|this, _: &Link4, w, cx| this.show_link_at(3, w, cx)))
-            .on_action(cx.listener(|this, _: &Link5, w, cx| this.show_link_at(4, w, cx)))
-            .on_action(cx.listener(|this, _: &Link6, w, cx| this.show_link_at(5, w, cx)))
-            .on_action(cx.listener(|this, _: &Link7, w, cx| this.show_link_at(6, w, cx)))
-            .on_action(cx.listener(|this, _: &Link8, w, cx| this.show_link_at(7, w, cx)))
-            .on_action(cx.listener(|this, _: &Link9, w, cx| this.show_link_at(8, w, cx)))
+            .on_action(cx.listener(|this, _: &Link1, w, cx| this.show_pinned_at(0, w, cx)))
+            .on_action(cx.listener(|this, _: &Link2, w, cx| this.show_pinned_at(1, w, cx)))
+            .on_action(cx.listener(|this, _: &Link3, w, cx| this.show_pinned_at(2, w, cx)))
+            .on_action(cx.listener(|this, _: &Link4, w, cx| this.show_pinned_at(3, w, cx)))
+            .on_action(cx.listener(|this, _: &Link5, w, cx| this.show_pinned_at(4, w, cx)))
+            .on_action(cx.listener(|this, _: &Link6, w, cx| this.show_pinned_at(5, w, cx)))
+            .on_action(cx.listener(|this, _: &Link7, w, cx| this.show_pinned_at(6, w, cx)))
+            .on_action(cx.listener(|this, _: &Link8, w, cx| this.show_pinned_at(7, w, cx)))
+            .on_action(cx.listener(|this, _: &Link9, w, cx| this.show_pinned_at(8, w, cx)))
             .on_action(cx.listener(|this, _: &TrackTab, w, cx| this.toggle_pin_tab(w, cx)))
             .on_action(cx.listener(|this, _: &OpenAllLinks, w, cx| {
                 let wi = this.active;
-                this.show_all_links(wi, w, cx);
+                this.show_all_pinned(wi, w, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusLeft, w, cx| this.focus_dir(Dir::Left, w, cx)))
             .on_action(cx.listener(|this, _: &FocusRight, w, cx| this.focus_dir(Dir::Right, w, cx)))
