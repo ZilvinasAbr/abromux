@@ -114,17 +114,7 @@ async fn eval_page(b: &Entity<BrowserView>, js: &str, cx: &AsyncApp) -> Option<S
 
 /// The host of `url` (`https://a.b:8080/x` → `a.b`).
 fn host_of(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let host = rest.split(['/', '?', '#']).next()?;
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    let host = if host.starts_with('[') {
-        host.split_once(']')
-            .map_or(host, |(h, _)| h)
-            .trim_start_matches('[')
-    } else {
-        host.split(':').next().unwrap_or(host)
-    };
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    crate::settings::url_host(url)
 }
 
 /// Whether a cookie for `domain` goes to `host`.
