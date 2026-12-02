@@ -9,5 +9,7 @@ license = "MIT"
 abromux-core = { path = "../abromux-core" }
 anyhow = "1"
 libc = "0.2"
+# `abromux remote pair`: the phone app's address as a QR code
+qrcode = { version = "0.14", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -7,8 +7,12 @@ use anyhow::{Context as _, bail};
 use serde_json::Value;
 use std::{path::PathBuf, process::Command};
 
-/// The `tailscale` binary: on `$PATH`, else where its installers put it.
+/// The `tailscale` binary: `$ABROMUX_TAILSCALE`, else on `$PATH`, else
+/// where its installers put it.
 pub fn binary() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ABROMUX_TAILSCALE").filter(|p| !p.is_empty()) {
+        return Some(p.into());
+    }
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| {
         std::env::split_paths(&p)
             .map(|d| d.join("tailscale"))

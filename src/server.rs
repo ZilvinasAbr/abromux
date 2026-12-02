@@ -730,7 +730,6 @@ impl AbroMux {
         let p = named.as_ref().unwrap_or(p);
         let v = match method {
             "system.ping" => json!("pong"),
-            "remote.status" => crate::remote::status(),
             "remote.reload" => {
                 let s = crate::settings::load().map_err(anyhow::Error::msg)?;
                 crate::settings_window::apply(s, cx);
@@ -1129,7 +1128,12 @@ impl AbroMux {
                 // to the server at once, whether or not the window draws.
                 let follow = p["from"].as_str().is_some_and(|f| f != "app");
                 if follow {
-                    self.follow_model(&events, window, cx);
+                    // Another machine's server: what's on it has no host
+                    // there, and is on that machine here.
+                    let on = str_param(p, "link")
+                        .filter(|l| *l != "local")
+                        .map(String::from);
+                    self.follow_model(&events, on.as_deref(), window, cx);
                 }
                 if let Some(l) = link {
                     l.apply_replica(&events);
@@ -4213,11 +4217,23 @@ impl AbroMux {
     pub(crate) fn follow_model(
         &mut self,
         events: &[abromux_model::Stamped],
+        on: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use abromux_model::Event;
-        let at = |this: &Self, id: u64| this.workspaces.iter().position(|w| w.id as u64 == id);
+        // A workspace by the server's id: from another machine's server
+        // (`on`), only one on that server, renumbered here or not.
+        let at = |this: &Self, id: u64| match on {
+            Some(o) => match this.remote_ids.get(&(o.to_string(), id)) {
+                Some(&here) => this.workspaces.iter().position(|w| w.id == here),
+                None => this
+                    .workspaces
+                    .iter()
+                    .position(|w| w.id as u64 == id && w.host.as_deref() == Some(o)),
+            },
+            None => this.workspaces.iter().position(|w| w.id as u64 == id),
+        };
         // Tabs the change puts somewhere: a workspace it removes keeps them
         // for that.
         let wanted: std::collections::HashSet<u64> = events
@@ -4232,7 +4248,11 @@ impl AbroMux {
         for s in events {
             match &s.event {
                 Event::Removed { id } => {
-                    if let Some(i) = at(self, *id) {
+                    let found = at(self, *id);
+                    if let Some(o) = on {
+                        self.remote_ids.remove(&(o.to_string(), *id));
+                    }
+                    if let Some(i) = found {
                         let ws_id = self.workspaces[i].id;
                         let keep: Vec<(u64, usize, EntityId)> = self.workspaces[i]
                             .panes()
@@ -4263,7 +4283,7 @@ impl AbroMux {
                 }
                 Event::Selected { id: None } => {}
                 Event::Workspace { index, workspace } => {
-                    self.follow_workspace(*index, workspace, window, cx)
+                    self.follow_workspace(*index, workspace, on, window, cx)
                 }
             }
         }
@@ -4296,27 +4316,46 @@ impl AbroMux {
         &mut self,
         index: usize,
         m: &abromux_model::Workspace,
+        on: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A client may name a server (`docker`) or give its address; the
-        // views take the address, as the handlers do.
-        let address = |h: &Option<String>| {
-            h.as_deref().and_then(|h| match crate::servers::resolve(h) {
+        // views take the address, as the handlers do. No host, from another
+        // machine's server (`on`): that machine.
+        let remote = on.is_some();
+        let on_key = on.map(String::from);
+        let on = on.map(String::from);
+        let address = move |h: &Option<String>| match h.as_deref() {
+            Some(h) => match crate::servers::resolve(h) {
                 Ok(a) => a,
                 // Not one it knows: the terminal says why it can't connect.
                 Err(_) => Some(h.to_string()),
-            })
+            },
+            None => on.clone(),
         };
         let host = address(&m.host);
         let mut fresh = None;
-        let wi = match self.workspaces.iter().position(|w| w.id as u64 == m.id) {
+        // Another machine's server numbers its workspaces itself: one here
+        // with that id is the same only if it's on that server.
+        let mapped = on_key
+            .as_ref()
+            .and_then(|o| self.remote_ids.get(&(o.clone(), m.id)).copied());
+        let same = |w: &crate::workspace::Workspace| match mapped {
+            Some(here) => w.id == here,
+            None => w.id as u64 == m.id && (!remote || w.host == host),
+        };
+        let wi = match self.workspaces.iter().position(same) {
             Some(i) => i,
             None => {
-                // The id the client gave it (no workspace here has it), so
-                // the server's model and the views agree.
+                // The id the client gave it, if no workspace here has it, so
+                // the server's model and the views agree; else one of its
+                // own, which goes back to the server with the next proposal.
+                let taken = self.workspaces.iter().any(|w| w.id as u64 == m.id);
                 let next = self.next_ws;
-                self.next_ws = (m.id as usize).saturating_sub(1);
+                if !taken {
+                    self.next_ws = (m.id as usize).saturating_sub(1);
+                }
                 self.building_host = host.clone();
                 let wi = self.create_workspace(
                     m.cwd.clone().filter(|_| host.is_none()),
@@ -4326,6 +4365,10 @@ impl AbroMux {
                 );
                 self.building_host = None;
                 self.next_ws = next.max(m.id as usize);
+                // Renumbered: later changes from that server find it.
+                if taken && let Some(o) = &on_key {
+                    self.remote_ids.insert((o.clone(), m.id), self.workspaces[wi].id);
+                }
                 self.workspaces[wi].host = host.clone();
                 if host.is_some() {
                     self.join_server_group(wi, cx);
@@ -4352,7 +4395,8 @@ impl AbroMux {
         };
         self.rebuild_layout(wi, &m.layout, fresh, &ctx, window, cx);
         // Where it goes in the list.
-        let Some(wi) = self.workspaces.iter().position(|w| w.id as u64 == m.id) else {
+        let id = self.workspaces[wi].id;
+        let Some(wi) = self.workspaces.iter().position(|w| w.id == id) else {
             return;
         };
         let to = index.min(self.workspaces.len() - 1);
@@ -4367,9 +4411,18 @@ impl AbroMux {
         }
     }
 
+    /// View `s` is the model's tab `t`: a terminal the server keeps is that
+    /// one (a new workspace's own first shell may have the same number).
+    fn is_tab(&self, s: &Surface, t: &abromux_model::Tab, cx: &App) -> bool {
+        match (s, &t.held) {
+            (Surface::Terminal(v), Some(h)) => v.read(cx).held_id().as_deref() == Some(h.as_str()),
+            _ => true,
+        }
+    }
+
     /// Whether workspace `wi`'s panes are already `m`: the same splits,
-    /// panes, tabs in order and active tabs.
-    fn has_layout(&self, n: &crate::workspace::Node, m: &abromux_model::Node) -> bool {
+    /// panes, tabs (and terminals) in order and active tabs.
+    fn has_layout(&self, n: &crate::workspace::Node, m: &abromux_model::Node, cx: &App) -> bool {
         use crate::workspace::Node as V;
         use abromux_model::Node as M;
         match (n, m) {
@@ -4379,6 +4432,7 @@ impl AbroMux {
                     && p.tabs.len() == tabs.len()
                     && p.tabs.iter().zip(tabs).all(|(s, t)| {
                         self.surface_refs.get(&s.entity_id()).map(|&n| n as u64) == Some(t.surface)
+                            && self.is_tab(s, t, cx)
                     })
             }
             (
@@ -4396,8 +4450,8 @@ impl AbroMux {
             ) => {
                 matches!(axis, Axis::Vertical) == *vertical
                     && (ratio - r).abs() < 1e-3
-                    && self.has_layout(&children[0], &c[0])
-                    && self.has_layout(&children[1], &c[1])
+                    && self.has_layout(&children[0], &c[0], cx)
+                    && self.has_layout(&children[1], &c[1], cx)
             }
             _ => false,
         }
@@ -4419,7 +4473,7 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_layout(&self.workspaces[wi].root, layout) {
+        if self.has_layout(&self.workspaces[wi].root, layout, cx) {
             return;
         }
         let number =
@@ -4514,8 +4568,15 @@ impl AbroMux {
                 let mut out = vec![];
                 for t in tabs {
                     if let Some(s) = pool.remove(&t.surface) {
-                        out.push(s);
-                        continue;
+                        if self.is_tab(&s, t, cx) {
+                            out.push(s);
+                            continue;
+                        }
+                        // Not that terminal (a new shell with its number):
+                        // it goes, and the model's is attached instead, with
+                        // the number.
+                        self.surface_refs.remove(&s.entity_id());
+                        pool.insert(t.surface + (1 << 40), s);
                     }
                     // A page, or a plugin's tab, from what the model says. The
                     // built-in browser, whatever `browser.engine` says: a

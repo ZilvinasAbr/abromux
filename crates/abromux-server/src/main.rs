@@ -194,6 +194,7 @@ fn serve(args: &[String]) -> i32 {
             control: Some(control),
             // On the tailnet, it stays up for whoever comes.
             idle_exit: idle_exit && tailnet.is_none(),
+            ..Default::default()
         };
         // A listener that can't start stops the server: one asked to be on
         // the tailnet but isn't would only look like it is.
@@ -202,7 +203,7 @@ fn serve(args: &[String]) -> i32 {
                 Ok(addrs) => {
                     for a in addrs {
                         eprintln!(
-                            "abromux-server: on the tailnet at {a} (web client: http://{a}/)"
+                            "abromux-server: on the tailnet at {a} (the phone app: `abromux remote enable`)"
                         );
                     }
                 }

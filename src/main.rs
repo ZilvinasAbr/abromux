@@ -317,6 +317,9 @@ struct AbroMux {
     active: usize,
     next_id: usize,
     next_ws: usize,
+    /// Workspaces another machine's server numbers as one here already is:
+    /// (that server's address, its id) → the id here.
+    remote_ids: std::collections::HashMap<(String, u64), usize>,
     /// The folder of the workspace whose terminals are being made before
     /// it's in `workspaces` (new or restored), for their env.
     building_home: Option<std::path::PathBuf>,
@@ -429,6 +432,7 @@ impl AbroMux {
             active: 0,
             next_id: 1,
             next_ws: 0,
+            remote_ids: Default::default(),
             building_home: None,
             building_env: Default::default(),
             building_host: None,
@@ -4113,13 +4117,15 @@ fn server_command(args: &[String]) -> i32 {
             version: env!("ABROMUX_VERSION").into(),
             control,
             idle_exit: tailnet.is_none(),
+            name: channel::app_name().into(),
+            nightly: channel::nightly(),
         };
         if let Some(cfg) = &tailnet {
             match abromux_server::tailnet::start(cfg, &socket) {
                 Ok(addrs) => {
                     for a in addrs {
                         eprintln!(
-                            "abromux server: on the tailnet at {a} (web client: http://{a}/)"
+                            "abromux server: on the tailnet at {a}"
                         );
                     }
                 }

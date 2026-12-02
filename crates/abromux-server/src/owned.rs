@@ -156,7 +156,9 @@ pub fn call(model: &mut Model, method: &str, p: &Value) -> Result<Option<Outcome
     let Some(id) = model.target(p) else {
         return Ok(None);
     };
-    let i = model.workspaces.iter().position(|w| w.id == id).unwrap();
+    let Some(i) = model.workspaces.iter().position(|w| w.id == id) else {
+        return Err(format!("no workspace:{id}"));
+    };
     let r = format!("workspace:{id}");
     match method {
         "workspace.list" => {
