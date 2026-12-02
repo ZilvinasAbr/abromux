@@ -167,6 +167,11 @@ impl Term {
         if self.vt.is_some() {
             return;
         }
+        // The PTY's own size: an app holding the descriptor resizes it
+        // there, so `size` may still be the one it was started at.
+        if let Ok(s) = self.master.get_size() {
+            self.size = (s.cols, s.rows);
+        }
         let t = snapshot
             .and_then(|s| abromux_vt::Terminal::from_snapshot(s, true).ok())
             .or_else(|| abromux_vt::Terminal::new(self.size.0, self.size.1, true).ok());

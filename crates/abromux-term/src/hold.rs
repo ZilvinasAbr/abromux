@@ -308,16 +308,31 @@ mod tests {
         };
         write(&h.fd, "echo $PROBE-$((40+2))\n");
         read_until(&h.fd, "held-42");
+        // The app sizes the pane on the descriptor itself, so the server
+        // never hears of it.
+        let ws = libc::winsize {
+            ws_row: 43,
+            ws_col: 123,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe { libc::ioctl(h.fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
         // Let go (quit): it keeps running and the server reads it meanwhile.
-        write(&h.fd, "sleep 0.3; echo later-$((1+1))\n");
+        // A line as wide as the pane, drawn as a program sized to it would.
+        write(
+            &h.fd,
+            "sleep 0.3; echo later-$((1+1)); printf 'W%.0s' $(seq 110); echo END\n",
+        );
         let id = h.id.clone();
         drop(h);
         std::thread::sleep(Duration::from_millis(800));
         let mut h = Held::attach(&id).unwrap();
         // What it printed meanwhile: in the backlog, or (the server parsed
         // it) in the screen the server left where the app looks for its own.
-        let screen = take_snapshot(&id)
-            .and_then(|s| crate::ghostty::Terminal::from_snapshot(&s, true).ok())
+        let parsed = take_snapshot(&id)
+            .and_then(|s| crate::ghostty::Terminal::from_snapshot(&s, true).ok());
+        let screen = parsed
+            .as_ref()
             .map(|t| t.screen_text())
             .unwrap_or_default();
         let backlog = String::from_utf8_lossy(&h.backlog);
@@ -325,6 +340,16 @@ mod tests {
             backlog.contains("later-2") || screen.contains("later-2"),
             "backlog {backlog:?}, screen {screen:?}"
         );
+        // The server's screen is the pane's size, not the one it was
+        // started at, so the wide line comes back whole.
+        if let Some(mut t) = parsed {
+            assert_eq!(t.frame().cols, 123, "screen {screen:?}");
+            let wide = format!("{}END", "W".repeat(110));
+            assert!(
+                screen.lines().any(|l| l.contains(&wide)),
+                "screen {screen:?}"
+            );
+        }
         write(&h.fd, "echo again\n");
         read_until(&h.fd, "again");
         assert!(Held::attach(&id).is_err(), "one app per terminal");
