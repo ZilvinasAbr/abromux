@@ -54,6 +54,12 @@ impl abromux_cli::Host for App {
     /// Phone Access): changed there, then sent to the server, and the
     /// running app reloads them.
     fn phone_set(&self, key: &str, value: Option<Value>) -> Result<(), String> {
+        // Another server's (`--server vps remote enable`): its own settings.
+        if abromux_cli::elsewhere() {
+            return ipc::call("phone.set", json!({ "key": key, "value": value }))
+                .map(drop)
+                .map_err(|e| format!("{e:#}"));
+        }
         let s = crate::settings::edit(&["remote", key], value)?;
         crate::remote::configure(&s.remote)?;
         let _ = crate::ipc::call("remote.reload", serde_json::json!({}));

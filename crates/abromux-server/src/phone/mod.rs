@@ -285,6 +285,9 @@ static NEXT_CLIENT: AtomicU64 = AtomicU64::new(0);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 /// The settings serving now, once serving started at all.
 static APPLIED: Mutex<Option<Config>> = Mutex::new(None);
+/// Taking the old address off the tailnet: None while it runs (or never
+/// did), then how it went. `abromux remote disable` waits for it.
+static UNSERVED: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
 struct Running {
     port: u16,
@@ -433,16 +436,32 @@ fn start_with(cfg: Config) {
     if let Some(old) = old.filter(|o| {
         o.enabled && (!cfg.enabled || o.port != cfg.port || o.https_port != cfg.https_port)
     }) {
+        *UNSERVED.lock().unwrap() = None;
         std::thread::spawn(move || {
-            if let Err(e) = unserve(&old) {
+            let r = unserve(&old);
+            if let Err(e) = &r {
                 eprintln!("abromux phone: {e}");
             }
+            *UNSERVED.lock().unwrap() = Some(r);
         });
     }
     if !cfg.enabled {
         return;
     }
-    let listener = match TcpListener::bind(("127.0.0.1", cfg.port)) {
+    // The old listener may not have let go of the port yet: a moment for it.
+    let bind = || {
+        let mut tries = 0;
+        loop {
+            match TcpListener::bind(("127.0.0.1", cfg.port)) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
+    };
+    let listener = match bind() {
         Ok(l) => l,
         Err(e) => {
             let error = format!("can't listen on 127.0.0.1:{}: {e}", cfg.port);
@@ -547,6 +566,11 @@ pub fn status() -> Value {
         "keep_awake": cfg.keep_awake,
         "awake": awake::held(),
         "push_subscriptions": push::subscriptions().len(),
+        "unserved": match &*UNSERVED.lock().unwrap() {
+            None => Value::Null,
+            Some(Ok(())) => json!(true),
+            Some(Err(e)) => json!(e),
+        },
     })
 }
 
@@ -885,11 +909,34 @@ fn control_call(method: &str, params: Value) -> Result<Value, String> {
     }
 }
 
-/// While serving: notifications to phones, and a Mac kept awake while
-/// agents work.
+/// The settings serving now, for what the server tells phones itself.
+fn applied() -> Option<Config> {
+    APPLIED.lock().unwrap().clone().filter(|c| c.enabled)
+}
+
+/// A notification the server took itself (no app on this machine to
+/// show it): to the phones. `ev` is as the app's `notification` event is
+/// (`title`, `body`, `surface`, `workspace`). Called on the server's loop,
+/// so the work (naming the workspace asks the control socket) is a thread's.
+pub fn notified(ev: Value) {
+    if local_app() {
+        return;
+    }
+    let Some(cfg) = applied() else { return };
+    std::thread::spawn(move || notify(&cfg, &ev));
+}
+
+/// While serving: the app's notifications to phones, and a Mac kept awake
+/// while agents work. Only an app on this machine has events to follow;
+/// without one, the server sends what it takes itself (`notified`).
 fn watch(cfg: &Config, generation: u64) {
     let mut last_check = Instant::now() - Duration::from_secs(3600);
     while current(generation) {
+        if !local_app() {
+            awake::set(false);
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
         let Ok(mut conn) = UnixStream::connect(&host().control) else {
             std::thread::sleep(Duration::from_secs(2));
             continue;
@@ -902,10 +949,26 @@ fn watch(cfg: &Config, generation: u64) {
         let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
         let mut reader = BufReader::new(conn);
         let mut line = String::new();
+        // Its answer first: refused (the app went in between), try again.
+        match reader.read_line(&mut line) {
+            Ok(n) if n > 0 => {}
+            _ => {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        }
+        if serde_json::from_str::<Value>(&line).map_or(true, |v| v["ok"] != true) {
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
         loop {
             if !current(generation) {
                 awake::set(false);
                 return;
+            }
+            // The app left (or another took its place): start over.
+            if !local_app() {
+                break;
             }
             if cfg.keep_awake && last_check.elapsed() >= Duration::from_secs(30) {
                 last_check = Instant::now();

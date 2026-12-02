@@ -183,17 +183,34 @@ fn phone_server(name: &str) -> (Server, PathBuf, u16) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let ts = fake_tailscale(&dir);
-    let port = 18_000 + (std::process::id() % 1000) as u16 + if name == "b" { 1000 } else { 0 };
+    // Each test its own port (they run at once).
+    let slot = match name {
+        "a" => 0,
+        "b" => 1000,
+        _ => 2000,
+    };
+    let port = 18_000 + (std::process::id() % 1000) as u16 + slot;
     std::fs::write(
         dir.join("phone.json"),
-        json!({ "enabled": true, "port": port, "keepAwake": false }).to_string(),
+        // Alerts at once: the machine running the test is in use.
+        json!({ "enabled": true, "port": port, "keepAwake": false, "pushWhenIdle": 0 }).to_string(),
     )
     .unwrap();
+    // A stand-in curl: each push is a line in `pushed`, answered 201.
+    let curl = dir.join("curl");
+    std::fs::write(
+        &curl,
+        format!("#!/bin/sh\ncat >/dev/null\necho \"$@\" >> {}/pushed\nprintf 201\n", dir.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
     let server = Server(
         Command::new(env!("CARGO_BIN_EXE_abromux-server"))
             .args(["serve", "--no-idle-exit", "--socket"])
             .arg(dir.join("server.sock"))
             .env("ABROMUX_TAILSCALE", ts)
+            .env("ABROMUX_CURL", curl)
             .env("SHELL", "/bin/sh")
             .spawn()
             .unwrap(),
@@ -298,8 +315,13 @@ fn with_no_app_the_server_answers_the_phone() {
     assert_eq!(start["ok"], true, "{start}");
     assert!(start["result"]["vt"].is_string(), "{start}");
     let stream = start["id"].as_u64().unwrap();
+    // A second phone on the same terminal hears the size the first sets.
+    let mut other = Ws::open(port, ORIGIN).unwrap();
+    let watching = other.call("surface.stream", json!({ "surface": surface }));
+    let watching = watching["id"].as_u64().unwrap();
     let own = ws.call("surface.own", json!({ "surface": surface, "cols": 60, "rows": 20, "take": true }));
     assert!(own["result"]["owner"].as_str().is_some_and(|o| o.starts_with("phone:")), "{own}");
+    until(&mut other, watching, |d| d["resize"] == json!([60, 20]));
     let typed = ws.call("surface.send_text", json!({ "surface": surface, "text": "echo from-the-phone-$((6*7))", "raw": true }));
     assert_eq!(typed["ok"], true, "{typed}");
     let key = ws.call("surface.send_key", json!({ "surface": surface, "key": "enter" }));
@@ -312,6 +334,22 @@ fn with_no_app_the_server_answers_the_phone() {
         }
         String::from_utf8_lossy(&seen).contains("from-the-phone-42")
     });
+
+    // Tabs [first, b, c] with b active: closing the first keeps b active.
+    let b = ws.call("surface.create", json!({ "workspace": wref, "type": "terminal" }));
+    let b = b["result"]["ref"].as_str().unwrap().to_string();
+    let c = ws.call("surface.create", json!({ "workspace": wref, "type": "terminal", "focus": false }));
+    let c = c["result"]["ref"].as_str().unwrap().to_string();
+    let tree = ws.call("workspace.tree", json!({ "workspace": wref }));
+    assert_eq!(tree["result"][0]["panes"][0]["surfaces"][1]["active"], true, "{tree}");
+    // (the first stays: it's the one the rest of this test types into)
+    let closed = ws.call("surface.close", json!({ "surface": c }));
+    assert_eq!(closed["ok"], true, "{closed}");
+    let tree = ws.call("workspace.tree", json!({ "workspace": wref }));
+    let tabs = tree["result"][0]["panes"][0]["surfaces"].as_array().unwrap().clone();
+    let active: Vec<_> = tabs.iter().filter(|t| t["active"] == true).map(|t| t["ref"].clone()).collect();
+    assert_eq!(active, vec![json!(b)], "{tree}");
+    ws.call("surface.close", json!({ "surface": b }));
 
     // A second tab, then closed: the tab and its terminal go.
     let tab = ws.call("surface.create", json!({ "workspace": wref, "type": "terminal", "focus": false }));
@@ -338,6 +376,67 @@ fn with_no_app_the_server_answers_the_phone() {
         }
         assert!(Instant::now() < end, "still there: {tree}");
         std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A POST from the page, as `tailscale serve` passes it on.
+fn post(port: u16, path: &str, body: &Value) -> String {
+    let mut s = connect(port);
+    let body = body.to_string();
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: {HOST}:8443\r\nOrigin: {ORIGIN}\r\n\
+         Tailscale-User-Login: me@example.com\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn with_no_app_the_server_pushes_its_notifications() {
+    use base64::Engine as _;
+    let (_server, dir, port) = phone_server("c");
+    // A phone that turned alerts on (its keys, as a browser makes them).
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).unwrap();
+    let key = loop {
+        if let Ok(k) = p256::SecretKey::from_slice(&seed) {
+            break k;
+        }
+        seed[0] = seed[0].wrapping_add(1);
+    };
+    use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let p256dh = b64.encode(key.public_key().to_encoded_point(false).as_bytes());
+    let auth = b64.encode([7u8; 16]);
+    let r = post(
+        port,
+        "/api/push/subscribe",
+        &json!({ "endpoint": "https://push.example/phone-1", "keys": { "p256dh": p256dh, "auth": auth } }),
+    );
+    assert!(r.contains("\"ok\":true"), "{r}");
+
+    // An agent on this host says it's done; no app is here to show it.
+    let n = control(
+        &dir.join("abromux.sock"),
+        "notification.create",
+        json!({ "title": "Build done", "body": "all green" }),
+    );
+    assert_eq!(n["ok"], true, "{n}");
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pushed = std::fs::read_to_string(dir.join("pushed")).unwrap_or_default();
+        if pushed.contains("https://push.example/phone-1") {
+            assert!(pushed.contains("aes128gcm"), "{pushed}");
+            break;
+        }
+        assert!(Instant::now() < end, "never pushed");
+        std::thread::sleep(Duration::from_millis(50));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

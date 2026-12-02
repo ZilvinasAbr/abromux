@@ -34,6 +34,20 @@ fn owner_of(id: &str) -> Option<String> {
     OWNERS.lock().unwrap().as_ref()?.get(id).cloned()
 }
 
+/// The phones streaming each terminal (its streams' writers and
+/// subscription numbers), so a size one sets reaches the others.
+type Stream = (u64, ws::Writer, u64);
+static STREAMS: Mutex<Option<HashMap<String, Vec<Stream>>>> = Mutex::new(None);
+static NEXT_STREAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tell everyone streaming terminal `id` (as the app's streams do).
+fn tell(id: &str, data: Value) {
+    let streams = STREAMS.lock().unwrap();
+    for (_, w, n) in streams.as_ref().and_then(|s| s.get(id)).into_iter().flatten() {
+        let _ = w.text(&json!({ "sub": n, "data": data }).to_string());
+    }
+}
+
 /// A phone connection's ways in to the terminals it types into.
 #[derive(Default)]
 pub struct Inputs(Mutex<HashMap<String, UnixStream>>);
@@ -170,11 +184,15 @@ pub fn relay(
                     height: 0,
                 };
                 inputs.send(&tid, &client, &wire::frame(wire::RESIZE, &size.encode()))?;
-                OWNERS
+                let was = OWNERS
                     .lock()
                     .unwrap()
                     .get_or_insert_default()
                     .insert(tid.clone(), client.clone());
+                tell(&tid, json!({ "resize": [cols, rows] }));
+                if was.as_deref() != Some(client.as_str()) {
+                    tell(&tid, json!({ "owner": client }));
+                }
             }
             Ok(json!({ "owner": owner_of(&tid), "cols": cols, "rows": rows }))
         })()),
@@ -218,6 +236,14 @@ fn stream(
     if let Ok(c) = conn.try_clone() {
         subs.lock().unwrap().insert(n, c);
     }
+    let key = NEXT_STREAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    STREAMS
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .entry(tid.clone())
+        .or_default()
+        .push((key, writer.clone(), n));
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut dec = wire::Decoder::default();
     let mut buf = vec![0u8; 64 * 1024];
@@ -251,6 +277,14 @@ fn stream(
             break false;
         }
     };
+    if let Some(s) = STREAMS.lock().unwrap().as_mut()
+        && let Some(v) = s.get_mut(&tid)
+    {
+        v.retain(|(k, _, _)| *k != key);
+        if v.is_empty() {
+            s.remove(&tid);
+        }
+    }
     if closed {
         let _ = writer.text(&json!({ "sub": n, "data": { "closed": true } }).to_string());
     }

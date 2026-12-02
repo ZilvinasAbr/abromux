@@ -355,7 +355,10 @@ fn connect(target: &Target) -> Result<(BufReader<UnixStream>, UnixStream), Strin
         }
         _ => {}
     }
-    let app = ask(json!({ "op": "app", "owner": abromux_term::remote::owner() }))?;
+    // `local`: this machine's server (the phone's calls are this app's to
+    // answer there), not one reached over ssh or the tailnet.
+    let local = matches!(target, Target::Local(_));
+    let app = ask(json!({ "op": "app", "owner": abromux_term::remote::owner(), "local": local }))?;
     if app["ok"] != true {
         return Err(app["error"].as_str().unwrap_or("refused").to_string());
     }

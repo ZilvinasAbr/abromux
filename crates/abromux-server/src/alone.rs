@@ -278,7 +278,25 @@ impl Server {
                 }
                 self.flush(app);
             }
-            None => self.away.extend(stamped),
+            None => {
+                // Kept for the next app: only the last change to each
+                // workspace matters, so a host no app comes to doesn't keep
+                // every one.
+                for s in stamped {
+                    let id = match &s.event {
+                        Event::Workspace { workspace, .. } => Some(workspace.id),
+                        Event::Removed { id } => Some(*id),
+                        Event::Selected { .. } => None,
+                    };
+                    self.away.retain(|k| match (&k.event, id) {
+                        (Event::Workspace { workspace, .. }, Some(i)) => workspace.id != i,
+                        (Event::Removed { id: r }, Some(i)) => *r != i,
+                        (Event::Selected { .. }, None) => false,
+                        _ => true,
+                    });
+                    self.away.push(s);
+                }
+            }
         }
     }
 
@@ -417,7 +435,14 @@ impl Server {
         fn remove(n: Node, surface: u64) -> Option<Node> {
             match n {
                 Node::Pane { id, mut tabs, active } => {
+                    // The active tab stays active: one before it going
+                    // moves it down by one.
+                    let at = tabs.iter().position(|t| t.surface == surface);
                     tabs.retain(|t| t.surface != surface);
+                    let active = match at {
+                        Some(i) if i < active => active - 1,
+                        _ => active,
+                    };
                     (!tabs.is_empty()).then(|| Node::Pane {
                         id,
                         active: active.min(tabs.len() - 1),

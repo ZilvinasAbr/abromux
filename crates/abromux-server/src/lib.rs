@@ -428,6 +428,7 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
         state: control::State::load(control::state_path(path)),
         app: None,
         app_owner: None,
+        app_local: None,
         host_id: host_id(&path.with_file_name("host-id")),
         held_dir: path.with_file_name("held"),
         ports: None,
@@ -616,6 +617,9 @@ struct Server {
     app: Option<u64>,
     /// Which app that is (`owner`, as its streams say).
     app_owner: Option<String>,
+    /// Whether it's linked from this machine, as it says (`local`; an older
+    /// app doesn't say).
+    app_local: Option<bool>,
     /// This machine, as `hello` says: made once, kept beside the socket.
     host_id: String,
     /// Terminals whose output ended before their program was reaped: the
@@ -1075,6 +1079,7 @@ impl Server {
             }
             Some("app") => {
                 self.app_owner = req["owner"].as_str().map(String::from);
+                self.app_local = req["local"].as_bool();
                 self.attach_app(cid)
             }
             // The app's model as the replica has it (abromux_model).
@@ -1643,15 +1648,29 @@ impl Server {
     /// kept for it). None for any other request, or one about a workspace
     /// the server's model doesn't have (the app answers those).
     /// Whether the app attached is this machine's (it answers a phone's
-    /// calls), for phone access.
+    /// calls), for phone access: as it says, or for an app that doesn't
+    /// say, its owner (hostname and uid) is this server's.
     fn note_app(&self) {
         let here = self.app.is_some()
-            && self.app_owner.as_deref() == Some(abromux_core::dial::owner().as_str());
+            && self.app_local.unwrap_or_else(|| {
+                self.app_owner.as_deref() == Some(abromux_core::dial::owner().as_str())
+            });
         phone::set_local_app(here);
     }
 
     fn own(&mut self, req: &Value) -> Option<Value> {
         let method = req["method"].as_str()?;
+        // A notification with no app on this machine to show it: the
+        // phones get it from the server (the request goes on as it would).
+        if method == "notification.create" && !phone::local_app() {
+            let p = &req["params"];
+            let surface = p["caller"]["surface"].as_str().or(p["surface"].as_str());
+            let workspace = self.state.model.target(p).map(|id| format!("workspace:{id}"));
+            phone::notified(json!({
+                "title": p["title"], "body": p["body"],
+                "surface": surface, "workspace": workspace,
+            }));
+        }
         // Phone access is the server's, with an app attached or not.
         if let Some(r) = phone::call(method, req.get("params").unwrap_or(&Value::Null)) {
             let id = req.get("id").cloned().unwrap_or(Value::Null);
