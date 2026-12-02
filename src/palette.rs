@@ -1,8 +1,8 @@
 //! The command palette (⌘⇧P) and the switcher (⌘P), as in cmux.
 //!
 //! ⌘P is one list searching every workspace and every workspace's tabs
-//! (pinned ones first, hidden ones too, then its other tabs and its
-//! suggested links), each tab tagged with its workspace, whose name it
+//! (pinned ones first, hidden ones too, then its other tabs), each tab
+//! tagged with its workspace, whose name it
 //! matches too. Tab (or ⇧Tab) narrows it to this workspace's tabs, and
 //! back; ↑ ↓ pick a row, Enter goes there.
 //!
@@ -71,7 +71,7 @@ pub(crate) struct Prompt {
 enum Scope {
     /// Every workspace and every workspace's tabs.
     All,
-    /// The tabs (and suggestions) of the workspace you're on.
+    /// The tabs of the workspace you're on.
     Here,
 }
 
@@ -83,8 +83,6 @@ enum Target {
     Workspace(usize),
     /// A tab, hidden or not, in any workspace.
     Tab(EntityId),
-    /// A suggested link of workspace `.0` (by id), opened in a pinned tab.
-    Link(usize, crate::links::Link),
     Mr(crate::gitlab::model::MrKey),
     /// A prompt's item, by id.
     Choice(String),
@@ -102,7 +100,7 @@ struct Entry {
     icon: Option<(&'static str, Option<u32>)>,
     /// The workspace or tab you're on now.
     current: bool,
-    /// ⌘P: a tab (or suggestion) of the workspace you're on, so listed
+    /// ⌘P: a tab of the workspace you're on, so listed
     /// when narrowed to it.
     here: bool,
     /// ⌘P: the name of the tab's workspace, shown beside it in the full list.
@@ -576,19 +574,10 @@ impl AbroMux {
                     self.restore_focus(p.prev_focus, window, cx);
                 }
             }
-            Target::Link(ws, link) => match self.ws_index(ws) {
-                Some(wi) => {
-                    if wi != self.active {
-                        self.select_workspace(wi, window, cx);
-                    }
-                    self.show_link(wi, &link, true, false, window, cx);
-                }
-                None => self.restore_focus(p.prev_focus, window, cx),
-            },
         }
     }
 
-    /// Workspace `wi`'s tabs and suggestions as ⌘P rows.
+    /// Workspace `wi`'s tabs as ⌘P rows.
     fn tab_entries(&self, wi: usize, cx: &App) -> Vec<Entry> {
         let ws = &self.workspaces[wi];
         let focused = ws.focused_surface().map(|s| s.entity_id());
@@ -624,35 +613,24 @@ impl AbroMux {
         for (i, it) in items.iter().enumerate() {
             let keys = (i < crate::links::DIGITS)
                 .then(|| crate::keymap::default_label(&format!("link{}", i + 1)).into());
-            match (&it.tab, &it.link) {
-                (Some((s, hidden)), link) => {
-                    listed.push(s.entity_id());
-                    let state = if *hidden { "pinned, hidden" } else { "pinned" };
-                    out.push(Entry {
-                        title: title_of(s, link.as_ref()).into(),
-                        subtitle: subtitle(vec![state.into(), detail(s).unwrap_or_default()]),
-                        keywords: link.iter().map(|l| l.key.clone()).collect(),
-                        keys,
-                        target: Target::Tab(s.entity_id()),
-                        icon: icon_of(s, link.as_ref()),
-                        current: Some(s.entity_id()) == focused,
-                        here: false,
-                        workspace: None,
-                    });
-                }
-                (None, Some(l)) => out.push(Entry {
-                    title: title_of_link(l).into(),
-                    subtitle: subtitle(vec!["suggested".into(), l.url.clone()]),
-                    keywords: vec![l.key.clone()],
-                    keys,
-                    target: Target::Link(ws.id, l.clone()),
-                    icon: Some((l.kind.icon(), l.kind.color())),
-                    current: false,
-                    here: false,
-                    workspace: None,
-                }),
-                (None, None) => {}
-            }
+            let (s, link) = (&it.tab, it.link.as_ref());
+            listed.push(s.entity_id());
+            let state = if it.hidden {
+                "pinned, hidden"
+            } else {
+                "pinned"
+            };
+            out.push(Entry {
+                title: title_of(s, link).into(),
+                subtitle: subtitle(vec![state.into(), detail(s).unwrap_or_default()]),
+                keywords: link.iter().map(|l| l.key.clone()).collect(),
+                keys,
+                target: Target::Tab(s.entity_id()),
+                icon: icon_of(s, link),
+                current: Some(s.entity_id()) == focused,
+                here: false,
+                workspace: None,
+            });
         }
         // Pinned ones come first; the rest follow in layout order.
         let rest: Vec<Entry> = ws
@@ -673,14 +651,7 @@ impl AbroMux {
                 }
             })
             .collect();
-        // Suggestions go last, after the open tabs.
-        let split = out
-            .iter()
-            .position(|e| matches!(e.target, Target::Link(..)))
-            .unwrap_or(out.len());
-        let suggestions = out.split_off(split);
         out.extend(rest);
-        out.extend(suggestions);
         out
     }
 
@@ -1181,14 +1152,6 @@ fn rank(entries: &[Entry], query: &str, keep: impl Fn(&Entry) -> bool) -> Vec<(u
         // Best score first; ties keep palette order.
         scored.sort_by_key(|(score, i, _)| (-score, *i));
         scored.into_iter().map(|(_, i, pos)| (i, pos)).collect()
-    }
-}
-
-/// A suggested link's row title: its key and title.
-fn title_of_link(l: &crate::links::Link) -> String {
-    match l.label() {
-        Some(t) => format!("{} {t}", l.short_key()),
-        None => l.short_key(),
     }
 }
 

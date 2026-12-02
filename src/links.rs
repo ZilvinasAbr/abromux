@@ -1,5 +1,5 @@
 //! A workspace's links: the Jira tickets, GitLab merge requests and pages
-//! its pinned tabs (`crate::pins`) show, and the suggested ones. The
+//! its pinned tabs (`crate::pins`) show. The
 //! selected workspace lists them in the sidebar, under its row; ⌥⌘1…9 (or
 //! a click) shows one, in the tab already showing it if there is one
 //! (hidden or not), else in a new pinned tab in the workspace's link pane
@@ -14,10 +14,7 @@
 //!
 //! Tabs showing tickets and merge requests are pinned on their own;
 //! `abromux link add` opens anything in a hidden pinned tab, ⌥⌘T pins any
-//! tab. Its merge requests from its branches (the merge requests
-//! cache's "This workspace") and links tracked before tabs were pinned (`links`)
-//! are suggested under them. Unpinning one, or dismissing a suggestion,
-//! keeps it from coming back on its own.
+//! tab. Unpinning one keeps it from being pinned again on its own.
 
 pub use abromux_core::links::*;
 
@@ -46,7 +43,7 @@ pub fn surface_link(s: &Surface, cx: &App) -> Option<(Kind, String, String)> {
 }
 
 impl AbroMux {
-    /// The Jira a bare key is on: the config's, else the one a tracked
+    /// The Jira a bare key is on: the config's, else the one a pinned
     /// ticket is on.
     pub(crate) fn jira_base(&self, cx: &App) -> Option<String> {
         cx.global::<Settings>()
@@ -57,7 +54,7 @@ impl AbroMux {
             .or_else(|| {
                 self.workspaces
                     .iter()
-                    .flat_map(|w| &w.links)
+                    .flat_map(|w| w.pinned_for.values())
                     .find(|l| l.kind == Kind::Jira)
                     .and_then(|l| origin(&l.url))
             })
@@ -117,104 +114,55 @@ impl AbroMux {
         )
     }
 
-    /// Workspace `wi`'s sidebar list: its pinned tabs, then the suggested
-    /// links (the merge requests from its branches, and links tracked
-    /// before tabs were pinned) that no tab shows. A merge request stacked
-    /// on another comes right after it, within each part.
+    /// Workspace `wi`'s sidebar list: its pinned tabs. A merge request
+    /// stacked on another comes right after it.
     pub(crate) fn sidebar_items(&self, wi: usize, cx: &App) -> Vec<(Item, usize)> {
         let ws = &self.workspaces[wi];
         let st = gitlab::store(cx).read(cx);
-        let mr_title = |key: &str| {
-            MrKey::parse(key)
-                .and_then(|k| st.mrs.get(&k))
-                .and_then(|m| m.light.as_ref())
-                .map(|m| m.title.clone())
-                .filter(|t| !t.is_empty())
-        };
-        let pinned: Vec<Item> = ws
+        let items: Vec<Item> = ws
             .pinned_surfaces()
             .into_iter()
-            .map(|(s, hidden)| {
-                let link = self.tab_link(wi, &s, cx).map(|mut l| {
-                    if let Some(t) = (l.kind == Kind::Mr).then(|| mr_title(&l.key)).flatten() {
-                        l.title = Some(t);
+            .map(|(tab, hidden)| {
+                let link = self.tab_link(wi, &tab, cx).map(|mut l| {
+                    let title = (l.kind == Kind::Mr)
+                        .then(|| MrKey::parse(&l.key))
+                        .flatten()
+                        .and_then(|k| st.mrs.get(&k))
+                        .and_then(|m| m.light.as_ref())
+                        .map(|m| m.title.clone())
+                        .filter(|t| !t.is_empty());
+                    if title.is_some() {
+                        l.title = title;
                     }
                     l
                 });
-                Item {
-                    tab: Some((s, hidden)),
-                    link,
-                }
+                Item { tab, hidden, link }
             })
             .collect();
-        let shown: HashSet<String> = ws
-            .all_surfaces()
-            .filter_map(|s| surface_link(s, cx).map(|(_, k, _)| k))
-            .chain(ws.pinned_for.values().map(|l| l.key.clone()))
-            .collect();
-        let mut suggested: Vec<Link> = ws
-            .links
+        let branches: Vec<Option<(String, String, String)>> = items
             .iter()
-            .filter(|l| !shown.contains(&l.key))
-            .cloned()
-            .collect();
-        if crate::plugins::enabled("gitlab", cx) {
-            for k in st.pinned.get(&ws.id).into_iter().flatten() {
-                let key = k.reference();
-                if !ws.hidden_links.contains(&key)
-                    && !shown.contains(&key)
-                    && !suggested.iter().any(|l| l.key == key)
-                {
-                    suggested.push(Link {
-                        kind: Kind::Mr,
-                        key,
-                        url: st.web_url(k),
-                        title: None,
-                    });
-                }
-            }
-        }
-        for l in &mut suggested {
-            if let Some(t) = (l.kind == Kind::Mr).then(|| mr_title(&l.key)).flatten() {
-                l.title = Some(t);
-            }
-        }
-        let suggested: Vec<Item> = suggested
-            .into_iter()
-            .map(|l| Item {
-                tab: None,
-                link: Some(l),
+            .map(|it| {
+                let l = it.link.as_ref().filter(|l| l.kind == Kind::Mr)?;
+                let k = MrKey::parse(&l.key)?;
+                let m = st.mrs.get(&k)?.light.as_ref()?;
+                Some((
+                    k.project.clone(),
+                    m.source_branch.clone(),
+                    m.target_branch.clone(),
+                ))
             })
             .collect();
-        let stack = |items: Vec<Item>| -> Vec<(Item, usize)> {
-            let branches: Vec<Option<(String, String, String)>> = items
-                .iter()
-                .map(|it| {
-                    let l = it.link.as_ref().filter(|l| l.kind == Kind::Mr)?;
-                    let k = MrKey::parse(&l.key)?;
-                    let m = st.mrs.get(&k)?.light.as_ref()?;
-                    Some((
-                        k.project.clone(),
-                        m.source_branch.clone(),
-                        m.target_branch.clone(),
-                    ))
-                })
-                .collect();
-            let refs: Vec<Option<(&str, &str, &str)>> = branches
-                .iter()
-                .map(|b| {
-                    b.as_ref()
-                        .map(|(p, s, t)| (p.as_str(), s.as_str(), t.as_str()))
-                })
-                .collect();
-            stack_order(&refs)
-                .into_iter()
-                .map(|(i, depth)| (items[i].clone(), depth))
-                .collect()
-        };
-        let mut out = stack(pinned);
-        out.extend(stack(suggested));
-        out
+        let refs: Vec<Option<(&str, &str, &str)>> = branches
+            .iter()
+            .map(|b| {
+                b.as_ref()
+                    .map(|(p, s, t)| (p.as_str(), s.as_str(), t.as_str()))
+            })
+            .collect();
+        stack_order(&refs)
+            .into_iter()
+            .map(|(i, depth)| (items[i].clone(), depth))
+            .collect()
     }
 
     /// `sidebar_items` without their depths.
@@ -240,18 +188,8 @@ impl AbroMux {
             .collect()
     }
 
-    /// Stop suggesting the link with `key` in workspace `wi`.
-    pub(crate) fn dismiss_link(&mut self, wi: usize, key: &str, cx: &mut Context<Self>) {
-        let ws = &mut self.workspaces[wi];
-        ws.links.retain(|l| l.key != key);
-        if !ws.hidden_links.iter().any(|k| k == key) {
-            ws.hidden_links.push(key.to_string());
-        }
-        cx.notify();
-    }
-
     /// Pin the tabs showing tickets and merge requests (one tab per key,
-    /// and not a key unpinned before), and note legacy links' titles. Runs
+    /// and not a key unpinned before), and note their titles. Runs
     /// every few seconds and after a link opens; cheap.
     pub(crate) fn sync_links(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
@@ -278,12 +216,6 @@ impl AbroMux {
             }
             for (id, kind, key, title, url) in seen {
                 let title = clean_title(kind, &key, &title);
-                if let Some(l) = ws.links.iter_mut().find(|l| l.key == key) {
-                    if title.is_some() && l.title != title {
-                        l.title = title.clone();
-                        changed = true;
-                    }
-                }
                 // A pinned tab showing its ticket: note its title for when
                 // it shows something else.
                 if let Some(l) = ws.pinned_for.get_mut(&id)
@@ -426,7 +358,6 @@ impl AbroMux {
         };
         let id = surface.entity_id();
         let ws = &mut self.workspaces[wi];
-        ws.links.retain(|l| l.key != link.key);
         ws.pin(id);
         if link.kind != Kind::Web {
             ws.pinned_for.insert(id, link.clone());
@@ -467,8 +398,7 @@ impl AbroMux {
         Some(id)
     }
 
-    /// Show sidebar item `item` of workspace `wi`: its tab, or the
-    /// suggested link in a new pinned one.
+    /// Show sidebar item `item` of workspace `wi`: its tab.
     pub(crate) fn open_item(
         &mut self,
         wi: usize,
@@ -476,21 +406,15 @@ impl AbroMux {
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<EntityId> {
-        match (&item.tab, &item.link) {
-            (Some((s, _)), _) => {
-                let id = s.entity_id();
-                if focus {
-                    self.remember_link_pane(wi, id);
-                    self.reveal_tab(id, window, cx);
-                } else {
-                    self.show_hidden(id, false, window, cx);
-                }
-                Some(id)
-            }
-            (None, Some(l)) => self.show_link(wi, l, focus, false, window, cx),
-            (None, None) => None,
+    ) -> EntityId {
+        let id = item.tab.entity_id();
+        if focus {
+            self.remember_link_pane(wi, id);
+            self.reveal_tab(id, window, cx);
+        } else {
+            self.show_hidden(id, false, window, cx);
         }
+        id
     }
 
     /// ⌥⌘N: the selected workspace's Nth item (from 0).
@@ -501,8 +425,8 @@ impl AbroMux {
         }
     }
 
-    /// Every item of workspace `wi` in the layout (suggestions opened as
-    /// pinned tabs, hidden tabs put back); the first is brought forward.
+    /// Every item of workspace `wi` in the layout (hidden tabs put back);
+    /// the first is brought forward.
     pub(crate) fn show_all_links(
         &mut self,
         wi: usize,
@@ -512,7 +436,7 @@ impl AbroMux {
         let items = self.items(wi, cx);
         let ids: Vec<EntityId> = items
             .iter()
-            .filter_map(|it| self.open_item(wi, it, false, window, cx))
+            .map(|it| self.open_item(wi, it, false, window, cx))
             .collect();
         if let Some(&first) = ids.first() {
             self.reveal_tab(first, window, cx);
@@ -521,11 +445,12 @@ impl AbroMux {
     }
 }
 
-/// A row of a workspace's sidebar list: a pinned tab, or a suggested link.
+/// A row of a workspace's sidebar list: a pinned tab.
 #[derive(Clone)]
 pub(crate) struct Item {
-    /// The pinned tab, and whether it's hidden. None for a suggestion.
-    pub tab: Option<(Surface, bool)>,
+    pub tab: Surface,
+    /// Closed with ⌘W: out of the layout, still running.
+    pub hidden: bool,
     /// The ticket, merge request or page it shows.
     pub link: Option<Link>,
 }

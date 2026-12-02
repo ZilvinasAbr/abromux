@@ -113,7 +113,6 @@ fn workspace(ws: &Value) -> Option<WorkspaceState> {
         env: Default::default(),
         host: None,
         forwards: vec![],
-        links: vec![],
         hidden_links: vec![],
         pinned: vec![],
         focused: focused.unwrap_or(0),

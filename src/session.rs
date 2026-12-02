@@ -188,7 +188,6 @@ impl AbroMux {
                         local: f.local,
                     })
                     .collect(),
-                links: ws.links.clone(),
                 hidden_links: ws.hidden_links.clone(),
                 pinned: pin_states(ws, scrollback, &self.surface_refs, cx),
                 group: ws
@@ -465,7 +464,6 @@ impl AbroMux {
                     self.forwards.entry(id).or_default().push(fw);
                 }
             }
-            ws.links = state.links;
             ws.hidden_links = state.hidden_links;
             for pin in state.pinned {
                 if let Some((pane, tab)) = pin.at {

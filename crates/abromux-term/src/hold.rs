@@ -329,12 +329,9 @@ mod tests {
         let mut h = Held::attach(&id).unwrap();
         // What it printed meanwhile: in the backlog, or (the server parsed
         // it) in the screen the server left where the app looks for its own.
-        let parsed = take_snapshot(&id)
-            .and_then(|s| crate::ghostty::Terminal::from_snapshot(&s, true).ok());
-        let screen = parsed
-            .as_ref()
-            .map(|t| t.screen_text())
-            .unwrap_or_default();
+        let parsed =
+            take_snapshot(&id).and_then(|s| crate::ghostty::Terminal::from_snapshot(&s, true).ok());
+        let screen = parsed.as_ref().map(|t| t.screen_text()).unwrap_or_default();
         let backlog = String::from_utf8_lossy(&h.backlog);
         assert!(
             backlog.contains("later-2") || screen.contains("later-2"),

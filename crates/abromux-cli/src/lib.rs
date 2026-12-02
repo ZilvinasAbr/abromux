@@ -183,10 +183,10 @@ Commands:
                                                              the workspace, and ⌘W hides it rather than closing it)
   tab unpin [--surface <ref>]                                (a hidden one closes)
   tab list [--workspace <ref>]                               (the workspace's pinned tabs, hidden ones too)
-  link [list]                                                (the sidebar's list: pinned tabs, then suggested links
-                                                             (merge requests from its branches); {key:link1}…9)
+  link [list]                                                (the sidebar's list: the workspace's pinned tabs;
+                                                             {key:link1}…9)
   link add <url|PAY-123|group/project!iid>                   (open it in a pinned tab, hidden, unless a tab shows it)
-  link remove <n|key|url|surface>                            (unpin it, or stop suggesting it; not pinned again on its own)
+  link remove <n|key|url|surface>                            (unpin it; not pinned again on its own)
   link open <n|key|url> | --all [--focus <true|false>]       (show its tab, else open it in a new pinned one)
   mr list [mine|recent|workspace]                            (cached GitLab merge requests: all, or one group)
   mr open <url|group/project!iid>                            (in a tab of this workspace, from the cache, then refetched)
@@ -1262,10 +1262,10 @@ fn dispatch(
                         .as_str()
                         .map(|t| format!("  {t}"))
                         .unwrap_or_default();
-                    let from = match (l["pinned"] == true, l["hidden"] == true) {
-                        (true, true) => "  (hidden)",
-                        (true, false) => "",
-                        _ => "  (suggested)",
+                    let from = if l["hidden"] == true {
+                        "  (hidden)"
+                    } else {
+                        ""
                     };
                     let tab = l["tab"]
                         .as_str()
