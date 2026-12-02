@@ -1064,9 +1064,10 @@ impl AbroMux {
         Some(s)
     }
 
-    /// A browser tab for `url`: the built-in one, or with `browser.engine`
-    /// set to `terminalBrowser`, a terminal running `terminal-browser`
-    /// (the built-in one, with a warning, if it isn't installed).
+    /// A browser tab for `url`: the built-in one, or when `url`'s engine
+    /// (`browser.rules`, else `browser.engine`) is `terminalBrowser`, a
+    /// terminal running `terminal-browser` (the built-in one, with a
+    /// warning, if it isn't installed).
     fn make_browser(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) -> Surface {
         // Claude tabs are the built-in browser's page, whatever the engine.
         if claude_chat::is_chat_url(url) {
@@ -1082,18 +1083,20 @@ impl AbroMux {
             url
         };
         // Markdown tabs are the built-in browser's.
-        if settings::terminal_browser(cx) && !markdown::is_markdown_url(url) {
+        if settings::terminal_browser(url, cx) && !markdown::is_markdown_url(url) {
             let ws = self.workspaces.get(self.active).map_or(0, |w| w.id);
             match self.make_terminal_browser(ws, url, None, window, cx) {
                 Some(s) => return s,
                 None => window.push_notification(
                     Notification::warning(if abromux_platform::MACOS {
-                        "`browser.engine` is terminalBrowser, but terminal-browser isn't on \
-                         PATH or in ~/.local/bin, so this tab uses the built-in browser."
+                        "This page's browser is terminalBrowser (`browser.engine` or \
+                         `browser.rules`), but terminal-browser isn't on PATH or in \
+                         ~/.local/bin, so this tab uses the built-in browser."
                     } else {
-                        "`browser.engine` is terminalBrowser, but terminal-browser isn't on \
-                         PATH or in ~/.local/bin; this tab's address bar opens pages in \
-                         the default browser."
+                        "This page's browser is terminalBrowser (`browser.engine` or \
+                         `browser.rules`), but terminal-browser isn't on PATH or in \
+                         ~/.local/bin; this tab's address bar opens pages in the \
+                         default browser."
                     })
                     .title("terminal-browser not found"),
                     cx,
@@ -1103,9 +1106,9 @@ impl AbroMux {
         self.make_builtin_browser(url, window, cx)
     }
 
-    /// With `browser.engine` set to `system`, a page opens in the default
-    /// browser rather than in a tab: true when `url` did (or failed to, which
-    /// is said). Markdown tabs open as their rendered file. An empty URL, a
+    /// When `url`'s engine (`browser.rules`, else `browser.engine`) is
+    /// `system`, the page opens in the default browser rather than in a tab:
+    /// true when `url` did (or failed to, which is said). Markdown tabs open as their rendered file. An empty URL, a
     /// new browser tab, still makes a tab, whose address bar opens what's
     /// typed in it.
     pub(crate) fn open_in_system_browser(
@@ -1117,7 +1120,7 @@ impl AbroMux {
         if url.is_empty()
             || url == "about:blank"
             || claude_chat::is_chat_url(url)
-            || !settings::system_browser(cx)
+            || !settings::system_browser(url, cx)
         {
             return false;
         }

@@ -21,7 +21,9 @@
 //!     "flashPane": ["cmd-shift-h", "ctrl-a f"],
 //!     "find": { "keys": "cmd-shift-f", "when": "Terminal" }
 //!   },
-//!   "browser": { "engine": "terminalBrowser", "terminalBrowserPanes": true },
+//!   "browser": { "engine": "builtIn", "terminalBrowserPanes": true, "rules": [
+//!     { "match": "*.atlassian.net", "engine": "terminalBrowser" }
+//!   ] },
 //!   "editor": { "program": "tode" },
 //!   "commands": [
 //!     { "title": "Run Tests", "run": "cargo test", "shortcut": "cmd-alt-t" },
@@ -208,6 +210,91 @@ pub struct BrowserSettings {
     /// terminal-browser opens new tabs as abromux splits beside it
     /// (`crate::terminal_browser_panes`).
     pub terminal_browser_panes: bool,
+    /// Engines for some sites, the first that matches a page's host winning
+    /// over `engine` ([`engine_for`]).
+    pub rules: Vec<BrowserRule>,
+}
+
+/// `{ "match": "*.atlassian.net", "engine": "terminalBrowser" }`: pages on
+/// hosts that `match` fits open in `engine`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserRule {
+    /// A host, where `*` stands for any run of characters (`*.example.com`
+    /// is its subdomains, not example.com itself). Case doesn't matter.
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub engine: BrowserEngine,
+}
+
+impl BrowserRule {
+    /// Why the rule can't be used, if it can't.
+    fn check(&self) -> Result<(), String> {
+        let p = &self.pattern;
+        if p.trim().is_empty() {
+            return Err("browser.rules: a rule's \"match\" is empty".into());
+        }
+        if p.contains(['/', ':', '?', '#', ' ']) {
+            return Err(format!(
+                "browser.rules: \"match\": \"{p}\" should be a host, like \
+                 \"gitlab.example.com\" or \"*.atlassian.net\", not a URL"
+            ));
+        }
+        if !abromux_platform::MACOS && self.engine == BrowserEngine::BuiltIn {
+            return Err(format!(
+                "browser.rules: \"{p}\" uses \"builtIn\" (the WebKit browser), \
+                 which is macOS-only; use \"terminalBrowser\" or \"system\""
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the rule is for `host` (lowercase).
+    pub fn matches(&self, host: &str) -> bool {
+        glob(
+            self.pattern.trim().to_ascii_lowercase().as_bytes(),
+            host.as_bytes(),
+        )
+    }
+}
+
+/// Whether `text` fits `pattern`, where `*` stands for any run of bytes.
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    // Where the last `*` was, and the text it's taken up to so far.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((sp, st)) = star {
+            p = sp + 1;
+            t = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+/// The host of `url`, lowercase (`https://a.b:8080/x` → `a.b`); None for
+/// one without (`file://`, `about:blank`).
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if host.starts_with('[') {
+        host.split_once(']')
+            .map_or(host, |(h, _)| h)
+            .trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 /// The built-in WebKit browser (macOS only), a terminal running
@@ -1014,14 +1101,43 @@ pub fn default_engine() -> BrowserEngine {
     }
 }
 
-/// Whether browser tabs open as `terminal-browser`.
-pub fn terminal_browser(cx: &gpui::App) -> bool {
-    browser_engine(cx) == BrowserEngine::TerminalBrowser
+/// What `url` opens in: the first of `browser.rules` that matches its host,
+/// else [`browser_engine`]. A page without a host (a local file, a new tab)
+/// takes `browser.engine`.
+pub fn engine_for(url: &str, cx: &gpui::App) -> BrowserEngine {
+    let rules = cx.try_global::<Settings>().map(|s| &s.browser.rules[..]);
+    rule_engine(url, rules.unwrap_or_default()).unwrap_or_else(|| browser_engine(cx))
 }
 
-/// Whether pages open in the system's default browser instead of a tab.
-pub fn system_browser(cx: &gpui::App) -> bool {
-    browser_engine(cx) == BrowserEngine::System
+/// The engine the first rule matching `url`'s host names.
+fn rule_engine(url: &str, rules: &[BrowserRule]) -> Option<BrowserEngine> {
+    let host = url_host(url).or_else(|| bare_host(url))?;
+    rules.iter().find(|r| r.matches(&host)).map(|r| r.engine)
+}
+
+/// The host of a URL given without a scheme, as typed or in a layout
+/// (`gitlab.example.com/g/p`, `localhost:3000`); None for one with a scheme
+/// that has no host (`about:blank`, `mailto:a@b`).
+fn bare_host(url: &str) -> Option<String> {
+    let after_colon = url
+        .split(['/', '?', '#'])
+        .next()?
+        .split_once(':')
+        .map(|(_, p)| p);
+    match after_colon {
+        Some(port) if !port.starts_with(|c: char| c.is_ascii_digit()) => None,
+        _ => url_host(&format!("http://{url}")),
+    }
+}
+
+/// Whether `url` opens as `terminal-browser`.
+pub fn terminal_browser(url: &str, cx: &gpui::App) -> bool {
+    engine_for(url, cx) == BrowserEngine::TerminalBrowser
+}
+
+/// Whether `url` opens in the system's default browser instead of a tab.
+pub fn system_browser(url: &str, cx: &gpui::App) -> bool {
+    engine_for(url, cx) == BrowserEngine::System
 }
 
 /// The toast for a config file that couldn't be read. It stays until
@@ -1211,6 +1327,9 @@ fn parse(text: &str) -> Result<Settings, serde_json::Error> {
         c.check().map_err(serde::de::Error::custom)?;
     }
     crate::plugins::check_sections(&s).map_err(serde::de::Error::custom)?;
+    for r in &s.browser.rules {
+        r.check().map_err(serde::de::Error::custom)?;
+    }
     if !abromux_platform::MACOS && s.browser.engine == Some(BrowserEngine::BuiltIn) {
         return Err(serde::de::Error::custom(
             "browser.engine \"builtIn\" (the WebKit browser) is macOS-only; \
@@ -1705,6 +1824,81 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("unknown variant"), "{e}");
+    }
+
+    #[test]
+    fn browser_rules() {
+        let s = parse(
+            r#"{"browser": {"engine": "system", "rules": [
+                {"match": "*.atlassian.net", "engine": "terminalBrowser"},
+                {"match": "GitLab.Example.com", "engine": "terminal-browser"},
+                {"match": "*", "engine": "system"}
+            ]}}"#,
+        )
+        .unwrap();
+        let rules = &s.browser.rules[..2];
+        let tb = Some(BrowserEngine::TerminalBrowser);
+        assert_eq!(
+            rule_engine("https://acme.atlassian.net/browse/PAY-1", rules),
+            tb
+        );
+        assert_eq!(rule_engine("https://a.b.atlassian.net", rules), tb);
+        // `*.` is subdomains only.
+        assert_eq!(rule_engine("https://atlassian.net/", rules), None);
+        assert_eq!(rule_engine("https://evil-atlassian.net/", rules), None);
+        assert_eq!(
+            rule_engine(
+                "https://gitlab.example.com:8443/g/p/-/merge_requests/1",
+                rules
+            ),
+            tb
+        );
+        assert_eq!(rule_engine("https://user@GITLAB.example.com/", rules), tb);
+        assert_eq!(rule_engine("gitlab.example.com/g/p", rules), tb);
+        assert_eq!(
+            rule_engine("https://gitlab.example.com.evil.io/", rules),
+            None
+        );
+        // Pages without a host take `browser.engine`.
+        assert_eq!(
+            rule_engine("file:///tmp/report.html", &s.browser.rules),
+            None
+        );
+        assert_eq!(rule_engine("about:blank", &s.browser.rules), None);
+        assert_eq!(rule_engine("", &s.browser.rules), None);
+        assert_eq!(
+            rule_engine("localhost:3000", &s.browser.rules),
+            Some(BrowserEngine::System)
+        );
+
+        for (bad, says) in [
+            (
+                r#"{"match": "https://gitlab.example.com", "engine": "system"}"#,
+                "not a URL",
+            ),
+            (r#"{"match": " ", "engine": "system"}"#, "empty"),
+            (r#"{"match": "a.b", "engine": "chrome"}"#, "unknown variant"),
+            (
+                r#"{"match": "a.b", "engine": "system", "host": "x"}"#,
+                "unknown field",
+            ),
+        ] {
+            let e = parse(&format!(r#"{{"browser": {{"rules": [{bad}]}}}}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob(b"*", b"anything"));
+        assert!(glob(b"a*c", b"abbbc"));
+        assert!(glob(b"*.x.com", b"a.x.com"));
+        assert!(!glob(b"*.x.com", b"x.com"));
+        assert!(glob(b"jira.*", b"jira.corp.io"));
+        assert!(!glob(b"a*c", b"abcd"));
+        assert!(glob(b"**a", b"a"));
     }
 
     #[test]

@@ -568,7 +568,7 @@ impl AbroMux {
                 // whichever engine is set now.
                 if let Some(url) = page.as_deref().filter(|_| !page_in_shell) {
                     let keep = host.is_none()
-                        && crate::settings::terminal_browser(cx)
+                        && crate::settings::terminal_browser(url, cx)
                         && !crate::markdown::is_markdown_url(url);
                     let s = surface
                         .zip(held)
@@ -651,7 +651,7 @@ impl AbroMux {
             }
             // terminal-browser can't take the built-in browser's history.
             TabState::Browser { url, name, .. }
-                if crate::settings::terminal_browser(cx)
+                if crate::settings::terminal_browser(&url, cx)
                     && !crate::markdown::is_markdown_url(&url)
                     && !crate::claude_chat::is_chat_url(&url) =>
             {
