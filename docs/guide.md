@@ -860,7 +860,6 @@ Plugins declare their settings the same way (`Plugin::settings` in `crates/abrom
 | New workspace | `+` in sidebar header / footer | ⌘N |
 | New workspace folder ([the script](#workspace-folders) in `init.lua`) | ⌘⇧P → New Workspace Folder… | ⇧⌘I |
 | Review every repository of the workspace in [hunk](https://hunk.dev/): a column right of the focused pane, one pane per repository (its folder's checkouts and those its tabs are in) running `hunk diff --watch` against where the branch forked from the default branch, as ⌥⌘D compares | File › Review Changes in Hunk | ⌘⇧P → Review Changes in Hunk (`reviewInHunk` in `"shortcuts"`) |
-| Open the workspace in Neovim: a new terminal tab in its folder (else the focused tab's directory) running `nvim .` | File › Open Workspace in Neovim | ⌘⇧P → Open Workspace in Neovim (`openInNeovim` in `"shortcuts"`) |
 | Open the workspace's folder in the editor `editor.program` names (nvim or tode), in a new tab | File › Open Workspace in Editor, or a workspace's right-click menu › Open in Editor | ⌘⇧P → Open Workspace in Editor (`openInEditor` in `"shortcuts"`) |
 | Clean up and delete workspace folder ([the script](#workspace-folders)) | ⌘⇧P → Clean Up and Delete Workspace Folder… | ⇧⌘X |
 | Rename workspace | right-click → Rename (Enter saves, Esc cancels) | ⌘⇧R |

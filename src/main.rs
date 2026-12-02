@@ -178,7 +178,6 @@ actions!(
         RefreshMergeRequests,
         ReviewChanges,
         ReviewInHunk,
-        OpenInNeovim,
         OpenInEditor
     ]
 );
@@ -2324,19 +2323,6 @@ impl AbroMux {
         }
     }
 
-    /// File › Open Workspace in Neovim: a new terminal tab in the workspace
-    /// folder (the focused tab's directory if it has none) running `nvim .`.
-    fn open_in_neovim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self
-            .ws()
-            .home
-            .as_ref()
-            .map(|h| h.to_string_lossy().into_owned());
-        let cwd = cwd.or_else(|| self.focused_cwd(cx));
-        let s = self.terminal_running(cwd, "nvim .", window, cx);
-        self.add_tab(s, window, cx);
-    }
-
     /// `"commands"[index]` of the config file, or of the project file
     /// `project`, from the palette or its shortcut. A project command asks
     /// first until it's trusted as written; `confirm` asks every time.
@@ -3552,9 +3538,6 @@ impl Render for AbroMux {
             }))
             .on_action(
                 cx.listener(|this, _: &ReviewChanges, window, cx| this.review_changes(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &OpenInNeovim, window, cx| this.open_in_neovim(window, cx)),
             )
             .on_action(cx.listener(|this, _: &OpenInEditor, window, cx| {
                 this.open_workspace_in_editor(this.active, window, cx)
