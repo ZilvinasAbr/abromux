@@ -454,11 +454,8 @@ pub struct Workspace {
     pub progress: Option<Progress>,
     /// `abromux log` entries, oldest first; the sidebar shows the newest.
     pub log: Vec<LogEntry>,
-    /// Links tracked before tabs were pinned (`crate::links`): suggested
-    /// under the pinned tabs until a tab shows them.
-    pub links: Vec<abromux_core::links::Link>,
-    /// Keys of links untracked here, so they aren't tracked again when a
-    /// tab or its branches show them.
+    /// Keys of links unpinned here, so they aren't pinned again when a
+    /// tab shows them.
     pub hidden_links: Vec<String>,
     /// The pane its links open in, once one has.
     pub link_pane: Option<usize>,
@@ -530,7 +527,6 @@ impl Workspace {
             status: vec![],
             progress: None,
             log: vec![],
-            links: vec![],
             hidden_links: vec![],
             link_pane: None,
             pinned: vec![],

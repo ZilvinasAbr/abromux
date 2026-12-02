@@ -2483,20 +2483,19 @@ impl AbroMux {
                     .into_iter()
                     .enumerate()
                     .map(|(i, it)| {
-                        let tab = it.tab.as_ref().map(|(s, _)| self.sref(s));
+                        let tab = self.sref(&it.tab);
                         let title = it
                             .link
                             .as_ref()
                             .and_then(|l| l.title.clone())
-                            .or_else(|| it.tab.as_ref().map(|(s, _)| s.title(cx)));
+                            .unwrap_or_else(|| it.tab.title(cx));
                         json!({
                             "index": i + 1,
                             "kind": it.link.as_ref().map_or("tab", |l| l.kind.name()),
                             "key": it.link.as_ref().map(|l| l.key.clone()),
                             "url": it.link.as_ref().map(|l| l.url.clone()),
                             "title": title,
-                            "pinned": it.tab.is_some(),
-                            "hidden": it.tab.as_ref().is_some_and(|(_, h)| *h),
+                            "hidden": it.hidden,
                             "tab": tab,
                         })
                     })
@@ -2523,14 +2522,8 @@ impl AbroMux {
                 let r = str_param(p, "ref").context("missing <key|url|index>")?;
                 let it = self.find_item(wi, r, cx)?;
                 let key = it.link.as_ref().map(|l| l.key.clone());
-                let tab = it.tab.as_ref().map(|(s, _)| self.sref(s));
-                match (&it.tab, &it.link) {
-                    (Some((s, _)), _) => {
-                        self.unpin_tab(s.entity_id(), window, cx);
-                    }
-                    (None, Some(l)) => self.dismiss_link(wi, &l.key, cx),
-                    (None, None) => {}
-                }
+                let tab = self.sref(&it.tab);
+                self.unpin_tab(it.tab.entity_id(), window, cx);
                 json!({ "key": key, "tab": tab })
             }
             "link.open" => {
@@ -2541,7 +2534,7 @@ impl AbroMux {
                 } else {
                     let r = str_param(p, "ref").context("missing <key|url|index>, or --all")?;
                     match self.find_item(wi, r, cx) {
-                        Ok(it) => self.open_item(wi, &it, focus, window, cx),
+                        Ok(it) => Some(self.open_item(wi, &it, focus, window, cx)),
                         Err(e) if r.parse::<usize>().is_ok() => return Err(e),
                         // Not listed yet: open it, pinned.
                         Err(_) => {
@@ -3533,7 +3526,7 @@ impl AbroMux {
         if r.starts_with("surface:") {
             return items
                 .into_iter()
-                .find(|it| it.tab.as_ref().is_some_and(|(s, _)| self.sref(s) == r))
+                .find(|it| self.sref(&it.tab) == r)
                 .with_context(|| format!("{r} isn't pinned here"));
         }
         let key = self

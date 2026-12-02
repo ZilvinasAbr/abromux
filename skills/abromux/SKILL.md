@@ -135,7 +135,7 @@ The user's sidebar lists your workspace's pinned tabs under its row (⌥⌘1…9
 ```bash
 abromux link add PAY-1423                  # opens it in a hidden pinned tab (a Jira key, a Jira or GitLab URL, or group/project!12)
 abromux link add https://gitlab.example.com/acme/api/-/merge_requests/812
-abromux link                               # the list: pinned tabs, then suggested links (--json for more)
+abromux link                               # the list: the pinned tabs (--json for more)
 abromux link remove PAY-1423               # unpin it: no longer part of this work
 abromux link open PAY-1423 --focus false   # show its tab (made if missing), focus stays put
 abromux tab pin [--surface <ref>]          # pin any tab: a server or a long task's terminal
@@ -144,7 +144,7 @@ abromux tab list                           # the pinned tabs, hidden ones too
 abromux close-surface --unpin --surface <ref>   # close a pinned tab for good
 ```
 
-Tabs showing a ticket or merge request are pinned on their own; merge requests from your branches are suggested under them.
+Tabs showing a ticket or merge request are pinned on their own.
 
 ## Other commands
 

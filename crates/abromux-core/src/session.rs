@@ -106,9 +106,7 @@ pub struct WorkspaceState {
     /// port here it was reached at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<ForwardState>,
-    /// Its tracked links (`crate::links`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub links: Vec<crate::links::Link>,
+    /// Keys of links unpinned here, not pinned again on their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_links: Vec<String>,
     /// Its pinned tabs, in the sidebar's order.
@@ -395,12 +393,6 @@ mod tests {
                     host: "ssh://box".into(),
                     port: 3000,
                     local: 53000,
-                }],
-                links: vec![crate::links::Link {
-                    kind: crate::links::Kind::Jira,
-                    key: "PAY-1".into(),
-                    url: "https://acme.atlassian.net/browse/PAY-1".into(),
-                    title: Some("Refunds".into()),
                 }],
                 hidden_links: vec!["acme/api!3".into()],
                 pinned: vec![

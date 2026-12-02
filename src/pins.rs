@@ -62,11 +62,10 @@ impl AbroMux {
         }
         ws.pinned.retain(|p| *p != id);
         ws.pinned_for.remove(&id);
-        if let Some(key) = key {
-            ws.links.retain(|l| l.key != key);
-            if !ws.hidden_links.contains(&key) {
-                ws.hidden_links.push(key);
-            }
+        if let Some(key) = key
+            && !ws.hidden_links.contains(&key)
+        {
+            ws.hidden_links.push(key);
         }
         if ws.hidden_index(id).is_some() {
             self.close_surface(id, window, cx);

@@ -508,7 +508,7 @@ impl AbroMux {
             }
         })
         .detach();
-        // The sidebar's suggested merge requests follow the cache.
+        // The sidebar's merge request titles follow the cache.
         cx.observe(&gitlab::store(cx), |_, _, cx| cx.notify())
             .detach();
         let mut banner_clicks = abromux_platform::notify::init();

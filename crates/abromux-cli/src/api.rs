@@ -971,7 +971,7 @@ pub const METHODS: &[Method] = &[
     m(
         "link.list",
         "link list",
-        "A workspace's sidebar list: its pinned tabs, then suggested links.",
+        "A workspace's sidebar list: its pinned tabs.",
         "@workspace",
     ),
     m(
@@ -983,7 +983,7 @@ pub const METHODS: &[Method] = &[
     m(
         "link.remove",
         "link remove",
-        "Unpin a listed tab, or stop suggesting a link.",
+        "Unpin a listed tab.",
         "@workspace;ref:string Its number, key, URL or tab ref",
     ),
     m(
