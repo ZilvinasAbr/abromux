@@ -22,6 +22,8 @@ static READ_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static CHANGED: AtomicU64 = AtomicU64::new(0);
 /// The settings last sent, so an unchanged reload sends nothing.
 static SENT: Mutex<Option<Value>> = Mutex::new(None);
+/// The settings to send: tried again until the server takes them.
+static WANT: Mutex<Option<RemoteSettings>> = Mutex::new(None);
 
 /// The settings as `phone.json` has them.
 fn settings_json(r: &RemoteSettings) -> Value {
@@ -38,12 +40,33 @@ fn settings_json(r: &RemoteSettings) -> Value {
 }
 
 /// Send the settings to the server, waiting for its answer (the CLI).
+/// When it can't take them, that's the status, for Settings to show.
 pub fn configure(r: &RemoteSettings) -> Result<(), String> {
     let v = settings_json(r);
-    let st = ipc::call("phone.configure", v.clone()).map_err(|e| format!("{e:#}"))?;
-    *SENT.lock().unwrap() = Some(v);
-    keep(st);
-    Ok(())
+    match ipc::call("phone.configure", v.clone()) {
+        Ok(st) => {
+            *SENT.lock().unwrap() = Some(v);
+            keep(st);
+            Ok(())
+        }
+        Err(e) => {
+            let e = format!("{e:#}");
+            // A server from before phase 7 (it outlives the app while it
+            // keeps terminals) doesn't serve phones.
+            let why = if e.contains("phone.configure") || e.contains("unknown method") {
+                "This Mac's abromux server is an older one, which doesn't serve phones. \
+                 Phone access starts when it restarts: it keeps running while terminals \
+                 are open, so restarting the Mac does it."
+                    .to_string()
+            } else {
+                format!("The abromux server didn't take the settings: {e}")
+            };
+            if r.enabled {
+                keep(json!({ "enabled": true, "error": why }));
+            }
+            Err(e)
+        }
+    }
 }
 
 /// At launch, once the control socket is up: the server serves as the
@@ -57,6 +80,7 @@ pub fn start(r: &RemoteSettings) {
 /// The settings changed (Settings, a reload, `abromux remote …`): send
 /// them, if they're different.
 pub fn apply(r: &RemoteSettings) {
+    *WANT.lock().unwrap() = Some(r.clone());
     let v = settings_json(r);
     if SENT.lock().unwrap().as_ref() == Some(&v) {
         return;
@@ -129,6 +153,16 @@ fn follow() {
             .lock()
             .unwrap()
             .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        // Not taken yet (an older server, or none yet): again, every few seconds.
+        let unsent = SENT.lock().unwrap().is_none();
+        if unsent && last.elapsed() >= Duration::from_secs(5) {
+            let want = WANT.lock().unwrap().clone();
+            if let Some(r) = want {
+                last = Instant::now();
+                let _ = configure(&r);
+                continue;
+            }
+        }
         if !watched && last.elapsed() < Duration::from_secs(60) {
             continue;
         }

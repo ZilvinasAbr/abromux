@@ -63,13 +63,28 @@ pub fn run(pos: &[String], opts: &Map<String, Value>, as_json: bool) -> Result<(
                 std::thread::sleep(Duration::from_millis(200));
             };
             if let Some(e) = st["error"].as_str().or(st["serve_error"].as_str()) {
-                return Err(format!("phone access is on, but: {e}"));
+                // Not serving after all: off again, so nothing claims it is.
+                let _ = set("enabled", None);
+                return Err(format!("phone access couldn't start: {e}"));
             }
             pair(&st);
             Ok(())
         }
         "disable" | "off" => {
+            let was = status()?["enabled"] == true;
             set("enabled", None)?;
+            // The server takes it off the tailnet on its own: wait for how.
+            let end = Instant::now() + Duration::from_secs(20);
+            while was && Instant::now() < end {
+                let st = status()?;
+                if let Some(e) = st["unserved"].as_str() {
+                    return Err(format!("phone access is off, but tailscale serve: {e}"));
+                }
+                if st["unserved"] == true {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
             println!("Phone access is off.");
             Ok(())
         }

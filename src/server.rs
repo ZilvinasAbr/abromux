@@ -4239,7 +4239,18 @@ impl AbroMux {
         cx: &mut Context<Self>,
     ) {
         use abromux_model::Event;
-        let at = |this: &Self, id: u64| this.workspaces.iter().position(|w| w.id as u64 == id);
+        // A workspace by the server's id: from another machine's server
+        // (`on`), only one on that server, renumbered here or not.
+        let at = |this: &Self, id: u64| match on {
+            Some(o) => match this.remote_ids.get(&(o.to_string(), id)) {
+                Some(&here) => this.workspaces.iter().position(|w| w.id == here),
+                None => this
+                    .workspaces
+                    .iter()
+                    .position(|w| w.id as u64 == id && w.host.as_deref() == Some(o)),
+            },
+            None => this.workspaces.iter().position(|w| w.id as u64 == id),
+        };
         // Tabs the change puts somewhere: a workspace it removes keeps them
         // for that.
         let wanted: std::collections::HashSet<u64> = events
@@ -4254,7 +4265,11 @@ impl AbroMux {
         for s in events {
             match &s.event {
                 Event::Removed { id } => {
-                    if let Some(i) = at(self, *id) {
+                    let found = at(self, *id);
+                    if let Some(o) = on {
+                        self.remote_ids.remove(&(o.to_string(), *id));
+                    }
+                    if let Some(i) = found {
                         let ws_id = self.workspaces[i].id;
                         let keep: Vec<(u64, usize, EntityId)> = self.workspaces[i]
                             .panes()
@@ -4326,6 +4341,7 @@ impl AbroMux {
         // views take the address, as the handlers do. No host, from another
         // machine's server (`on`): that machine.
         let remote = on.is_some();
+        let on_key = on.map(String::from);
         let on = on.map(String::from);
         let address = move |h: &Option<String>| match h.as_deref() {
             Some(h) => match crate::servers::resolve(h) {
@@ -4339,8 +4355,12 @@ impl AbroMux {
         let mut fresh = None;
         // Another machine's server numbers its workspaces itself: one here
         // with that id is the same only if it's on that server.
-        let same = |w: &crate::workspace::Workspace| {
-            w.id as u64 == m.id && (!remote || w.host == host)
+        let mapped = on_key
+            .as_ref()
+            .and_then(|o| self.remote_ids.get(&(o.clone(), m.id)).copied());
+        let same = |w: &crate::workspace::Workspace| match mapped {
+            Some(here) => w.id == here,
+            None => w.id as u64 == m.id && (!remote || w.host == host),
         };
         let wi = match self.workspaces.iter().position(same) {
             Some(i) => i,
@@ -4362,6 +4382,10 @@ impl AbroMux {
                 );
                 self.building_host = None;
                 self.next_ws = next.max(m.id as usize);
+                // Renumbered: later changes from that server find it.
+                if taken && let Some(o) = &on_key {
+                    self.remote_ids.insert((o.clone(), m.id), self.workspaces[wi].id);
+                }
                 self.workspaces[wi].host = host.clone();
                 if host.is_some() {
                     self.join_server_group(wi, cx);

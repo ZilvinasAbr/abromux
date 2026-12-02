@@ -341,6 +341,14 @@ pub trait Host: Send + Sync {
 
 static HOST: std::sync::OnceLock<Box<dyn Host>> = std::sync::OnceLock::new();
 
+/// `--server` or `--socket`: this command is for another server than the
+/// one this binary's own (an app's settings are its own server's only).
+static ELSEWHERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn elsewhere() -> bool {
+    ELSEWHERE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The binary's [`Host`] (a test's: none, so a plain one).
 pub fn host() -> &'static dyn Host {
     struct Plain;
@@ -442,6 +450,9 @@ pub fn run(argv: Vec<String>, h: Box<dyn Host>) -> i32 {
             return fail(e);
         }
     };
+    if opts.contains_key("socket") || opts.contains_key("server") {
+        ELSEWHERE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(Value::String(s)) = opts.remove("socket") {
         // SAFETY: single-threaded at this point; read back by ipc::socket_path.
         unsafe { std::env::set_var("ABROMUX_SOCKET_PATH", s) };

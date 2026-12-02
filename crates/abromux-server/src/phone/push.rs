@@ -5,7 +5,7 @@
 //! kept in `push.json`, and the subscriptions phones made with its public
 //! key. A push is the payload encrypted for the subscription (RFC 8291,
 //! `aes128gcm`) and POSTed to its endpoint (Apple's, Google's, Mozilla's)
-//! with `/usr/bin/curl`. An endpoint that answers 404 or 410 is gone, and
+//! with `/usr/bin/curl` (`$ABROMUX_CURL` stands in for it in tests). An endpoint that answers 404 or 410 is gone, and
 //! its subscription is dropped.
 
 use aes_gcm::{Aes128Gcm, KeyInit, aead::Aead};
@@ -212,7 +212,11 @@ fn send(key: &SecretKey, sub: &Subscription, payload: &[u8]) -> Result<(), Gone>
         }
     };
     let auth = format!("Authorization: vapid t={jwt}, k={}", public_b64(key));
-    let child = Command::new("/usr/bin/curl")
+    // `$ABROMUX_CURL` (a stand-in, for tests), else the system's.
+    let curl = std::env::var_os("ABROMUX_CURL")
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "/usr/bin/curl".into());
+    let child = Command::new(curl)
         .args([
             "-sS",
             "--max-time",
