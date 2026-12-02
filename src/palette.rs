@@ -283,7 +283,8 @@ fn mr_entries(cx: &App) -> Vec<Entry> {
                 subtitle: Some(sub.join(" · ").into()),
                 keys: None,
                 target: Target::Mr(m.key.clone()),
-                icon: Some(("gitlab", crate::links::Kind::Mr.color())),
+                // GitLab orange.
+                icon: Some(("gitlab", Some(0xfc6d26))),
                 current: false,
                 here: false,
                 workspace: None,
@@ -581,7 +582,7 @@ impl AbroMux {
     fn tab_entries(&self, wi: usize, cx: &App) -> Vec<Entry> {
         let ws = &self.workspaces[wi];
         let focused = ws.focused_surface().map(|s| s.entity_id());
-        let items = self.items(wi, cx);
+        let items = ws.pinned_surfaces();
         let detail = |s: &Surface| -> Option<String> {
             match s {
                 Surface::Browser(b) => Some(b.read(cx).url.clone()),
@@ -593,63 +594,35 @@ impl AbroMux {
             let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
             (!parts.is_empty()).then(|| parts.join("  ·  ").into())
         };
-        let title_of = |s: &Surface, link: Option<&crate::links::Link>| -> String {
-            match link {
-                Some(l) if l.kind != crate::links::Kind::Web => match l.label() {
-                    Some(t) => format!("{} {t}", l.short_key()),
-                    None => l.short_key(),
-                },
-                _ => s.title(cx),
-            }
-        };
-        // As the sidebar draws it: a ticket's or merge request's mark, else
-        // the tab's own (an agent's logo, a terminal, a page).
-        let icon_of = |s: &Surface, link: Option<&crate::links::Link>| match link {
-            Some(l) if l.kind != crate::links::Kind::Web => Some((l.kind.icon(), l.kind.color())),
-            _ => Some((s.icon(cx), None)),
+        let entry = |s: &Surface, subtitle: Option<SharedString>, keys| Entry {
+            title: s.title(cx).into(),
+            subtitle,
+            keywords: vec![],
+            keys,
+            target: Target::Tab(s.entity_id()),
+            icon: Some((s.icon(cx), None)),
+            current: Some(s.entity_id()) == focused,
+            here: false,
+            workspace: None,
         };
         let mut out = vec![];
         let mut listed = vec![];
-        for (i, it) in items.iter().enumerate() {
-            let keys = (i < crate::links::DIGITS)
+        for (i, (s, hidden)) in items.iter().enumerate() {
+            let keys = (i < crate::pins::DIGITS)
                 .then(|| crate::keymap::default_label(&format!("link{}", i + 1)).into());
-            let (s, link) = (&it.tab, it.link.as_ref());
             listed.push(s.entity_id());
-            let state = if it.hidden {
-                "pinned, hidden"
-            } else {
-                "pinned"
-            };
-            out.push(Entry {
-                title: title_of(s, link).into(),
-                subtitle: subtitle(vec![state.into(), detail(s).unwrap_or_default()]),
-                keywords: link.iter().map(|l| l.key.clone()).collect(),
+            let state = if *hidden { "pinned, hidden" } else { "pinned" };
+            out.push(entry(
+                s,
+                subtitle(vec![state.into(), detail(s).unwrap_or_default()]),
                 keys,
-                target: Target::Tab(s.entity_id()),
-                icon: icon_of(s, link),
-                current: Some(s.entity_id()) == focused,
-                here: false,
-                workspace: None,
-            });
+            ));
         }
         // Pinned ones come first; the rest follow in layout order.
         let rest: Vec<Entry> = ws
             .surfaces()
             .filter(|s| !listed.contains(&s.entity_id()))
-            .map(|s| {
-                let link = self.tab_link(wi, s, cx);
-                Entry {
-                    title: title_of(s, link.as_ref()).into(),
-                    subtitle: subtitle(vec![detail(s).unwrap_or_default()]),
-                    keywords: link.iter().map(|l| l.key.clone()).collect(),
-                    keys: None,
-                    target: Target::Tab(s.entity_id()),
-                    icon: icon_of(s, link.as_ref()),
-                    current: Some(s.entity_id()) == focused,
-                    here: false,
-                    workspace: None,
-                }
-            })
+            .map(|s| entry(s, subtitle(vec![detail(s).unwrap_or_default()]), None))
             .collect();
         out.extend(rest);
         out

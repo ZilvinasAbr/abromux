@@ -2476,82 +2476,6 @@ impl AbroMux {
                 }
                 json!(null)
             }
-            "link.list" => {
-                let wi = self.workspace_target(p)?;
-                let list: Vec<Value> = self
-                    .items(wi, cx)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, it)| {
-                        let tab = self.sref(&it.tab);
-                        let title = it
-                            .link
-                            .as_ref()
-                            .and_then(|l| l.title.clone())
-                            .unwrap_or_else(|| it.tab.title(cx));
-                        json!({
-                            "index": i + 1,
-                            "kind": it.link.as_ref().map_or("tab", |l| l.kind.name()),
-                            "key": it.link.as_ref().map(|l| l.key.clone()),
-                            "url": it.link.as_ref().map(|l| l.url.clone()),
-                            "title": title,
-                            "hidden": it.hidden,
-                            "tab": tab,
-                        })
-                    })
-                    .collect();
-                json!(list)
-            }
-            "link.add" => {
-                let wi = self.workspace_target(p)?;
-                let r = str_param(p, "ref").context("missing <url|PAY-123|group/project!iid>")?;
-                let link = self.parse_link(r, cx).map_err(anyhow::Error::msg)?;
-                let had = self.link_tab(wi, &link.key, cx);
-                let was_pinned = had.is_some_and(|id| self.workspaces[wi].is_pinned(id));
-                let id = self.show_link(wi, &link, false, true, window, cx);
-                let tab = id
-                    .and_then(|id| self.surface_refs.get(&id))
-                    .map(|n| format!("surface:{n}"));
-                json!({
-                    "key": link.key, "kind": link.kind.name(), "url": link.url,
-                    "added": !was_pinned, "tab": tab,
-                })
-            }
-            "link.remove" => {
-                let wi = self.workspace_target(p)?;
-                let r = str_param(p, "ref").context("missing <key|url|index>")?;
-                let it = self.find_item(wi, r, cx)?;
-                let key = it.link.as_ref().map(|l| l.key.clone());
-                let tab = self.sref(&it.tab);
-                self.unpin_tab(it.tab.entity_id(), window, cx);
-                json!({ "key": key, "tab": tab })
-            }
-            "link.open" => {
-                let wi = self.workspace_target(p)?;
-                let focus = bool_param(p, "focus", true);
-                let ids = if bool_param(p, "all", false) {
-                    self.show_all_links(wi, window, cx)
-                } else {
-                    let r = str_param(p, "ref").context("missing <key|url|index>, or --all")?;
-                    match self.find_item(wi, r, cx) {
-                        Ok(it) => Some(self.open_item(wi, &it, focus, window, cx)),
-                        Err(e) if r.parse::<usize>().is_ok() => return Err(e),
-                        // Not listed yet: open it, pinned.
-                        Err(_) => {
-                            let l = self.parse_link(r, cx).map_err(anyhow::Error::msg)?;
-                            self.show_link(wi, &l, focus, false, window, cx)
-                        }
-                    }
-                    .into_iter()
-                    .collect()
-                };
-                let refs: Vec<Value> = ids
-                    .iter()
-                    .filter_map(|id| self.surface_refs.get(id))
-                    .map(|n| json!(format!("surface:{n}")))
-                    .collect();
-                json!({ "surfaces": refs })
-            }
             "window.focus" => {
                 cx.activate(true);
                 window.activate_window();
@@ -3512,33 +3436,6 @@ impl AbroMux {
     }
 
     /// `--workspace`, else the caller's workspace, else the selected one.
-    /// One of workspace `wi`'s sidebar items by its number in the list
-    /// (from 1), a pinned tab's ref, a link's key, or any way of writing it
-    /// (`link add` takes).
-    fn find_item(&self, wi: usize, r: &str, cx: &App) -> anyhow::Result<crate::links::Item> {
-        let items = self.items(wi, cx);
-        if let Ok(n) = r.parse::<usize>() {
-            return n
-                .checked_sub(1)
-                .and_then(|i| items.get(i).cloned())
-                .with_context(|| format!("no link {n}: the workspace has {}", items.len()));
-        }
-        if r.starts_with("surface:") {
-            return items
-                .into_iter()
-                .find(|it| self.sref(&it.tab) == r)
-                .with_context(|| format!("{r} isn't pinned here"));
-        }
-        let key = self
-            .parse_link(r, cx)
-            .map(|l| l.key)
-            .unwrap_or_else(|_| r.to_string());
-        items
-            .into_iter()
-            .find(|it| it.link.as_ref().is_some_and(|l| l.key == key))
-            .with_context(|| format!("{r} isn't one of this workspace's links"))
-    }
-
     fn workspace_target(&self, p: &Value) -> anyhow::Result<usize> {
         if let Some(w) = str_param(p, "workspace") {
             return self.find_workspace(w);
@@ -4283,7 +4180,6 @@ impl AbroMux {
         self.surface_refs.remove(&id);
         if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
             ws.pinned.retain(|p| *p != id);
-            ws.pinned_for.remove(&id);
         }
         match s {
             Surface::Terminal(t) => t.update(cx, |t, _| t.close()),

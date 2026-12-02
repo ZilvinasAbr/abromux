@@ -120,7 +120,7 @@ pub const ACTIONS: &[Act] = {
         "toggleZoom", Some("Toggle Pane Zoom"), ToggleZoom, [(None, ["cmd-shift-enter"])];
         "toggleSidebar", Some("Toggle Sidebar"), ToggleSidebar, [(None, ["cmd-b"])];
         "trackTab", Some("Pin or Unpin Tab"), TrackTab, [(None, ["alt-cmd-t"])];
-        "openAllLinks", Some("Open All of This Workspace's Links"), OpenAllLinks, [(None, [])];
+        "openAllLinks", Some("Show All of This Workspace's Pinned Tabs"), OpenAllLinks, [(None, [])];
         "goToMergeRequest", Some("Go to Merge Request…"), GoToMergeRequest,
             [(None, ["cmd-shift-m"])];
         "refreshMergeRequests", Some("Refresh Merge Requests"), RefreshMergeRequests,

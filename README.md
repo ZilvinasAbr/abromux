@@ -41,7 +41,7 @@ AbroMux follows cmux closely: the same sidebar of workspaces, split panes of ter
 | **CPU while idle** | 0.0 % | 1.7 % |
 | **Quitting the app** | shells keep running and come back as they were | shells start fresh |
 | **GitLab merge requests** | built-in review tab | |
-| **Jira tickets** | tracked per workspace, in the sidebar | |
+| **Pinned tabs** | per workspace, in the sidebar | |
 | **Workspace folders** | git worktree per task, one-command cleanup incl. Docker | |
 | **Reviewing local changes** | `abromux diff`: comment on a line, an agent picks it up | |
 
@@ -81,8 +81,8 @@ Split panes with tabs of terminals (libghostty) and browsers (native WebKit). Dr
 <tr>
 <td valign="top">
 
-### 🎫 Tickets and MRs with the work
-Pin a workspace's Jira tickets, merge requests and any other tab. They show under the workspace and open with ⌥⌘1…9 or ⌘P; closing a pinned tab only hides it.
+### 📌 Tabs with the work
+Pin the tabs a workspace is about: a ticket, a merge request, a server's terminal. They show under the workspace and open with ⌥⌘1…9 or ⌘P; closing a pinned tab only hides it.
 
 </td>
 <td valign="top">
@@ -113,12 +113,12 @@ It reads your Ghostty config for theme, font and colors. Shortcuts can be change
 Press ⇧⌘I and AbroMux makes a workspace with its own folder. Check projects out into it and each one becomes a git worktree on its own branch, so your main checkout is left alone and several agents can work on the same repo without getting in each other's way. When you're done, one command removes the worktrees, the merged branch and any Docker stacks the work started.
 
 <p align="center">
-  <img src="docs/readme/folders.svg" width="100%" alt="Four steps: make the folder with ⇧⌘I, check out repos with folder add, let agents work and track tickets with link add, then clean up with ⇧⌘X or folder remove">
+  <img src="docs/readme/folders.svg" width="100%" alt="Four steps: make the folder with ⇧⌘I, check out repos with folder add, let agents work and pin tabs with tab pin, then clean up with ⇧⌘X or folder remove">
 </p>
 
 ```bash
 abromux folder add ~/code/payments-api      # git worktree on ws/<folder>
-abromux link add PAY-1423                   # show the ticket under this workspace
+abromux tab pin                             # list this tab under the workspace
 abromux diff main...HEAD                    # review the branch, comments start agents
 abromux folder remove                       # worktrees, branch and Docker leftovers go
 ```
@@ -134,14 +134,11 @@ Most work starts from a ticket and ends in a merge request. AbroMux keeps both n
 </td>
 <td valign="top">
 
-### 🎫 Tickets and merge requests per workspace
+### 📌 Pinned tabs per workspace
 
-Each workspace keeps the Jira tickets and merge requests it's about, listed under it in the sidebar with their titles. **⌥⌘1…9** opens one, reusing the tab that already shows it instead of opening a second.
+Pin the tabs a workspace is about (a ticket, a merge request, a server's terminal) with **⌥⌘T** and they're listed under it in the sidebar. **⌥⌘1…9** shows one; ⌘W only hides a pinned tab, it keeps running.
 
-- Tickets and MRs you open in a workspace's tabs are pinned on their own.
-- The MRs of the branches checked out in a workspace show up there without you doing anything.
-- Agents pin what they work on: `abromux link add PAY-1423`, `abromux tab pin`.
-- ⌘-click a ticket or MR link in a terminal and it opens in the existing tab.
+- Agents pin what they work on: `abromux tab pin`.
 
 ### 🦊 GitLab merge requests
 

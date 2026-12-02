@@ -8,8 +8,8 @@
 pub fn is_model_method(method: &str) -> bool {
     let (ns, verb) = method.split_once('.').unwrap_or((method, ""));
     match ns {
-        "workspace" | "group" | "status" | "progress" | "log" | "notification" | "link"
-        | "forward" | "agent" | "tab" | "system" | "session" => true,
+        "workspace" | "group" | "status" | "progress" | "log" | "notification" | "forward"
+        | "agent" | "tab" | "system" | "session" => true,
         "pane" => verb != "zoom",
         "surface" => matches!(
             verb,

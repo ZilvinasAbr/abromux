@@ -36,10 +36,13 @@ fn run_terminal(run: abromux_plugin::Run, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// The Jira a plugin's ticket keys link to (`links::jira_base`).
+/// The Jira a plugin's ticket keys link to: the config's `jira.host`.
 fn jira(cx: &App) -> Option<String> {
-    let view = cx.try_global::<Shell>().and_then(|s| s.0.upgrade())?;
-    view.read(cx).jira_base(cx)
+    cx.global::<crate::settings::Settings>()
+        .jira
+        .host
+        .as_deref()
+        .and_then(abromux_core::links::origin)
 }
 
 /// Plugin `id` is in use: one that declares an `enabled` setting (GitLab's

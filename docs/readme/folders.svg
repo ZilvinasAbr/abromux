@@ -43,7 +43,7 @@
     <text x="518" y="137" text-anchor="middle" font-size="13" font-weight="700" fill="#eb9372">3</text>
     <text x="540" y="137" font-weight="600" fill="#e8e3da">Let agents work</text>
     <rect x="508" y="156" width="164" height="26" rx="6" fill="#1b1a18"/>
-    <text x="520" y="173" font-size="12" fill="#cfc9bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">link add PAY-1423</text>
+    <text x="520" y="173" font-size="12" fill="#cfc9bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">tab pin</text>
     <text x="508" y="206" font-size="12" fill="#a59f95">Status, notifications,</text>
     <text x="508" y="224" font-size="12" fill="#a59f95">tickets and MRs show</text>
     <text x="508" y="242" font-size="12" fill="#a59f95">in the sidebar.</text>

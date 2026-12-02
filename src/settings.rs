@@ -190,12 +190,12 @@ impl Default for RemoteSettings {
     }
 }
 
-/// Jira, for tracked links (`crate::links`).
+/// Jira, for ticket keys in GitLab reviews.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct JiraSettings {
-    /// The Jira a bare ticket key (`abromux link add PAY-1423`) is on, e.g.
-    /// `acme.atlassian.net`. None: the one a tracked ticket is on.
+    /// The Jira ticket keys (`PAY-1423`) link to, e.g. `acme.atlassian.net`.
+    /// None: they aren't linked.
     pub host: Option<String>,
 }
 
@@ -501,7 +501,7 @@ pub struct SidebarSettings {
     /// Let long names wrap instead of cutting them off.
     pub wrap_workspace_titles: bool,
     pub show_workspace_description: bool,
-    /// The selected workspace's tracked links under its row (`crate::links`).
+    /// The selected workspace's pinned tabs under its row (`crate::pins`).
     pub show_links: bool,
     #[serde(deserialize_with = "opt_color")]
     pub workspace_description_color: Option<Rgba>,

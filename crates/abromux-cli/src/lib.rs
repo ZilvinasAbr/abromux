@@ -183,11 +183,6 @@ Commands:
                                                              the workspace, and ⌘W hides it rather than closing it)
   tab unpin [--surface <ref>]                                (a hidden one closes)
   tab list [--workspace <ref>]                               (the workspace's pinned tabs, hidden ones too)
-  link [list]                                                (the sidebar's list: the workspace's pinned tabs;
-                                                             {key:link1}…9)
-  link add <url|PAY-123|group/project!iid>                   (open it in a pinned tab, hidden, unless a tab shows it)
-  link remove <n|key|url|surface>                            (unpin it; not pinned again on its own)
-  link open <n|key|url> | --all [--focus <true|false>]       (show its tab, else open it in a new pinned one)
   mr list [mine|recent|workspace]                            (cached GitLab merge requests: all, or one group)
   mr open <url|group/project!iid>                            (in a tab of this workspace, from the cache, then refetched)
   mr refresh [<url|group/project!iid>]                       (check now: everything, or refetch one)
@@ -668,18 +663,6 @@ fn dispatch(
     // A file, not the app: works with the app closed.
     if cmd == "servers" {
         return servers_cmd(pos, as_json);
-    }
-    // `link <sub> [arg]`, as `mr`.
-    let mut link_sub = String::new();
-    if cmd == "link" {
-        link_sub = if pos.is_empty() {
-            "list".into()
-        } else {
-            pos.remove(0)
-        };
-        if let Some(arg) = pos.first() {
-            opts.insert("ref".into(), json!(arg));
-        }
     }
     // `mr <sub> [arg]`: the argument goes in by the subcommand's name.
     let mut mr_sub = String::new();
@@ -1252,74 +1235,6 @@ fn dispatch(
             s => {
                 return Err(format!(
                     "mr: unknown subcommand {s:?} (list, open, refresh)"
-                ));
-            }
-        },
-        "link" => match link_sub.as_str() {
-            "list" | "ls" => ("link.list", |v| {
-                lines(v, |l| {
-                    let title = l["title"]
-                        .as_str()
-                        .map(|t| format!("  {t}"))
-                        .unwrap_or_default();
-                    let from = if l["hidden"] == true {
-                        "  (hidden)"
-                    } else {
-                        ""
-                    };
-                    let tab = l["tab"]
-                        .as_str()
-                        .map(|t| format!("  [{t}]"))
-                        .unwrap_or_default();
-                    format!(
-                        "{:>2}  {:<5} {}{title}{from}{tab}",
-                        l["index"],
-                        s(&l["kind"]),
-                        l["key"].as_str().unwrap_or_default()
-                    )
-                })
-            }),
-            "add" | "track" => {
-                if !opts.contains_key("ref") {
-                    return Err("link add: missing <url|PAY-123|group/project!iid>".into());
-                }
-                ("link.add", |v| {
-                    let state = if v["added"].as_bool() == Some(true) {
-                        "pinned"
-                    } else {
-                        "already pinned"
-                    };
-                    let tab = v["tab"]
-                        .as_str()
-                        .map(|t| format!(" [{t}]"))
-                        .unwrap_or_default();
-                    format!("OK {} {} {state}{tab}", s(&v["kind"]), s(&v["key"]))
-                })
-            }
-            "remove" | "rm" | "untrack" => {
-                if !opts.contains_key("ref") {
-                    return Err("link remove: missing <key|url|index>".into());
-                }
-                ("link.remove", |v| {
-                    let what = v["key"].as_str().or(v["tab"].as_str()).unwrap_or_default();
-                    format!("OK removed {what}")
-                })
-            }
-            "open" | "show" => {
-                if !opts.contains_key("ref") && !opts.contains_key("all") {
-                    return Err("link open: missing <key|url|index>, or --all".into());
-                }
-                ("link.open", |v| {
-                    let refs: Vec<String> = v["surfaces"]
-                        .as_array()
-                        .map(|a| a.iter().map(s).collect())
-                        .unwrap_or_default();
-                    format!("OK {}", refs.join(" "))
-                })
-            }
-            s => {
-                return Err(format!(
-                    "link: unknown subcommand {s:?} (list, add, remove, open)"
                 ));
             }
         },
