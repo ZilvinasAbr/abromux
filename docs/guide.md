@@ -944,11 +944,24 @@ Most other actions are on Ctrl+Alt with the macOS letter (rename workspace Ctrl+
 - kitty graphics in-app: 1920×1200 frames per second through shared memory (as terminal-browser sends them) and as base64 through the pty, frame draw p99 while streaming, and the footprint they add
 - UI actions, each until the frame showing its result is on screen: new tab, split and workspace (until the prompt), closing a tab, switching workspaces, focusing tabs and panes, keystroke echo, scrolling, and a browser pane until its page has loaded. Each one also records that frame's draw time, which is abromux's own part. The terminal timings use a bare zsh so your shell config doesn't count, and one more times a new tab with your own login shell.
 
+`--load` adds a heavy session (`--load-only` runs just it, ~1 min): 100 workspaces restored at launch, the first a 4×4 grid, 115 terminals each with 2000 lines of saved scrollback. It times:
+
+- the restore: until the app answers and until every terminal has its prompt
+- footprint and idle CPU with all 115
+- `workspace.list`, switching among the 100 workspaces, and a new tab, at that scale
+- the 16 grid panes printing at once: total MB/s, CPU, frame draw p99 and late frames
+- 16 terminals in other workspaces printing while you type into a quiet one: their MB/s and CPU, keystroke echo, and frame draw p99
+- a relaunch onto the 115 terminals the server kept
+
+`--profile restore|grid|bg|relaunch` also samples the app during that part (macOS `sample`) into `target/perf-profile-PART.txt`. Inside abromux, set `$ABROMUX_PERF_BIN` to measure another binary; `$ABROMUX_BIN` is abromux's own and is ignored.
+
 Each run is recorded with its commit, branch and machine, then compared with the last 10 runs on the same machine. A metric is flagged only when it's worse by more than both its own threshold and 3× the baseline's spread. Run it after each change; leave the Mac alone for the ~1.5 minutes it takes.
 
 ```bash
 scripts/perf.py run                       # full suite (~1.5 min, opens the app)
 scripts/perf.py run --headless            # no window: size + VT parse (~10 s)
+scripts/perf.py run --load                # also the 115-terminal load part (~1 min more)
+scripts/perf.py run --load-only --profile bg   # just it, sampling the background-output part
 scripts/perf.py run --label "try X"       # note stored with the run
 scripts/perf.py history                   # recent runs with trend sparklines
 scripts/perf.py history vt_color_mbps     # one metric over time

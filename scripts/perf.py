@@ -4,6 +4,9 @@
     scripts/perf.py run              build, measure, record, compare (~1.5 min)
     scripts/perf.py run --headless   only the parts that need no window (~10 s)
     scripts/perf.py run --full       longer idle windows and more startup runs
+    scripts/perf.py run --load       also a heavy session: 100 workspaces, 115 terminals,
+                                     16 panes printing at once, 16 background terminals printing
+    scripts/perf.py run --load-only  just that part
     scripts/perf.py run --persistence cmux-like   the old way (shells end with the app), to compare
     scripts/perf.py compare [ID]     compare a recorded run (default: latest)
     scripts/perf.py history [METRIC] recent runs, or one metric over time
@@ -98,7 +101,39 @@ METRICS = {
     "holder_per_terminal_mb": ("MB", "lower",  0.25, 0.3,  "holder footprint per extra terminal"),
     "holder_idle_cpu_11_pct": ("%",  "lower",  0.50, 0.5,  "holder idle CPU, 11 terminals"),
     "holder_throughput_cpu_s": ("s", "lower",  0.15, 0.2,  "holder CPU time for the throughput run"),
+    # Only with --load: a session of LOAD_WORKSPACES workspaces (115 terminals).
+    "load_restore_socket_ms": ("ms", "lower",  0.20, 50,   "load: launch with the big session -> app answers"),
+    "load_restore_prompt_ms": ("ms", "lower",  0.20, 100,  "load: launch -> all 16 visible panes at a prompt"),
+    "load_restore_all_ms":  ("ms",   "lower",  0.20, 200,  "load: launch -> all 115 terminals at a prompt"),
+    "load_footprint_mb":    ("MB",   "lower",  0.10, 5,    "load: footprint, idle, 115 terminals"),
+    "load_holder_mb":       ("MB",   "lower",  0.10, 5,    "load: holder footprint, 115 terminals"),
+    "load_idle_cpu_pct":    ("%",    "lower",  0.50, 0.5,  "load: idle CPU, 115 terminals"),
+    "load_holder_idle_cpu_pct": ("%", "lower", 0.50, 0.5,  "load: holder idle CPU, 115 terminals"),
+    "load_rpc_list_ms":     ("ms",   "lower",  0.30, 0.5,  "load: workspace.list round trip, 100 workspaces"),
+    "load_switch_workspace_ms": ("ms", "lower", 0.30, 4,   "load: switch among 100 workspaces -> drawn"),
+    "load_switch_workspace_draw_ms": ("ms", "lower", 0.30, 0.5, "load: draw of the frame after that switch"),
+    "load_new_tab_ms":      ("ms",   "lower",  0.20, 10,   "load: new tab -> prompt drawn, 100 workspaces"),
+    "load_grid_mbps":       ("MB/s", "higher", 0.10, 0,    "load: 16 visible panes printing at once, total"),
+    "load_grid_cpu_s":      ("s",    "lower",  0.15, 0.2,  "load: app CPU time for those 16 panes"),
+    "load_grid_frame_p99_ms": ("ms", "lower",  0.30, 2,    "load: p99 frame draw, 16 panes printing"),
+    "load_grid_late_pct":   ("%",    "lower",  0.50, 5,    "load: late frames, 16 panes printing"),
+    "load_bg_echo_ms":      ("ms",   "lower",  0.30, 4,    "load: keystroke -> echo drawn, 16 background terminals printing"),
+    "load_bg_echo_draw_ms": ("ms",   "lower",  0.30, 0.5,  "load: draw of that echo frame"),
+    "load_bg_frame_p99_ms": ("ms",   "lower",  0.30, 2,    "load: p99 frame draw, 16 background terminals printing"),
+    "load_bg_mbps":         ("MB/s", "higher", 0.10, 0,    "load: 16 background terminals printing at once, total"),
+    "load_bg_cpu_s":        ("s",    "lower",  0.15, 0.2,  "load: app CPU time for those 16 terminals"),
+    "load_footprint_after_mb": ("MB", "lower", 0.10, 5,    "load: footprint after the floods"),
+    "load_relaunch_socket_ms": ("ms", "lower", 0.20, 50,   "load: relaunch, 115 held terminals -> app answers"),
+    "load_relaunch_all_ms": ("ms",   "lower",  0.20, 100,  "load: relaunch -> all 115 terminals back at a prompt"),
 }
+
+# --load: workspaces in the restored session (the first a 4x4 grid), saved
+# scrollback lines in each terminal, bytes each visible pane prints.
+LOAD_WORKSPACES = 100
+LOAD_SCROLLBACK = 2000
+LOAD_FLOOD_BYTES = 4_000_000
+# Times each background terminal prints those bytes.
+LOAD_BG_PASSES = 4
 
 MODES = {
     # startup runs, settle seconds, idle CPU window seconds, throughput
@@ -366,7 +401,7 @@ open("RESULT", "w").write(f"{secs}\n")
 # ---- the suite -------------------------------------------------------------------
 
 class Suite:
-    def __init__(self, binary: Path, mode: str, data: Path, persistence=None):
+    def __init__(self, binary: Path, mode: str, data: Path, persistence=None, load=None):
         self.bin = binary
         self.cfg = MODES[mode]
         self.data = data
@@ -377,6 +412,20 @@ class Suite:
         # it's "cmux-like".
         self.persistence = persistence
         self.holding = persistence != "cmux-like"
+        # None: no load part; "also": after the rest; "only": just it.
+        self.load_mode = load
+        self.loads = []
+        self.profile = None
+
+    def sampler(self, phase, secs=3):
+        """With --profile PHASE: macOS `sample` of the app for `secs` during
+        that phase of the load part, written to target/perf-profile-PHASE.txt."""
+        if self.profile != phase or not shutil.which("sample"):
+            return
+        out = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / f"perf-profile-{phase}.txt"
+        log(f"  sampling {phase} for {secs} s -> {out}")
+        subprocess.Popen(["sample", str(self.proc.pid), str(secs), "1", "-mayDie", "-file", str(out)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def put(self, name, value, samples=None):
         if value is None:
@@ -418,7 +467,10 @@ class Suite:
         # Ghostty's default font size, so the grid matches bench.sh runs.
         (xdg / "ghostty" / "config").write_text("font-size = 13\n")
         self.session = tmp / "session.json"
-        self.env = {**os.environ, "ABROMUX_SOCKET_PATH": str(tmp / "abromux.sock"),
+        # Not the ABROMUX_* of the abromux this runs in (its socket, surface,
+        # server): the app under test would take them for its own.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("ABROMUX_")}
+        self.env = {**clean, "ABROMUX_SOCKET_PATH": str(tmp / "abromux.sock"),
                     "ABROMUX_SESSION_PATH": str(self.session), "XDG_CONFIG_HOME": str(xdg)}
         if self.persistence:
             (xdg / "abromux").mkdir()
@@ -427,8 +479,13 @@ class Suite:
         self.env["ABROMUX_HOLD_SOCKET"] = str(tmp / "hold.sock")
         self.proc = None
         try:
-            self._app(tmp)
-            self.actions(tmp)
+            if self.load_mode != "only":
+                self._app(tmp)
+                self.actions(tmp)
+            if self.load_mode:
+                # Its own 115 shells and floods push the load average up.
+                self.loads.append(load_avg())
+                self.load(tmp)
         finally:
             self.quit()
             self.holder_reset(start=False)
@@ -440,7 +497,10 @@ class Suite:
         """This run's `abromux hold` (none with --persistence cmux-like)."""
         if not self.holding:
             return []
-        out = sh("pgrep", "-f", f"{self.bin} hold", check=False)
+        # The one started here (`hold`), or the one the app starts itself
+        # on this run's socket (`server --socket ...`).
+        sock = re.escape(self.env["ABROMUX_HOLD_SOCKET"])
+        out = sh("pgrep", "-f", f"{re.escape(str(self.bin))} (hold$|server --socket {sock})", check=False)
         return [int(p) for p in out.split()]
 
     def holder_reset(self, start=True):
@@ -639,15 +699,11 @@ clear
         c = self.cfg
         log("UI actions")
         self.quit()
-        zdot = tmp / "zdot"
-        zdot.mkdir()
-        (zdot / ".zshrc").write_text(f"PROMPT='{BARE_PROMPT}'\nunsetopt PROMPT_SP\n")
-        self.env = {**self.env, "SHELL": "/bin/zsh", "ZDOTDIR": str(zdot)}
+        prompt = self.bare_env(tmp)
         # The GitLab timings sign in to the dev GitLab as its reviewer; a
         # GitLab of your own uses your Keychain's token.
         if "ABROMUX_PERF_GITLAB" not in os.environ:
             self.env |= {"ABROMUX_GITLAB_TOKEN": GITLAB_DEV_TOKEN, "ABROMUX_GITLAB_NO_KEYCHAIN": "1"}
-        prompt = re.escape(BARE_PROMPT.strip()) + r" *$"
         self.holder_reset()
         self.launch()
         while self.cli("ping").returncode:
@@ -888,6 +944,267 @@ clear
         self.put("gitlab_open_ms", median(opens), opens)
         self.put("gitlab_scroll_draw_ms", percentile(draws, 90), draws)
 
+    # -- load: many terminals, many workspaces, lots of output at once --
+
+    def bare_env(self, tmp):
+        """Shells are a bare zsh with a fixed prompt; -> the prompt's regex."""
+        zdot = tmp / "zdot"
+        if not zdot.exists():
+            zdot.mkdir()
+            (zdot / ".zshrc").write_text(f"PROMPT='{BARE_PROMPT}'\nunsetopt PROMPT_SP\n")
+        self.env = {**self.env, "SHELL": "/bin/zsh", "ZDOTDIR": str(zdot)}
+        return re.escape(BARE_PROMPT.strip()) + r" *$"
+
+    def wait_app(self, timeout=60):
+        """Until the app answers its control socket. Not `ping`: the server
+        it left running answers that (and a few more) for it meanwhile."""
+        end = time.monotonic() + timeout
+        while True:
+            if self.proc.poll() is not None:
+                raise RuntimeError("abromux exited during startup")
+            try:
+                r = Rpc(self.env["ABROMUX_SOCKET_PATH"], timeout=5)
+                try:
+                    r.call("system.identify")
+                    return
+                finally:
+                    r.close()
+            except (OSError, RuntimeError):
+                if time.monotonic() > end:
+                    raise RuntimeError(f"the app didn't answer in {timeout} s")
+                time.sleep(0.005)
+
+    def load(self, tmp):
+        """A heavy session: LOAD_WORKSPACES workspaces restored at launch, the
+        first a 4x4 grid of terminals, every terminal with LOAD_SCROLLBACK
+        lines of saved colored scrollback. Times the restore, idle cost and
+        UI actions at that scale, then output from all 16 visible panes at
+        once, then 16 background terminals printing while you type in a
+        quiet one, then a relaunch that attaches to the held terminals. The "printing" parts are a fixed amount of output, timed
+        to the reply to a DA1 after it, like the throughput part."""
+        log(f"load: {LOAD_WORKSPACES} workspaces, {LOAD_WORKSPACES + 15} terminals")
+        self.quit()
+        prompt = self.bare_env(tmp)
+        random.seed(2)
+        words = "the quick brown fox jumps over lazy dog terminal emulator load test".split()
+        lines = []
+        for i in range(LOAD_SCROLLBACK):
+            lines.append("".join(f"\x1b[38;5;{random.randrange(256)}m{random.choice(words)} " for _ in range(8)) + f"\x1b[0m{i}")
+        scroll = "\r\n".join(lines) + "\r\n"
+        cwd = str(Path.home())
+
+        def term():
+            return {"kind": "terminal", "cwd": cwd, "scrollback": scroll}
+
+        def grid(n, vertical=False):
+            if n == 1:
+                return {"kind": "pane", "tabs": [term()]}
+            return {"kind": "split", "vertical": vertical, "ratio": 0.5,
+                    "children": [grid(n // 2, not vertical), grid(n - n // 2, not vertical)]}
+
+        workspaces = [{"name": "grid", "root": grid(16)}]
+        workspaces += [{"name": f"ws{i}", "root": {"kind": "pane", "tabs": [term()]}} for i in range(1, LOAD_WORKSPACES)]
+        session = {"version": 1, "window": {"x": 200, "y": 100, "width": 1400, "height": 900}, "active": 0,
+                   "workspaces": workspaces}
+        # The app starts its server itself, as it does day to day (one
+        # started here serves no control socket, and quitting drops it).
+        self.holder_reset(start=False)
+        self.session.write_text(json.dumps(session))
+        log(f"  session file {self.session.stat().st_size / 1e6:.1f} MB")
+        t0 = time.monotonic()
+        self.proc = subprocess.Popen([str(self.bin)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.sampler("restore")
+        self.wait_app()
+        self.put("load_restore_socket_ms", (time.monotonic() - t0) * 1000)
+        self.front()
+        rpc = Rpc(self.env["ABROMUX_SOCKET_PATH"], timeout=60)
+        try:
+            self._load(rpc, t0, prompt, tmp)
+        finally:
+            rpc.close()
+
+    def _load(self, rpc, t0, prompt, tmp):
+        c, pid = self.cfg, self.proc.pid
+
+        def refs(ws):
+            return [s["ref"] for p in rpc.call("workspace.tree", workspace=ws)[0]["panes"] for s in p["surfaces"]]
+
+        def wait_all(surfaces, timeout=60):
+            pending = list(surfaces)
+            end = time.monotonic() + timeout
+            while pending:
+                if time.monotonic() > end:
+                    screen = rpc.call("surface.read_text", surface=pending[0]).rstrip()[-300:]
+                    raise RuntimeError(f"{len(pending)} terminals without a prompt after {timeout} s; {pending[0]} shows:\n{screen}")
+                pending = [s for s in pending if not re.search(prompt, rpc.call("surface.read_text", surface=s), re.M)]
+                if pending:
+                    time.sleep(0.01)
+
+        grid = refs("0")
+        wait_all(grid)
+        # Its frame may be on screen already, with nothing left to draw.
+        rpc.call("debug.frame", refresh=True)
+        self.put("load_restore_prompt_ms", (time.monotonic() - t0) * 1000)
+        n = len(rpc.call("workspace.list"))
+        all_refs = grid + [r for i in range(1, n) for r in refs(str(i))]
+        wait_all(all_refs)
+        self.put("load_restore_all_ms", (time.monotonic() - t0) * 1000)
+        if len(all_refs) != LOAD_WORKSPACES + 15:
+            log(f"  WARNING: {len(all_refs)} terminals restored, expected {LOAD_WORKSPACES + 15}")
+
+        self.front()
+        time.sleep(c["settle"])
+        self.put("load_footprint_mb", footprint_mb(pid))
+        self.put("load_holder_mb", self.holder_footprint())
+        self.put("load_idle_cpu_pct", self.idle_cpu(c["idle"], "load_holder_idle_cpu_pct"))
+
+        lists = [rpc.timed("workspace.list")[1] for _ in range(20)]
+        self.put("load_rpc_list_ms", median(lists), lists)
+
+        vsync = rpc.vsync()
+        totals, draws = [], []
+        order = random.sample(range(1, n), min(n - 1, c["reps"] * 3))
+        for w in order:
+            time.sleep(random.uniform(0, vsync / 1000))
+            t = time.perf_counter()
+            rpc.call("workspace.select", workspace=str(w))
+            draws.append(rpc.frame())
+            totals.append((time.perf_counter() - t) * 1000)
+        self.put("load_switch_workspace_ms", median(totals), totals)
+        self.put("load_switch_workspace_draw_ms", median(draws), draws)
+
+        mid = refs(str(n // 2))[0]
+        rpc.call("workspace.select", workspace=str(n // 2))
+        totals = []
+        for _ in range(c["reps"]):
+            t = time.perf_counter()
+            ref = rpc.call("surface.create", surface=mid)["ref"]
+            rpc.wait_text(ref, prompt, timeout=10)
+            rpc.frame()
+            totals.append((time.perf_counter() - t) * 1000)
+            rpc.call("surface.close", surface=ref)
+        self.put("load_new_tab_ms", median(totals), totals)
+
+        # All 16 visible panes print at once; each times its own cat to the
+        # reply to a DA1 after it.
+        log("  16 visible panes printing")
+        rpc.call("workspace.select", workspace="0")
+        self.front()
+        rpc.frame()
+        part = tmp / "part.txt"
+        with open(self.data / "color.txt", "rb") as src:
+            part.write_bytes(src.read(LOAD_FLOOD_BYTES))
+        res = tmp / "grid"
+        res.mkdir()
+        script = tmp / "flood.zsh"
+        script.write_text(f"""zmodload zsh/datetime
+old=$(stty -g)
+stty -echo -icanon min 1
+s=$EPOCHREALTIME
+for k in {{1..${{2:-1}}}}; do cat {part}; done
+printf '\\e[c'
+read -r -d c reply
+stty $old
+print "$EPOCHREALTIME $((EPOCHREALTIME - s))" > {res}/$1
+""")
+        rpc.call("debug.frames", record=True)
+        c0 = cpu_secs(pid)
+        start = time.time()
+        for i, ref in enumerate(grid):
+            rpc.call("surface.send_text", surface=ref, text=f"clear; zsh {script} {i}\\n")
+        self.sampler("grid", 2)
+        end = time.monotonic() + 300
+        while len(list(res.iterdir())) < len(grid):
+            if time.monotonic() > end:
+                raise RuntimeError("visible flood timed out")
+            time.sleep(0.05)
+        cpu = cpu_secs(pid) - c0
+        frames = rpc.call("debug.frames", record=False)
+        done = max(float(f.read_text().split()[0]) for f in res.iterdir())
+        self.put("load_grid_mbps", len(grid) * part.stat().st_size / 1e6 / (done - start))
+        self.put("load_grid_cpu_s", cpu)
+        if frames["draw_ms"]:
+            self.put("load_grid_frame_p99_ms", percentile(frames["draw_ms"], 99))
+            self.put("load_grid_late_pct", 100 * sum(i > 1.5 * vsync for i in frames["interval_ms"]) / len(frames["interval_ms"]))
+        wait_all(grid)
+
+        # 16 terminals in other workspaces print the same while you type
+        # into a quiet one.
+        log("  16 background terminals printing")
+        flooders = [refs(str(w))[0] for w in range(2, 18)]
+        quiet = refs("1")[0]
+        rpc.call("workspace.select", workspace="1")
+        self.front()
+        rpc.call("surface.focus", surface=quiet)
+        rpc.wait_text(quiet, prompt)
+        time.sleep(1)
+        res = tmp / "bg"
+        res.mkdir()
+        script.write_text(script.read_text().replace(f"{tmp}/grid/", f"{res}/"))
+        rpc.call("debug.frames", record=True)
+        c0 = cpu_secs(pid)
+        start = time.time()
+        for i, ref in enumerate(flooders):
+            rpc.call("surface.send_text", surface=ref, text=f"zsh {script} {i} {LOAD_BG_PASSES}\\n")
+        self.sampler("bg")
+        typed = "abcdefghijklmnopqrstuvwxyz" * 2
+        totals, draws = [], []
+        for i in range(min(c["reps"] * 2, len(typed))):
+            time.sleep(random.uniform(0, vsync / 1000))
+            t = time.perf_counter()
+            rpc.call("debug.input", steps=f"type:{typed[i]}")
+            rpc.wait_text(quiet, re.escape(BARE_PROMPT + typed[: i + 1]) + "$")
+            draws.append(rpc.frame())
+            totals.append((time.perf_counter() - t) * 1000)
+        echo_end = time.time()
+        frames = rpc.call("debug.frames", record=False)
+        end = time.monotonic() + 300
+        while len(list(res.iterdir())) < len(flooders):
+            if time.monotonic() > end:
+                raise RuntimeError("background printing timed out")
+            time.sleep(0.05)
+        done = max(float(f.read_text().split()[0]) for f in res.iterdir())
+        if done < echo_end:
+            log("  WARNING: the background terminals finished before the typing did")
+        self.put("load_bg_mbps", len(flooders) * LOAD_BG_PASSES * part.stat().st_size / 1e6 / (done - start))
+        self.put("load_bg_cpu_s", cpu_secs(pid) - c0)
+        self.put("load_bg_echo_ms", median(totals), totals)
+        self.put("load_bg_echo_draw_ms", median(draws), draws)
+        if frames["draw_ms"]:
+            self.put("load_bg_frame_p99_ms", percentile(frames["draw_ms"], 99))
+        wait_all(flooders, timeout=30)
+        self.put("load_footprint_after_mb", footprint_mb(pid))
+
+        # Quit and launch again, as after an update: the shells stay in the
+        # server and the app attaches to them again.
+        if not self.holding:
+            return
+        log("  relaunch with held terminals")
+        rpc.call("app.quit")
+        rpc.close()
+        try:
+            self.proc.wait(30)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("abromux didn't quit")
+        t0 = time.monotonic()
+        self.proc = subprocess.Popen([str(self.bin)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.sampler("relaunch")
+        self.wait_app()
+        self.put("load_relaunch_socket_ms", (time.monotonic() - t0) * 1000)
+        rpc.__init__(self.env["ABROMUX_SOCKET_PATH"], timeout=60)
+        n = len(rpc.call("workspace.list"))
+        all_refs = [r for i in range(n) for r in refs(str(i))]
+        # Back once its screen is: a held shell draws no new prompt.
+        pending, end = all_refs, time.monotonic() + 60
+        while pending:
+            if time.monotonic() > end:
+                raise RuntimeError(f"{len(pending)} terminals still blank after the relaunch")
+            pending = [r for r in pending if not rpc.call("surface.read_text", surface=r).strip()]
+            time.sleep(0.01)
+        self.put("load_relaunch_all_ms", (time.monotonic() - t0) * 1000)
+        if len(all_refs) != LOAD_WORKSPACES + 15:
+            log(f"  WARNING: {len(all_refs)} terminals after the relaunch, expected {LOAD_WORKSPACES + 15}")
+
 
 # ---- comparison ----------------------------------------------------------------------
 
@@ -1012,7 +1329,8 @@ def load_avg():
 
 
 def binary_path():
-    if b := os.environ.get("ABROMUX_BIN"):
+    # Not $ABROMUX_BIN: abromux sets that in its own terminals, to itself.
+    if b := os.environ.get("ABROMUX_PERF_BIN"):
         return Path(b)
     return Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release" / "abromux"
 
@@ -1023,19 +1341,24 @@ def cmd_run(a):
         subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=ROOT, check=True)
     binary = binary_path()
     if not binary.exists():
-        sys.exit(f"{binary} not found; build it or set ABROMUX_BIN")
+        sys.exit(f"{binary} not found; build it or set ABROMUX_PERF_BIN")
     data = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "perf-data"
     gen_data(data)
 
+    if a.headless and (a.load or a.load_only):
+        sys.exit("--load needs the app; drop --headless")
     mode = "headless" if a.headless else "full" if a.full else "quick"
     loads = [load_avg()]
     cores = os.cpu_count() or 1
     if loads[0] > cores / 2:
         log(f"WARNING: load average is {loads[0]} on {cores} cores; numbers will be noisy and the run won't count as a baseline")
     t0 = time.monotonic()
-    suite = Suite(binary, "full" if a.full else "quick", data, a.persistence)
+    suite = Suite(binary, "full" if a.full else "quick", data, a.persistence,
+                  "only" if a.load_only else "also" if a.load else None)
+    suite.profile = a.profile
     suite.binary_size()
-    suite.headless()
+    if not a.load_only:
+        suite.headless()
     loads.append(load_avg())
     if not a.headless:
         # macOS: keep the display awake, or the window's frames throttle.
@@ -1045,7 +1368,9 @@ def cmd_run(a):
         finally:
             if caffeinate:
                 caffeinate.terminate()
-        loads.append(load_avg())
+        loads += suite.loads
+        if suite.load_mode != "also":
+            loads.append(load_avg())
 
     now = dt.datetime.now(dt.timezone.utc)
     rec = {
@@ -1196,6 +1521,10 @@ def main():
     g = r.add_mutually_exclusive_group()
     g.add_argument("--headless", action="store_true", help="skip the app; binary size + VT parse only")
     g.add_argument("--full", action="store_true", help="longer settle/idle windows, 5 startup runs")
+    r.add_argument("--load", action="store_true", help="also run the load part: 100 workspaces, 115 terminals (~1.5 min more)")
+    r.add_argument("--load-only", action="store_true", help="only the load part (and binary size)")
+    r.add_argument("--profile", choices=["restore", "grid", "bg", "relaunch"],
+                   help="with --load: sample the app during that phase (macOS `sample`) into target/perf-profile-PHASE.txt")
     r.add_argument("--label", help="free-form note stored with the run")
     r.add_argument("--persistence", choices=["abromux", "cmux-like"],
                    help="run the app with this persistence set in its config (compared only with runs "
