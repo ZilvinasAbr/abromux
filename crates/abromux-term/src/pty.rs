@@ -211,11 +211,16 @@ impl Feed {
 /// Output parsed per hold of the view's terminal (a few ms at most).
 const PARSE_SLICE: usize = 128 * 1024;
 
+/// After a batch, how long the parser thread lets output gather before it
+/// looks again. Output after a quiet spell (an echo) still wakes it at once.
+const GATHER: std::time::Duration = std::time::Duration::from_millis(4);
+
 /// A feed's parser thread: parse what's come, a batch at a time, until the
 /// parser is uninstalled or the program ends.
 fn parse_loop(state: &(Mutex<State>, Condvar), generation: u64, mut wake: mpsc::Sender<()>) {
     let (lock, cv) = state;
     let relock = || lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut after_batch = false;
     loop {
         let (batch, mut parse) = {
             let mut s = relock();
@@ -228,6 +233,17 @@ fn parse_loop(state: &(Mutex<State>, Condvar), generation: u64, mut wake: mpsc::
                 }
                 if s.q.closed {
                     return;
+                }
+                if std::mem::take(&mut after_batch) {
+                    // More is likely coming: look again shortly, not idle,
+                    // so the reader doesn't wake this thread for each of the
+                    // pty's small reads (a syscall and a context switch each,
+                    // which in a flood cost more than the parsing saved).
+                    s = cv
+                        .wait_timeout(s, GATHER)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
                 }
                 s.idle = true;
                 s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -242,14 +258,17 @@ fn parse_loop(state: &(Mutex<State>, Condvar), generation: u64, mut wake: mpsc::
         for slice in batch.chunks(PARSE_SLICE) {
             parse(slice);
         }
+        after_batch = true;
         {
             let mut s = relock();
             s.parsing = false;
             s.q.bytes.extend_from_slice(&batch);
             if s.generation == generation {
                 s.parser = Some(parse);
+            } else {
+                // `stop_parser` bumped it and waits for this batch.
+                cv.notify_all();
             }
-            cv.notify_all();
         }
         if matches!(wake.try_send(()), Err(e) if e.is_disconnected()) {
             return;
