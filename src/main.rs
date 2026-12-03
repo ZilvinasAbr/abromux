@@ -567,7 +567,7 @@ impl AbroMux {
             loop {
                 Timer::after(Duration::from_secs(1)).await;
                 if this
-                    .update(cx, |this, cx| this.sync_frame_skipping(cx))
+                    .update(cx, |this, cx| this.sync_terminals(cx))
                     .is_err()
                 {
                     break;
@@ -2774,11 +2774,13 @@ impl AbroMux {
         }
     }
 
-    /// terminal-browser tabs that aren't on screen (another workspace, a
-    /// tab behind another in its pane, a pane hidden by a zoomed one, or a
-    /// pinned tab closed with ⌘W) leave out the frames their page sends,
-    /// which would only load the main thread; see `crate::frame_skip`.
-    fn sync_frame_skipping(&self, cx: &mut App) {
+    /// Tell each terminal whether it's on screen. One that isn't (another
+    /// workspace, a tab behind another in its pane, a pane hidden by a
+    /// zoomed one, or a pinned tab closed with ⌘W) takes output without
+    /// redrawing the window (`TerminalView::set_on_screen`), and a
+    /// terminal-browser tab leaves out the frames its page sends, which
+    /// would only load the main thread; see `crate::frame_skip`.
+    fn sync_terminals(&self, cx: &mut App) {
         for (wi, ws) in self.workspaces.iter().enumerate() {
             let in_panes = ws.panes().flat_map(|p| {
                 let pane_shown = wi == self.active && ws.shows(p.id);
@@ -2794,6 +2796,9 @@ impl AbroMux {
                 let skip = !shown && v.app_ref::<terminal_browser::Tab>().is_some();
                 if v.skips_frames() != skip {
                     t.update(cx, |t, cx| t.skip_frames(skip, cx));
+                }
+                if t.read(cx).on_screen() != shown {
+                    t.update(cx, |t, cx| t.set_on_screen(shown, cx));
                 }
             }
         }
@@ -3347,7 +3352,7 @@ impl Render for AbroMux {
             self.ws_drop = None;
         }
         self.sync_webviews(cx);
-        self.sync_frame_skipping(cx);
+        self.sync_terminals(cx);
         self.sync_mr_views(window, cx);
         self.tick_spinner(cx);
         let notifications = self

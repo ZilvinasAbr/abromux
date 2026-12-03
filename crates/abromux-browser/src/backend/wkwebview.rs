@@ -6,18 +6,52 @@
 use super::{Answer, PageBackend, PageEvent, PageOptions, Pixels};
 use abromux_platform::{browser_native, cursor, webauthn};
 use futures::channel::{mpsc, oneshot};
-use gpui::{AnyElement, App, AppContext as _, Entity, IntoElement as _, Window};
-use gpui_component::{
-    webview::WebView,
-    wry::{self, WebViewExtMacOS},
+use gpui::{
+    AnyElement, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Size, Style, Window,
 };
+use gpui_component::wry::{self, WebViewExtMacOS, dpi};
 use objc::{msg_send, runtime::Object, sel, sel_impl};
-use std::sync::{Mutex, OnceLock};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Mutex, OnceLock},
+};
 
 pub struct WkPage {
-    webview: Entity<WebView>,
-    /// The WKWebView, which `webview` keeps alive.
+    native: Rc<Native>,
+    /// The WKWebView, which `native` keeps alive.
     wk: *mut Object,
+}
+
+/// The page's native view, which [`PageElement`] puts where gpui lays it out.
+struct Native {
+    webview: wry::WebView,
+    /// On screen ([`PageBackend::set_shown`]); a hidden page isn't moved.
+    shown: Cell<bool>,
+    /// Where it was last put, and the window's size then (the origin of a
+    /// view in an unflipped parent counts from the bottom). gpui lays out
+    /// every frame, but WebKit answers every `setFrame:`, an unchanged one
+    /// too, by sending the page's process the view's frame (after asking
+    /// AppKit for its accessibility position, while accessibility is on).
+    /// So only a move or resize is passed on.
+    placed: Cell<Option<(Bounds<gpui::Pixels>, Size<gpui::Pixels>)>>,
+}
+
+impl Native {
+    fn show(&self, shown: bool) {
+        if !shown {
+            let _ = self.webview.focus_parent();
+        }
+        let _ = self.webview.set_visible(shown);
+        self.shown.set(shown);
+    }
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        self.show(false);
+    }
 }
 
 impl WkPage {
@@ -110,7 +144,12 @@ impl WkPage {
         if !o.url.is_empty() {
             let _ = raw.load_url(&o.url);
         }
-        let webview = cx.new(|cx| WebView::new(raw, window, cx));
+        let _ = raw.set_bounds(wry::Rect::default());
+        let native = Rc::new(Native {
+            webview: raw,
+            shown: Cell::new(true),
+            placed: Cell::new(None),
+        });
         cx.foreground_executor()
             .spawn(async move {
                 use futures::StreamExt as _;
@@ -124,26 +163,28 @@ impl WkPage {
                 }
             })
             .detach();
-        Self { webview, wk }
+        Self { native, wk }
     }
 }
 
 impl PageBackend for WkPage {
     fn element(&self) -> AnyElement {
-        self.webview.clone().into_any_element()
+        PageElement {
+            native: self.native.clone(),
+        }
+        .into_any_element()
     }
 
-    fn set_shown(&self, shown: bool, cx: &mut App) {
-        self.webview
-            .update(cx, |w, _| if shown { w.show() } else { w.hide() });
+    fn set_shown(&self, shown: bool, _cx: &mut App) {
+        self.native.show(shown);
     }
 
-    fn load_url(&self, url: &str, cx: &mut App) {
-        self.webview.update(cx, |w, _| w.load_url(url));
+    fn load_url(&self, url: &str, _cx: &mut App) {
+        let _ = self.native.webview.load_url(url);
     }
 
-    fn reload(&self, cx: &App) {
-        let _ = self.webview.read(cx).raw().reload();
+    fn reload(&self, _cx: &App) {
+        let _ = self.native.webview.reload();
     }
 
     fn stop(&self) {
@@ -158,18 +199,17 @@ impl PageBackend for WkPage {
         let _: () = unsafe { msg_send![self.wk, setPageZoom: zoom] };
     }
 
-    fn run(&self, js: &str, cx: &App) {
-        let _ = self.webview.read(cx).raw().evaluate_script(js);
+    fn run(&self, js: &str, _cx: &App) {
+        let _ = self.native.webview.evaluate_script(js);
     }
 
-    fn eval(&self, js: &str, cx: &App) -> oneshot::Receiver<Answer> {
+    fn eval(&self, js: &str, _cx: &App) -> oneshot::Receiver<Answer> {
         let (tx, rx) = oneshot::channel();
         let tx = Mutex::new(Some(tx));
         // On a wry thread; a dropped script leaves the receiver canceled.
         let _ = self
+            .native
             .webview
-            .read(cx)
-            .raw()
             .evaluate_script_with_callback(js, move |out| {
                 if let Some(tx) = tx.lock().unwrap().take() {
                     let _ = tx.send(Ok(out));
@@ -228,12 +268,12 @@ impl PageBackend for WkPage {
         }
     }
 
-    fn focus(&self, cx: &App) {
-        let _ = self.webview.read(cx).raw().focus();
+    fn focus(&self, _cx: &App) {
+        let _ = self.native.webview.focus();
     }
 
-    fn unfocus(&self, cx: &App) {
-        let _ = self.webview.read(cx).raw().focus_parent();
+    fn unfocus(&self, _cx: &App) {
+        let _ = self.native.webview.focus_parent();
     }
 
     /// The window's first responder is the WKWebView or a view inside it.
@@ -304,6 +344,100 @@ impl PageBackend for WkPage {
                 let _: () = msg_send![inspector, performSelector: action];
             }
         }
+    }
+}
+
+/// The page's place in the pane's layout. Its native view follows the
+/// element's bounds, and a click elsewhere in the window takes keyboard
+/// focus from the page (as gpui-component's `WebView` does, which this
+/// replaces so that an unchanged frame isn't set again on every draw).
+struct PageElement {
+    native: Rc<Native>,
+}
+
+impl IntoElement for PageElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for PageElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<Hitbox>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style {
+            flex_grow: 0.,
+            flex_shrink: 1.,
+            size: Size::full(),
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) -> Option<Hitbox> {
+        let native = &self.native;
+        if !native.shown.get() {
+            return None;
+        }
+        let at = (bounds, window.viewport_size());
+        if native.placed.get() != Some(at) {
+            native.placed.set(Some(at));
+            let _ = native.webview.set_bounds(wry::Rect {
+                size: dpi::Size::Logical(dpi::LogicalSize::new(
+                    f64::from(bounds.size.width),
+                    f64::from(bounds.size.height),
+                )),
+                position: dpi::Position::Logical(dpi::LogicalPosition::new(
+                    f64::from(bounds.origin.x),
+                    f64::from(bounds.origin.y),
+                )),
+            });
+        }
+        Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<gpui::Pixels>,
+        _: &mut (),
+        hitbox: &mut Option<Hitbox>,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let bounds = hitbox.as_ref().map_or(bounds, |h| h.bounds);
+        let native = self.native.clone();
+        window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, _| {
+            if phase == DispatchPhase::Bubble && !bounds.contains(&ev.position) {
+                let _ = native.webview.focus_parent();
+            }
+        });
     }
 }
 

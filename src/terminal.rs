@@ -194,6 +194,9 @@ pub struct TerminalView {
     /// Leaving out the program's images while its tab can't be seen
     /// (`skip_frames`).
     frame_skip: Option<crate::frame_skip::FrameSkip>,
+    /// Its tab is drawn ([`set_on_screen`](Self::set_on_screen)). Output to
+    /// one that isn't marks it dirty without asking for a frame.
+    on_screen: bool,
     focus: FocusHandle,
     /// Shared with the paint that draws it, so a paint doesn't copy it.
     frame: Rc<Frame>,
@@ -382,6 +385,7 @@ impl TerminalView {
             feed,
             frozen: false,
             frame_skip: None,
+            on_screen: true,
             focus,
             frame: Rc::default(),
             dirty: true,
@@ -487,6 +491,25 @@ impl TerminalView {
     pub fn app_mut<A: TerminalApp>(&mut self) -> Option<&mut A> {
         let app: &mut dyn Any = self.app.as_deref_mut()?;
         app.downcast_mut()
+    }
+
+    /// Whether its tab is drawn: the app says so on every render. While it
+    /// isn't, output doesn't notify. The window reads every terminal while
+    /// it renders (titles, agents), so each notify would redraw all of it:
+    /// a busy agent in another workspace would keep the window drawing every
+    /// frame, and the main thread from the browser panes' pages. What the
+    /// sidebar shows comes with events (`TitleChanged`, `ProgramStatus`).
+    pub fn set_on_screen(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.on_screen != on {
+            self.on_screen = on;
+            if on {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn on_screen(&self) -> bool {
+        self.on_screen
     }
 
     /// The tab's app as its concrete type, to read.
@@ -716,7 +739,9 @@ impl TerminalView {
             self.link = None;
             self.update_link(true);
         }
-        cx.notify();
+        if self.on_screen {
+            cx.notify();
+        }
     }
 
     /// `surface.stream`'s start (stream.rs): the viewport as VT text that
@@ -1456,7 +1481,9 @@ impl TerminalView {
                 cx.background_executor().timer(ghostty::HOLD_TIMEOUT).await;
                 let held = this.update(cx, |this, cx| {
                     this.dirty = true;
-                    cx.notify();
+                    if this.on_screen {
+                        cx.notify();
+                    }
                     this.hold_timer = this.term.held();
                     this.hold_timer
                 });
