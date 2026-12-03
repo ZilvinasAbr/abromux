@@ -81,7 +81,8 @@ enum Nav {
 pub enum BrowserEvent {
     TitleChanged,
     Focused,
-    /// ⌘- or middle-click on a link; `focus` (⇧ held) switches to the new tab.
+    /// ⌘- or middle-click on a link (`focus`: ⇧ held), or a page asking for a
+    /// new window (`focus` always); `focus` switches to the new tab.
     OpenTab {
         url: String,
         focus: bool,
@@ -331,6 +332,7 @@ impl BrowserView {
                     PageEvent::DownloadDone { url, ok } => WebMsg::DownloadDone { url, ok },
                     PageEvent::Ipc(body) if is_chat => WebMsg::ChatIpc(body),
                     PageEvent::FilesDropped(paths) => WebMsg::ChatDrop(paths),
+                    PageEvent::NewTab(url) => WebMsg::OpenTab { url, focus: true },
                     PageEvent::Ipc(body) => match open_tab_request(&body) {
                         Some(msg) => msg,
                         None => continue,

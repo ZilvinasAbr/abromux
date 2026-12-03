@@ -68,6 +68,9 @@ pub enum PageEvent {
     },
     /// Files dropped on the page (with [`PageOptions::file_drops`]).
     FilesDropped(Vec<PathBuf>),
+    /// A web page the page asked for in a new tab (a `target=_blank` link,
+    /// `window.open` without window features); the page itself stays.
+    NewTab(String),
 }
 
 /// One page. Everything runs on the main thread.

@@ -63,6 +63,7 @@ impl WkPage {
     ) -> Self {
         let (tx_title, tx_url, tx_ipc) = (events.clone(), events.clone(), events.clone());
         let (tx_dl_start, tx_dl_done) = (events.clone(), events.clone());
+        let tx_new_tab = events.clone();
         let builder = wry::WebViewBuilder::new();
         // A blank page gets the pane's background rather than white. A URL
         // loads once the WebAuthn bridge is in, so its first page has it.
@@ -98,6 +99,17 @@ impl WkPage {
             })
             .with_download_completed_handler(move |url, _, ok| {
                 let _ = tx_dl_done.unbounded_send(PageEvent::DownloadDone { url, ok });
+            })
+            // Without this wry answers WebKit with no webview, so a
+            // `target=_blank` link or `window.open` did nothing at all. A web
+            // page opens as a tab instead. Popups (window features: a size or
+            // a place) are still refused, as before: a tab has no opener.
+            .with_new_window_req_handler(move |url, features| {
+                let web = url.starts_with("http://") || url.starts_with("https://");
+                if web && features.size.is_none() && features.position.is_none() {
+                    let _ = tx_new_tab.unbounded_send(PageEvent::NewTab(url));
+                }
+                wry::NewWindowResponse::Deny
             })
             .with_ipc_handler(move |req| {
                 let _ = tx_ipc.unbounded_send(PageEvent::Ipc(req.body().clone()));
