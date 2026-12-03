@@ -190,6 +190,13 @@ pub struct Terminal {
     epoch: Instant,
 }
 
+// SAFETY: libghostty-vt's terminal and the objects made with it have no
+// thread affinity (no thread-locals, no callbacks onto a particular thread);
+// they just mustn't be used from two threads at once, which `&mut self`
+// and the app's Mutex around it rule out. The callbacks' userdata is owned
+// here and only touched from inside calls on this terminal.
+unsafe impl Send for Terminal {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseAction {
     Press,

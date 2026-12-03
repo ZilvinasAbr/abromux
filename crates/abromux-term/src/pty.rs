@@ -17,7 +17,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Called on each read of a terminal's output (see [`on_output`]).
 static ON_OUTPUT: OnceLock<fn()> = OnceLock::new();
@@ -31,18 +31,48 @@ pub fn on_output(f: fn()) {
 /// Output waiting for the main thread, and whether the program is gone.
 #[derive(Default)]
 pub struct Queue {
+    /// Output since the last take, for what the view does with it besides
+    /// parsing (OSC 99, streams to phones). With a parser installed, only
+    /// once parsed, so the terminal already shows what the view hears of.
     pub bytes: Vec<u8>,
+    /// Output for the view to parse itself, ahead of the end of `bytes`:
+    /// there's no parser ([`Feed::install`]), as before the view installs
+    /// one, or after a `reset` or [`Feed::uninstall`] took it away.
+    pub unparsed: Vec<u8>,
     pub closed: bool,
     /// The whole screen to start from (libghostty-vt's snapshot), before
     /// `bytes`: what the server parsed, for a view with no screen of its own.
     pub reset: Option<Vec<u8>>,
 }
 
+/// Parses output into the view's terminal, on a thread of its own.
+pub type Parser = Box<dyn FnMut(&[u8]) + Send>;
+
+#[derive(Default)]
+struct State {
+    q: Queue,
+    /// The parser, while its thread isn't using it.
+    parser: Option<Parser>,
+    installed: bool,
+    /// The parser thread is in a batch.
+    parsing: bool,
+    /// The parser thread is waiting for output.
+    idle: bool,
+    /// Bumped by every install and uninstall: a parser thread of an older
+    /// one stops.
+    generation: u64,
+}
+
 /// Where readers put a program's output: appended to one buffer, with a wake
 /// for the view, which takes it all at once (a flood costs one repaint).
+///
+/// With a [`Parser`] installed, a thread of the feed's own parses output as
+/// it comes, a batch at a time, so a flood doesn't take the main thread
+/// (and with it frames, keystrokes and every other terminal) away; the
+/// reader goes on reading meanwhile. The view is woken after each batch.
 #[derive(Clone)]
 pub struct Feed {
-    queue: Arc<Mutex<Queue>>,
+    state: Arc<(Mutex<State>, Condvar)>,
     wake: mpsc::Sender<()>,
 }
 
@@ -51,11 +81,15 @@ impl Feed {
         let (wake, rx) = mpsc::channel(1);
         (
             Self {
-                queue: Arc::default(),
+                state: Arc::default(),
                 wake,
             },
             rx,
         )
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// False once the view is gone.
@@ -63,27 +97,182 @@ impl Feed {
         if let Some(on_output) = ON_OUTPUT.get() {
             on_output();
         }
-        self.queue.lock().unwrap().bytes.extend_from_slice(bytes);
-        !matches!(self.wake.try_send(()), Err(e) if e.is_disconnected())
+        let installed = {
+            let mut s = self.lock();
+            s.q.unparsed.extend_from_slice(bytes);
+            if s.installed {
+                if s.idle {
+                    self.state.1.notify_all();
+                }
+            } else {
+                s.q.bytes.extend_from_slice(bytes);
+            }
+            s.installed
+        };
+        // With a parser, its thread wakes the view once it's parsed.
+        installed || !matches!(self.wake.try_send(()), Err(e) if e.is_disconnected())
     }
 
-    /// Start over from `snapshot`: what came before it is in it.
+    /// Start over from `snapshot`: what came before it is in it. The view
+    /// builds its terminal from it, so output after it waits for the view
+    /// to parse it and install a parser again.
     pub(crate) fn reset(&mut self, snapshot: Vec<u8>) -> bool {
         {
-            let mut q = self.queue.lock().unwrap();
-            q.bytes.clear();
-            q.reset = Some(snapshot);
+            let mut s = self.stop_parser();
+            s.q.bytes.clear();
+            s.q.unparsed.clear();
+            s.q.reset = Some(snapshot);
         }
         !matches!(self.wake.try_send(()), Err(e) if e.is_disconnected())
     }
 
     pub(crate) fn close(&mut self) {
-        self.queue.lock().unwrap().closed = true;
+        self.lock().q.closed = true;
+        self.state.1.notify_all();
         let _ = self.wake.try_send(());
     }
 
+    /// What's come since the last take. `unparsed` only while there's no
+    /// parser, and `closed` only once all output has been parsed, so the
+    /// view sees a program's last words before it hears it ended.
     pub fn take(&self) -> Queue {
-        std::mem::take(&mut *self.queue.lock().unwrap())
+        let mut s = self.lock();
+        let unparsed = if s.installed {
+            Vec::new()
+        } else {
+            std::mem::take(&mut s.q.unparsed)
+        };
+        let closed = s.q.closed && s.q.unparsed.is_empty() && !s.parsing;
+        Queue {
+            bytes: std::mem::take(&mut s.q.bytes),
+            unparsed,
+            closed,
+            reset: s.q.reset.take(),
+        }
+    }
+
+    /// Parse output with `parse` from here on, on a thread of this feed's.
+    /// What came since the view last took it is parsed here, now: it's in
+    /// `bytes` already. No-op while a reset waits for the view, or while
+    /// one is installed.
+    pub fn install(&self, mut parse: Parser) {
+        let generation = {
+            let mut s = self.lock();
+            if s.q.reset.is_some() || s.installed {
+                return;
+            }
+            for slice in std::mem::take(&mut s.q.unparsed).chunks(PARSE_SLICE) {
+                parse(slice);
+            }
+            s.installed = true;
+            s.generation += 1;
+            s.parser = Some(parse);
+            s.generation
+        };
+        let (state, wake) = (self.state.clone(), self.wake.clone());
+        let spawned = std::thread::Builder::new()
+            .name("abromux-parse".into())
+            .spawn(move || parse_loop(&state, generation, wake));
+        if spawned.is_err() {
+            // No thread: the view parses, as before there was one.
+            self.uninstall();
+        }
+    }
+
+    pub fn installed(&self) -> bool {
+        self.lock().installed
+    }
+
+    /// Stop parsing output (the view is done with this feed, or is about to
+    /// replace its terminal): output waits for the view again. Returns once
+    /// a batch being parsed is in.
+    pub fn uninstall(&self) {
+        drop(self.stop_parser());
+    }
+
+    fn stop_parser(&self) -> std::sync::MutexGuard<'_, State> {
+        let mut s = self.lock();
+        if s.installed {
+            s.installed = false;
+            s.generation += 1;
+            s.parser = None;
+            self.state.1.notify_all();
+            while s.parsing {
+                s = self.state.1.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            // Read but not parsed: the view's to parse, and to hear of.
+            let State { q, .. } = &mut *s;
+            q.bytes.extend_from_slice(&q.unparsed);
+        }
+        s
+    }
+}
+
+/// Output parsed per hold of the view's terminal (a few ms at most).
+const PARSE_SLICE: usize = 128 * 1024;
+
+/// After a batch, how long the parser thread lets output gather before it
+/// looks again. Output after a quiet spell (an echo) still wakes it at once.
+const GATHER: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// A feed's parser thread: parse what's come, a batch at a time, until the
+/// parser is uninstalled or the program ends.
+fn parse_loop(state: &(Mutex<State>, Condvar), generation: u64, mut wake: mpsc::Sender<()>) {
+    let (lock, cv) = state;
+    let relock = || lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut after_batch = false;
+    loop {
+        let (batch, mut parse) = {
+            let mut s = relock();
+            loop {
+                if s.generation != generation {
+                    return;
+                }
+                if !s.q.unparsed.is_empty() {
+                    break;
+                }
+                if s.q.closed {
+                    return;
+                }
+                if std::mem::take(&mut after_batch) {
+                    // More is likely coming: look again shortly, not idle,
+                    // so the reader doesn't wake this thread for each of the
+                    // pty's small reads (a syscall and a context switch each,
+                    // which in a flood cost more than the parsing saved).
+                    s = cv
+                        .wait_timeout(s, GATHER)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
+                }
+                s.idle = true;
+                s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                s.idle = false;
+            }
+            let Some(parse) = s.parser.take() else { return };
+            s.parsing = true;
+            (std::mem::take(&mut s.q.unparsed), parse)
+        };
+        // A slice at a time: the parser holds the view's terminal while it
+        // parses, and the main thread shouldn't wait long for it.
+        for slice in batch.chunks(PARSE_SLICE) {
+            parse(slice);
+        }
+        after_batch = true;
+        {
+            let mut s = relock();
+            s.parsing = false;
+            s.q.bytes.extend_from_slice(&batch);
+            if s.generation == generation {
+                s.parser = Some(parse);
+            } else {
+                // `stop_parser` bumped it and waits for this batch.
+                cv.notify_all();
+            }
+        }
+        if matches!(wake.try_send(()), Err(e) if e.is_disconnected()) {
+            return;
+        }
     }
 }
 
