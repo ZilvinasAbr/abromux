@@ -180,7 +180,9 @@ struct HoverLink {
 }
 
 pub struct TerminalView {
-    term: ghostty::Terminal,
+    /// Parsed on the reader's thread once the feed has a parser
+    /// (`Feed::install`, done by `drain`); everything else here locks it.
+    term: SharedTerm,
     /// Its entity id, which phones watching it know it by (stream.rs).
     stream_id: u64,
     pty: Pty,
@@ -355,6 +357,9 @@ impl TerminalView {
         let focus = cx.focus_handle();
         let config = cx.try_global::<Config>().cloned().unwrap_or_default();
         cx.on_release(Self::free_images).detach();
+        // Its parser thread ends with it.
+        cx.on_release(|this: &mut Self, _| this.feed.uninstall())
+            .detach();
         // A phone watching it (stream.rs) hears it's gone.
         let id = cx.entity_id().as_u64();
         cx.on_release(move |_, _| crate::stream::closed(id))
@@ -378,7 +383,7 @@ impl TerminalView {
         }
         let _ = term.take_effects();
         Self {
-            term,
+            term: Arc::new(std::sync::Mutex::new(term)),
             stream_id: id,
             pty: opened.pty,
             attached: opened.attached,
@@ -450,7 +455,7 @@ impl TerminalView {
     /// Take `config`'s colors (the appearance changed): the theme's
     /// defaults, then the user's, and repaint.
     fn recolor(&mut self, config: Config, cx: &mut Context<Self>) {
-        set_colors(&self.term, &config);
+        set_colors(&lock(&self.term), &config);
         self.config.foreground = config.foreground;
         self.config.background = config.background;
         self.config.cursor_color = config.cursor_color;
@@ -581,6 +586,8 @@ impl TerminalView {
     pub fn respawn(&mut self, cx: &mut Context<Self>) {
         let cwd = self.live_cwd();
         self.pty.kill();
+        // The old shell's last words mustn't land in the new terminal.
+        self.feed.uninstall();
         self.generation += 1;
         self.resume_token = resume_token(self.host.as_deref());
         self.resume = Default::default();
@@ -603,10 +610,10 @@ impl TerminalView {
         };
         (self.pty, self.feed) = (opened.pty, feed);
         self.attached = false;
-        self.term = new_term(self.grid.0, self.grid.1, &self.config);
+        *lock(&self.term) = new_term(self.grid.0, self.grid.1, &self.config);
         if let Some(e) = failed {
-            self.term.write(&open_failed_text(&e));
-            let _ = self.term.take_effects();
+            lock(&self.term).write(&open_failed_text(&e));
+            let _ = lock(&self.term).take_effects();
         }
         // Size the new PTY and terminal to the pane, cell pixels included.
         let (cols, rows) = std::mem::take(&mut self.grid);
@@ -688,21 +695,21 @@ impl TerminalView {
                 }
             }
         }
-        self.term.write(bytes);
+        // Parsed already, on the reader's thread (`drain`).
         crate::stream::output(self.stream_id, bytes);
         if std::mem::take(&mut self.clear_pending) {
-            self.term.write(b"\x1b[3J");
+            lock(&self.term).write(b"\x1b[3J");
         }
-        let fx = self.term.take_effects();
+        let fx = lock(&self.term).take_effects();
         if !fx.pty_response.is_empty() {
             self.pty.write(&fx.pty_response);
         }
         if fx.title_changed {
-            self.title = self.term.title();
+            self.title = lock(&self.term).title();
             cx.emit(TerminalEvent::TitleChanged);
         }
         if fx.pwd_changed {
-            let pwd = self.term.pwd();
+            let pwd = lock(&self.term).pwd();
             if !pwd.is_empty() {
                 self.osc7 = true;
                 self.cwd = pwd;
@@ -749,9 +756,9 @@ impl TerminalView {
     /// default colors. Taken on the main thread, as output is processed, so
     /// a tap opened in the same turn misses nothing between the two.
     pub fn stream_start(&mut self) -> serde_json::Value {
-        let alt = self.term.alt_screen();
+        let alt = lock(&self.term).alt_screen();
         let frame = self.frame().clone();
-        let cursor = self.term.cursor_at();
+        let cursor = lock(&self.term).cursor_at();
         let (cols, rows) = self.grid;
         serde_json::json!({
             "cols": cols,
@@ -873,11 +880,11 @@ impl TerminalView {
     /// Return right after the text from one in it, and the caller sends
     /// the Return itself a moment later.
     pub fn submit(&mut self, text: &str) -> bool {
-        if !self.term.bracketed_paste() {
+        if !lock(&self.term).bracketed_paste() {
             self.send(text.as_bytes());
             return false;
         }
-        let mut bytes = self.term.encode_paste(text);
+        let mut bytes = lock(&self.term).encode_paste(text);
         bytes.push(b'\r');
         self.send(&bytes);
         true
@@ -931,8 +938,8 @@ impl TerminalView {
             return;
         };
         let (cols, rows) = self.grid;
-        self.term = configure(t, &self.config);
-        self.term.resize(cols, rows, self.cell_px.0, self.cell_px.1);
+        *lock(&self.term) = configure(t, &self.config);
+        lock(&self.term).resize(cols, rows, self.cell_px.0, self.cell_px.1);
         self.dirty = true;
         cx.notify();
     }
@@ -1016,9 +1023,10 @@ impl TerminalView {
         }
         let Some(id) = self.pty.freeze() else { return };
         self.frozen = true;
+        self.feed.uninstall();
         let q = self.feed.take();
-        self.term.write(&q.bytes);
-        if let Some(snap) = self.term.snapshot() {
+        lock(&self.term).write(&q.unparsed);
+        if let Some(snap) = lock(&self.term).snapshot() {
             let path = crate::hold::snapshot_path(&id);
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -1036,8 +1044,8 @@ impl TerminalView {
         if self.program.seen() {
             cx.emit(TerminalEvent::ProgramStatus(was));
         }
-        self.term.clear_selection();
-        self.term.scroll_to_bottom();
+        lock(&self.term).clear_selection();
+        lock(&self.term).scroll_to_bottom();
         self.dirty = true;
         self.send(bytes);
         cx.notify();
@@ -1047,9 +1055,7 @@ impl TerminalView {
     /// confirmation first, as with Ghostty's `clipboard-paste-protection`.
     pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.config.paste_protection
-            && !self
-                .term
-                .paste_is_safe(text, self.config.paste_bracketed_safe)
+            && !lock(&self.term).paste_is_safe(text, self.config.paste_bracketed_safe)
         {
             self.pending_paste = Some(text.to_string());
             cx.notify();
@@ -1059,7 +1065,7 @@ impl TerminalView {
     }
 
     fn paste_now(&mut self, text: &str, cx: &mut Context<Self>) {
-        let bytes = self.term.encode_paste(text);
+        let bytes = lock(&self.term).encode_paste(text);
         self.input(&bytes, cx);
     }
 
@@ -1091,11 +1097,11 @@ impl TerminalView {
 
     /// The selected text, if any (`read-selection`).
     pub fn selection_text(&self) -> Option<String> {
-        self.term.selection_text()
+        lock(&self.term).selection_text()
     }
 
     pub fn copy(&self, cx: &mut App) -> bool {
-        match self.term.selection_text() {
+        match lock(&self.term).selection_text() {
             Some(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 true
@@ -1107,7 +1113,7 @@ impl TerminalView {
     /// Text just selected with the mouse: to the primary selection, and to
     /// the clipboard too with `copy-on-select = clipboard`.
     fn copy_selected(&self, cx: &mut App) {
-        let Some(text) = self.term.selection_text() else {
+        let Some(text) = lock(&self.term).selection_text() else {
             return;
         };
         if self.config.select_to_primary {
@@ -1131,11 +1137,11 @@ impl TerminalView {
         }
         self.grid = (cols, rows);
         self.cell_px = (cw, ch);
-        self.term.resize(cols, rows, cw, ch);
+        lock(&self.term).resize(cols, rows, cw, ch);
         self.pty.resize(self.pty_size(cols, rows));
         // A program with in-band size reports (mode 2048) gets its report
         // now, not when it next prints.
-        let reply = self.term.take_pty_response();
+        let reply = lock(&self.term).take_pty_response();
         if !reply.is_empty() {
             self.pty.write(&reply);
         }
@@ -1146,8 +1152,8 @@ impl TerminalView {
         if self.dirty {
             // Refill in place unless the last paint still holds it.
             match Rc::get_mut(&mut self.frame) {
-                Some(frame) => self.term.update_frame(frame),
-                None => self.frame = Rc::new(self.term.frame()),
+                Some(frame) => lock(&self.term).update_frame(frame),
+                None => self.frame = Rc::new(lock(&self.term).frame()),
             }
             self.dirty = false;
             self.load_images();
@@ -1166,7 +1172,7 @@ impl TerminalView {
             }
             let texture = match self.images.remove(&key) {
                 Some(t) => t,
-                None => match self.term.image_pixels(im.id, im.src) {
+                None => match lock(&self.term).image_pixels(im.id, im.src) {
                     Some(p) => render_image(p),
                     None => continue,
                 },
@@ -1194,10 +1200,10 @@ impl TerminalView {
     /// Clear the screen and scrollback, like Ghostty's ⌘K: drop history and
     /// have the shell redraw its prompt (^L). No-op in full-screen programs.
     pub fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
-        if self.term.alt_screen() {
+        if lock(&self.term).alt_screen() {
             return;
         }
-        self.term.write(b"\x1b[3J");
+        lock(&self.term).write(b"\x1b[3J");
         self.clear_pending = true;
         self.input(b"\x0c", cx);
     }
@@ -1220,10 +1226,10 @@ impl TerminalView {
     /// The last `lines` of screen and scrollback as VT text, for session
     /// restore. None while a full-screen program owns the screen.
     pub fn scrollback_vt(&self, lines: usize) -> Option<String> {
-        if self.term.alt_screen() {
+        if lock(&self.term).alt_screen() {
             return None;
         }
-        let vt = self.term.screen_vt();
+        let vt = lock(&self.term).screen_vt();
         let all: Vec<&str> = vt.lines().collect();
         let kept = all[all.len().saturating_sub(lines)..].join("\r\n");
         (!kept.trim().is_empty()).then_some(kept)
@@ -1308,11 +1314,11 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         if let Some(vt) = scrollback {
-            self.term.write(vt.as_bytes());
-            self.term.write(b"\x1b[0m\r\n");
+            lock(&self.term).write(vt.as_bytes());
+            lock(&self.term).write(b"\x1b[0m\r\n");
             // Old output: nothing it asks for (a reply, a clipboard write)
             // is for now.
-            let _ = self.term.take_effects();
+            let _ = lock(&self.term).take_effects();
             self.dirty = true;
         }
         if let Some(size) = font_size {
@@ -1344,7 +1350,7 @@ impl TerminalView {
     /// `lines` keeps only the last n lines.
     pub fn read_text(&mut self, scrollback: bool, lines: Option<usize>) -> String {
         let text = if scrollback {
-            self.term.screen_text()
+            lock(&self.term).screen_text()
         } else {
             let rows: Vec<String> = self
                 .frame()
@@ -1387,7 +1393,7 @@ impl TerminalView {
                     |this, input, ev: &InputEvent, _, cx| match ev {
                         InputEvent::Change => {
                             let needle = input.read(cx).value();
-                            this.term.set_search(&needle);
+                            lock(&this.term).set_search(&needle);
                             this.run_search(cx);
                         }
                         // Return steps up, to older output, like ⌘G.
@@ -1404,7 +1410,7 @@ impl TerminalView {
         if !self.find.open {
             self.find.open = true;
             let needle = input.read(cx).value();
-            self.term.set_search(&needle);
+            lock(&self.term).set_search(&needle);
             self.run_search(cx);
         }
         input.update(cx, |i, cx| i.focus(window, cx));
@@ -1415,7 +1421,7 @@ impl TerminalView {
 
     /// ⌘E: search for the selected text.
     fn find_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.term.selection_text() else {
+        let Some(text) = lock(&self.term).selection_text() else {
             return;
         };
         let text = text.lines().next().unwrap_or_default().to_string();
@@ -1423,13 +1429,13 @@ impl TerminalView {
         if let Some(input) = &self.find.input {
             input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
         }
-        self.term.set_search(&text);
+        lock(&self.term).set_search(&text);
         self.run_search(cx);
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find.close();
-        self.term.end_search();
+        lock(&self.term).end_search();
         self.dirty = true;
         window.focus(&self.focus);
         cx.notify();
@@ -1440,8 +1446,8 @@ impl TerminalView {
         if !self.find.open {
             return;
         }
-        self.term.search_select(step == Step::Up);
-        self.find.count = self.term.search_count();
+        lock(&self.term).search_select(step == Step::Up);
+        self.find.count = lock(&self.term).search_count();
         self.dirty = true;
         cx.notify();
     }
@@ -1451,7 +1457,7 @@ impl TerminalView {
     /// Show the frame each playing Kitty animation is on, and repaint when
     /// the next one is due.
     fn animate(&mut self, cx: &mut Context<Self>) {
-        let Some(delay) = self.term.tick_animations() else {
+        let Some(delay) = lock(&self.term).tick_animations() else {
             return;
         };
         self.dirty = true;
@@ -1472,7 +1478,7 @@ impl TerminalView {
     }
 
     fn watch_hold(&mut self, cx: &mut Context<Self>) {
-        if !self.term.held() || self.hold_timer {
+        if !lock(&self.term).held() || self.hold_timer {
             return;
         }
         self.hold_timer = true;
@@ -1484,7 +1490,7 @@ impl TerminalView {
                     if this.on_screen {
                         cx.notify();
                     }
-                    this.hold_timer = this.term.held();
+                    this.hold_timer = lock(&this.term).held();
                     this.hold_timer
                 });
                 if !held.unwrap_or(false) {
@@ -1505,8 +1511,8 @@ impl TerminalView {
         cx.spawn(async move |this, cx| {
             loop {
                 let done = this.update(cx, |this, cx| {
-                    let done = !this.find.open || this.term.search_step();
-                    this.find.count = this.term.search_count();
+                    let done = !this.find.open || lock(&this.term).search_step();
+                    this.find.count = lock(&this.term).search_count();
                     this.searching = !done;
                     this.dirty = true;
                     cx.notify();
@@ -1662,7 +1668,7 @@ impl TerminalView {
             && !m.control
             && !m.platform
             && !m.function;
-        if text_like && self.config.keybind(ks).is_none() && self.term.kitty_flags() == 0 {
+        if text_like && self.config.keybind(ks).is_none() && lock(&self.term).kitty_flags() == 0 {
             // Typing here takes the size back from a phone.
             self.take_size_local(cx);
             return;
@@ -1743,7 +1749,7 @@ impl TerminalView {
         let Some((code, unshifted)) = map_key(key) else {
             return;
         };
-        let bytes = self.term.encode_key_action(
+        let bytes = lock(&self.term).encode_key_action(
             ffi::GHOSTTY_KEY_ACTION_RELEASE,
             code,
             mods,
@@ -1805,15 +1811,13 @@ impl TerminalView {
             .key_char
             .as_deref()
             .filter(|_| printable && !m.control && !m.platform);
-        let bytes = self
-            .term
-            .encode_key_action(action, key, mods, text, unshifted);
+        let bytes = lock(&self.term).encode_key_action(action, key, mods, text, unshifted);
         if bytes.is_empty() {
             return false;
         }
         // Owe the program a release if it asked for them.
         if owes_release
-            && self.term.kitty_flags() & KITTY_REPORT_EVENTS != 0
+            && lock(&self.term).kitty_flags() & KITTY_REPORT_EVENTS != 0
             && !self.pressed.contains(&ks.key)
         {
             self.pressed.push(ks.key.clone());
@@ -1857,7 +1861,7 @@ impl TerminalView {
         if !focused {
             self.release_all();
         }
-        if self.term.focus_reporting() {
+        if lock(&self.term).focus_reporting() {
             self.send(if focused { b"\x1b[I" } else { b"\x1b[O" });
         }
     }
@@ -1896,9 +1900,8 @@ impl TerminalView {
         } else {
             (ffi::GHOSTTY_KEY_ACTION_RELEASE, 0)
         };
-        let bytes = self
-            .term
-            .encode_key_action(action, ffi::GHOSTTY_KEY_META_LEFT, mods, None, 0);
+        let bytes =
+            lock(&self.term).encode_key_action(action, ffi::GHOSTTY_KEY_META_LEFT, mods, None, 0);
         // Only count a press the program was sent, so a release follows it.
         self.cmd_down = down && !bytes.is_empty();
         // Not `input`: ⌘ on its own mustn't clear a selection (⌘C is next)
@@ -1915,7 +1918,7 @@ impl TerminalView {
         if self.link.is_some() {
             return C::PointingHand;
         }
-        match self.term.mouse_shape() {
+        match lock(&self.term).mouse_shape() {
             ffi::GHOSTTY_MOUSE_SHAPE_DEFAULT
             | ffi::GHOSTTY_MOUSE_SHAPE_HELP
             | ffi::GHOSTTY_MOUSE_SHAPE_PROGRESS
@@ -1958,7 +1961,7 @@ impl TerminalView {
     /// Whether mouse events go to the program; Shift forces local selection
     /// and scrollback, like Ghostty.
     fn reporting(&self, m: Modifiers) -> bool {
-        !m.shift && self.term.mouse_tracking()
+        !m.shift && lock(&self.term).mouse_tracking()
     }
 
     /// Find the link under the pointer while ⌘ is held (`cmd`), or clear it.
@@ -1966,9 +1969,11 @@ impl TerminalView {
     fn update_link(&mut self, cmd: bool) -> bool {
         let found = self.pointer.filter(|_| cmd).and_then(|pos| {
             let (x, y) = self.cell_at(pos);
-            if let Some(uri) = self.term.hyperlink(x, y) {
+            // Not in the `if let`: its lock would last through the block.
+            let uri = lock(&self.term).hyperlink(x, y);
+            if let Some(uri) = uri {
                 // An OSC 8 link spans the neighbouring cells with the same URI.
-                let same = |x: u16| self.term.hyperlink(x, y).as_ref() == Some(&uri);
+                let same = |x: u16| lock(&self.term).hyperlink(x, y).as_ref() == Some(&uri);
                 let start = (0..x).rev().take_while(|&x| same(x)).last().unwrap_or(x);
                 let end = (x + 1..self.grid.0)
                     .take_while(|&x| same(x))
@@ -2005,7 +2010,7 @@ impl TerminalView {
             self.scale,
             self.grid,
         );
-        let bytes = self.term.encode_mouse(
+        let bytes = lock(&self.term).encode_mouse(
             action,
             button,
             mods(m),
@@ -2064,7 +2069,7 @@ impl TerminalView {
                     ev.position,
                 );
             }
-        } else if self.term.alt_screen() && !ev.modifiers.shift {
+        } else if lock(&self.term).alt_screen() && !ev.modifiers.shift {
             // Alternate scroll (mode 1007, on by default in Ghostty): pagers
             // and other full-screen apps without mouse support get arrows.
             let key = Keystroke::parse(if lines > 0 { "up" } else { "down" }).unwrap();
@@ -2072,7 +2077,7 @@ impl TerminalView {
                 self.send_keystroke(&key, cx);
             }
         } else {
-            self.term.scroll(-lines);
+            lock(&self.term).scroll(-lines);
             self.dirty = true;
             self.show_scrollbar(cx);
         }
@@ -2098,19 +2103,19 @@ impl TerminalView {
 
     /// Scroll so the thumb's grab point sits at window y `y`.
     fn drag_scrollbar(&mut self, y: Pixels, grab: f32, cx: &mut Context<Self>) {
-        let sb = self.term.scrollbar();
+        let sb = lock(&self.term).scrollbar();
         let h = f32::from(self.bounds.size.height).max(1.);
         let frac = f32::from(y - self.bounds.origin.y) / h - grab;
         let max = sb.total.saturating_sub(sb.len);
         let row = (frac * sb.total as f32).round().clamp(0., max as f32) as u64;
-        self.term.scroll_to_row(row);
+        lock(&self.term).scroll_to_row(row);
         self.dirty = true;
         self.show_scrollbar(cx);
     }
 
     fn on_scrollbar_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let sb = self.term.scrollbar();
+        let sb = lock(&self.term).scrollbar();
         if sb.total == 0 {
             return;
         }
@@ -2145,7 +2150,7 @@ impl TerminalView {
 
     /// Shown while scrolled back, just after scrolling, or while dragged.
     fn scrollbar_visible(&self) -> bool {
-        let sb = self.term.scrollbar();
+        let sb = lock(&self.term).scrollbar();
         let scrolled_back = sb.offset + sb.len < sb.total;
         self.config.scrollbar
             && sb.total > sb.len
@@ -2156,7 +2161,7 @@ impl TerminalView {
         if !self.scrollbar_visible() {
             return None;
         }
-        let sb = self.term.scrollbar();
+        let sb = lock(&self.term).scrollbar();
         let total = sb.total as f32;
         Some(
             div()
@@ -2222,11 +2227,11 @@ impl TerminalView {
         }
         let cell = self.cell_at(ev.position);
         if ev.click_count >= 2 {
-            self.term.select_word(cell.0, cell.1);
+            lock(&self.term).select_word(cell.0, cell.1);
             self.selecting = None;
             self.copy_selected(cx);
         } else {
-            self.term.clear_selection();
+            lock(&self.term).clear_selection();
             self.selecting = Some(cell);
         }
         self.dirty = true;
@@ -2272,7 +2277,7 @@ impl TerminalView {
         if let (Some(start), Some(MouseButton::Left)) = (self.selecting, ev.pressed_button) {
             let end = self.cell_at(ev.position);
             if end != start {
-                self.term.select(start, end);
+                lock(&self.term).select(start, end);
                 self.dirty = true;
                 cx.notify();
             }
@@ -3251,12 +3256,21 @@ fn drain(
         loop {
             let woke = wake.next().await.is_some();
             let q = feed.take();
-            if !q.bytes.is_empty() || q.reset.is_some() {
+            if !q.bytes.is_empty() || q.reset.is_some() || !feed.installed() {
                 let live = this.update(cx, |this, cx| {
                     let live = this.generation == generation;
                     if live {
                         if let Some(snap) = &q.reset {
                             this.load_snapshot(snap, cx);
+                        }
+                        // Read before there was a parser (or since a reset
+                        // took it away): in order, ahead of what it parses.
+                        lock(&this.term).write(&q.unparsed);
+                        // From here on the reader parses: after what the
+                        // view put in first (a backlog, restored scrollback).
+                        if !feed.installed() {
+                            let term = this.term.clone();
+                            feed.install(Box::new(move |bytes| lock(&term).write(bytes)));
                         }
                         this.process(&q.bytes, cx);
                     }
@@ -3278,6 +3292,13 @@ fn drain(
         }
     })
     .detach();
+}
+
+/// A view's terminal, shared with the thread that parses its output.
+type SharedTerm = Arc<std::sync::Mutex<ghostty::Terminal>>;
+
+fn lock(term: &SharedTerm) -> std::sync::MutexGuard<'_, ghostty::Terminal> {
+    term.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A libghostty-vt terminal with the config's colors and cursor.
