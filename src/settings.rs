@@ -3,7 +3,9 @@
 //! share it, as they share the Ghostty config (`crate::config`).
 //!
 //! Every key is optional. Unknown keys are errors, so a typo isn't silently
-//! ignored. "Reload Config" (⌘⇧,) and `abromux reload-config` read the file
+//! ignored. A nightly only warns about them and leaves them out
+//! ([`parse_lenient`]): nightlies are built from branches that add keys
+//! the others don't know yet, and they all read this one file. "Reload Config" (⌘⇧,) and `abromux reload-config` read the file
 //! again without a restart; a file that doesn't parse leaves the current
 //! settings in place. `abromux config check` validates it.
 //!
@@ -88,6 +90,10 @@ pub struct Settings {
     /// Those settings, from init.lua: not in the file.
     #[serde(skip)]
     pub script_settings: Vec<crate::lua::SettingDef>,
+    /// Keys in the file this build doesn't know and left out, dotted
+    /// (`panes.layout`): only a nightly does that (`parse_lenient`).
+    #[serde(skip)]
+    pub ignored: Vec<String>,
 }
 
 impl Settings {
@@ -1177,6 +1183,29 @@ pub fn error_notification(e: String) -> Notification {
         .autohide(false)
 }
 
+/// The toast for keys a nightly left out of the config file, if it left
+/// out any.
+pub fn ignored_notification(s: &Settings) -> Option<Notification> {
+    if s.ignored.is_empty() {
+        return None;
+    }
+    let keys = s
+        .ignored
+        .iter()
+        .map(|k| format!("`{k}`"))
+        .collect::<Vec<_>>();
+    Some(
+        Notification::warning(format!(
+            "{}: this build doesn't know {}, so it left {} out.",
+            crate::paths::tilde(&path().to_string_lossy()),
+            keys.join(", "),
+            if keys.len() == 1 { "it" } else { "them" },
+        ))
+        .id::<Settings>()
+        .title("Config keys ignored"),
+    )
+}
+
 pub fn path() -> PathBuf {
     crate::paths::xdg_config().join("abromux/config.json")
 }
@@ -1259,7 +1288,19 @@ fn commands_of(init: &Path, actions: Vec<crate::lua::ActionDef>) -> Result<Vec<C
         .collect()
 }
 
+/// The settings in `path`. A nightly leaves out keys it doesn't know
+/// (listed in `ignored`) rather than refusing the file.
 pub fn read(path: &Path) -> Result<Settings, String> {
+    read_with(path, crate::channel::nightly())
+}
+
+/// `read`, but refusing unknown keys on any build: `abromux config check`.
+pub fn read_strict(path: &Path) -> Result<Settings, String> {
+    read_with(path, false)
+}
+
+fn read_with(path: &Path, lenient: bool) -> Result<Settings, String> {
+    let parse = if lenient { parse_lenient } else { parse };
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
@@ -1331,6 +1372,11 @@ pub fn edit_file(
     set(obj, parents, last, value);
     let mut out = serde_json::to_string_pretty(&root).map_err(|e| at(&e))?;
     out.push('\n');
+    let parse = if crate::channel::nightly() {
+        parse_lenient
+    } else {
+        parse
+    };
     let settings = parse(&out).map_err(|e| at(&e))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| at(&e))?;
@@ -1343,6 +1389,135 @@ pub fn edit_file(
         .and_then(|()| std::fs::rename(&tmp, &target))
         .map_err(|e| at(&e))?;
     Ok(settings)
+}
+
+/// `parse`, leaving out each key serde calls an unknown field (and listing
+/// it in `ignored`) until the rest parses: what a nightly reads the config
+/// file with. Any other error is still one.
+fn parse_lenient(text: &str) -> Result<Settings, serde_json::Error> {
+    let mut text = std::borrow::Cow::Borrowed(text);
+    let mut ignored = Vec::new();
+    loop {
+        let e = match parse(&text) {
+            Ok(mut s) => {
+                s.ignored = ignored;
+                return Ok(s);
+            }
+            Err(e) => e,
+        };
+        // Each round takes a key out, so this ends; the cap is a backstop.
+        if ignored.len() >= 256 || !e.to_string().starts_with("unknown field `") {
+            return Err(e);
+        }
+        let Some(key) = key_ending_at(&text, e.line(), e.column()) else {
+            return Err(e);
+        };
+        let mut root: serde_json::Value = serde_json::from_str(&text)?;
+        if !remove_path(&mut root, &key) {
+            return Err(e);
+        }
+        ignored.push(
+            key.iter()
+                .map(|k| match k {
+                    PathSeg::Key(k) => k.clone(),
+                    PathSeg::Index(i) => i.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("."),
+        );
+        text = std::borrow::Cow::Owned(serde_json::to_string(&root)?);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PathSeg {
+    Key(String),
+    Index(usize),
+}
+
+/// The path to the object key whose closing quote is at `line`:`column`
+/// (1-based, in bytes, as serde_json reports an unknown field), the key
+/// last: `["panes", "layout"]`. None if no key ends there.
+fn key_ending_at(text: &str, line: usize, column: usize) -> Option<Vec<PathSeg>> {
+    let line_start = if line <= 1 {
+        0
+    } else {
+        text.match_indices('\n').nth(line - 2)?.0 + 1
+    };
+    let target = line_start + column.checked_sub(1)?;
+    // Each open container: an object's current key, or an array's index.
+    let mut stack: Vec<PathSeg> = Vec::new();
+    // Inside an object, before its next key's string.
+    let mut expect_key = false;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                stack.push(PathSeg::Key(String::new()));
+                expect_key = true;
+            }
+            b'[' => {
+                stack.push(PathSeg::Index(0));
+                expect_key = false;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                expect_key = false;
+            }
+            b',' => match stack.last_mut() {
+                Some(PathSeg::Index(n)) => *n += 1,
+                Some(PathSeg::Key(_)) => expect_key = true,
+                None => {}
+            },
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                if expect_key {
+                    let raw = text.get(start..i.min(text.len()))?;
+                    let key: String = serde_json::from_str(&format!("\"{raw}\"")).ok()?;
+                    if i == target {
+                        let mut path = stack.clone();
+                        *path.last_mut()? = PathSeg::Key(key);
+                        return Some(path);
+                    }
+                    if let Some(PathSeg::Key(k)) = stack.last_mut() {
+                        *k = key;
+                    }
+                    expect_key = false;
+                }
+            }
+            _ => {}
+        }
+        if i >= target {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Take the value at `path` out of `root`. False if there's none.
+fn remove_path(root: &mut serde_json::Value, path: &[PathSeg]) -> bool {
+    let Some((last, parents)) = path.split_last() else {
+        return false;
+    };
+    let mut v = root;
+    for seg in parents {
+        let next = match seg {
+            PathSeg::Key(k) => v.get_mut(k.as_str()),
+            PathSeg::Index(n) => v.get_mut(*n),
+        };
+        let Some(next) = next else { return false };
+        v = next;
+    }
+    match (last, v) {
+        (PathSeg::Key(k), serde_json::Value::Object(o)) => o.shift_remove(k).is_some(),
+        _ => false,
+    }
 }
 
 fn parse(text: &str) -> Result<Settings, serde_json::Error> {
@@ -1459,6 +1634,47 @@ pub(crate) mod tests {
     /// `"shortcuts"`.
     pub(crate) fn know_shortcuts() {
         set_shortcut_names(|name| crate::keymap::find(name).is_some());
+    }
+
+    #[test]
+    fn lenient_leaves_out_unknown_keys() {
+        let text = r#"{
+  "panes": {
+    "resizeStep": 30,
+    "layout": "panesInTabs"
+  },
+  "commands": [
+    { "title": "A", "run": "true" },
+    { "title": "B", "run": "true", "newThing": { "x": [1, "}"] } }
+  ],
+  "fut\"ure": 1
+}"#;
+        assert!(parse(text).is_err());
+        let s = parse_lenient(text).unwrap();
+        assert_eq!(s.panes.resize_step, 30.0);
+        assert_eq!(s.commands.len(), 2);
+        assert_eq!(
+            s.ignored,
+            ["panes.layout", "commands.1.newThing", "fut\"ure"]
+        );
+    }
+
+    #[test]
+    fn lenient_keeps_other_errors() {
+        assert!(parse_lenient(r#"{"panes": {"resizeStep": "wide"}}"#).is_err());
+        assert!(parse_lenient(r#"{"panes": "#).is_err());
+        assert!(parse_lenient("{}").unwrap().ignored.is_empty());
+    }
+
+    #[test]
+    fn key_ending_at_finds_the_path() {
+        let text = "{\"a\": {\"b\": 1,\n \"c\": 2}}";
+        // `"c"` ends at line 2, column 4.
+        assert_eq!(
+            key_ending_at(text, 2, 4),
+            Some(vec![PathSeg::Key("a".into()), PathSeg::Key("c".into())])
+        );
+        assert_eq!(key_ending_at(text, 2, 3), None);
     }
 
     #[test]

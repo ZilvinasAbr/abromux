@@ -281,7 +281,7 @@ fn config(pos: &[String]) -> Result<(), String> {
         }
         Some("check") => {
             let path = pos.get(1).map_or_else(settings::path, Into::into);
-            settings::read(&path)?;
+            settings::read_strict(&path)?;
             let note = if path.exists() {
                 ""
             } else {
