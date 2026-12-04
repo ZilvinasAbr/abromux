@@ -967,9 +967,10 @@ pub struct Panes {
     /// ([`Panes::divider`]).
     #[serde(deserialize_with = "opt_color")]
     pub divider_color: Option<Rgba>,
-    /// The border around the focused pane when a workspace has splits.
-    #[serde(deserialize_with = "color")]
-    pub focus_border_color: Rgba,
+    /// A border around the focused pane when a workspace has splits; None
+    /// (the default) for no border, the unfocused ones being dimmed.
+    #[serde(deserialize_with = "opt_color")]
+    pub focus_border_color: Option<Rgba>,
     /// Where a terminal's ⌘-clicked link (a web page or Markdown file)
     /// opens.
     pub open_links_in: OpenLinksIn,
@@ -1009,7 +1010,7 @@ impl Default for Panes {
         Self {
             resize_step: 20.,
             divider_color: None,
-            focus_border_color: rgba(pal().accent << 8 | 0xb0),
+            focus_border_color: None,
             open_links_in: OpenLinksIn::SamePane,
         }
     }
@@ -1538,7 +1539,8 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(s.panes.resize_step, 35.5);
         assert_eq!(s.panes.divider_color, Some(rgb(0xff0000)));
-        assert_eq!(s.panes.focus_border_color, rgba(0x00ff0080));
+        assert_eq!(s.panes.focus_border_color, Some(rgba(0x00ff0080)));
+        assert_eq!(Panes::default().focus_border_color, None);
         assert_eq!(s.panes.open_links_in, OpenLinksIn::NewPane);
         assert_eq!(Panes::default().open_links_in, OpenLinksIn::SamePane);
     }

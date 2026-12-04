@@ -1883,9 +1883,10 @@ fn panes_page() -> Page {
                 ),
                 color(
                     "Focused pane border",
-                    "Around the focused pane when a workspace has splits.",
+                    "A border around the focused pane when a workspace has splits. \
+                     None by default: the other panes are dimmed instead.",
                     &["panes", "focusBorderColor"],
-                    |s| Some(s.panes.focus_border_color),
+                    |s| s.panes.focus_border_color,
                 ),
                 choice(
                     "Open links in",

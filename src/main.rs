@@ -3324,14 +3324,21 @@ impl AbroMux {
                         .border_color(rgb(pal().accent_bright)),
                 )
             })
-            // Which split has the keyboard, at a glance.
-            .when(multi && focused && !ring, |d| {
-                d.child(
-                    window_corners(div().absolute().inset_0(), corners)
-                        .border_1()
-                        .border_color(cx.global::<settings::Settings>().panes.focus_border_color),
-                )
-            })
+            // A border around the focused split, only if the config asks for
+            // one: the dimmed unfocused splits show which has the keyboard.
+            .when_some(
+                cx.global::<settings::Settings>()
+                    .panes
+                    .focus_border_color
+                    .filter(|_| multi && focused && !ring),
+                |d, color| {
+                    d.child(
+                        window_corners(div().absolute().inset_0(), corners)
+                            .border_1()
+                            .border_color(color),
+                    )
+                },
+            )
             .into_any_element()
     }
 }

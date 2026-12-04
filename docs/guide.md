@@ -411,13 +411,13 @@ abromux's own settings live in `~/.config/abromux/config.json` (or `$XDG_CONFIG_
   "panes": {
     "resizeStep": 20,
     "dividerColor": "#3a3935",
-    "focusBorderColor": "#c96442b0",
+    "focusBorderColor": null,
     "openLinksIn": "samePane"
   }
 }
 ```
 
-`openLinksIn` is where a web page or Markdown file ⌘-clicked in a terminal opens: `"samePane"` (the default) as a new tab in the terminal's own pane, `"newPane"` in a pane to the right of the terminal (a new tab there if that pane already shows one). Settings has it under Panes › Open links in. `resizeStep` is how many pixels ⌃⇧H/J/K/L and `resize-pane` move a divider. `dividerColor` is the line between split panes, and `focusBorderColor` the border around the focused one. Colors are `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Unknown keys are errors, so a typo doesn't go unnoticed.
+`openLinksIn` is where a web page or Markdown file ⌘-clicked in a terminal opens: `"samePane"` (the default) as a new tab in the terminal's own pane, `"newPane"` in a pane to the right of the terminal (a new tab there if that pane already shows one). Settings has it under Panes › Open links in. `resizeStep` is how many pixels ⌃⇧H/J/K/L and `resize-pane` move a divider. `dividerColor` is the line between split panes, and `focusBorderColor` a border around the focused one: none by default, since unfocused panes are dimmed. Colors are `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Unknown keys are errors, so a typo doesn't go unnoticed.
 
 ### Persistence
 
