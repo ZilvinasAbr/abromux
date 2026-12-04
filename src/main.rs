@@ -2634,14 +2634,19 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let result = settings::load_app().map(|s| settings_window::apply(s, cx));
-        let note = match &result {
-            Ok(()) => Notification::success(format!(
-                "Reloaded {}",
-                tilde(&settings::path().to_string_lossy())
-            ))
-            .id::<settings::Settings>(),
-            Err(e) => settings::error_notification(e.clone()),
+        let (result, note) = match settings::load_app() {
+            Ok(s) => {
+                let note = settings::ignored_notification(&s).unwrap_or_else(|| {
+                    Notification::success(format!(
+                        "Reloaded {}",
+                        tilde(&settings::path().to_string_lossy())
+                    ))
+                    .id::<settings::Settings>()
+                });
+                settings_window::apply(s, cx);
+                (Ok(()), note)
+            }
+            Err(e) => (Err(e.clone()), settings::error_notification(e)),
         };
         window.push_notification(note, cx);
         cx.notify();
@@ -4648,9 +4653,15 @@ fn run_app(cwd: Option<String>) {
         abromux_platform::prefs::import_once(&[quit::SKIP_KEY, SKIP_CLOSE_CLAUDE_KEY]);
         gpui_component::init(cx);
         // A broken config file starts with the defaults, and says so once the window is up.
-        let (settings, settings_error) = match settings::load_app() {
-            Ok(s) => (s, None),
-            Err(e) => (settings::Settings::default(), Some(e)),
+        let (settings, settings_note) = match settings::load_app() {
+            Ok(s) => {
+                let ignored = settings::ignored_notification(&s);
+                (s, ignored)
+            }
+            Err(e) => (
+                settings::Settings::default(),
+                Some(settings::error_notification(e)),
+            ),
         };
         // Light or dark before anything is drawn, and before the Ghostty
         // config picks its theme for it.
@@ -4790,10 +4801,8 @@ fn run_app(cwd: Option<String>) {
                 },
                 |window, cx| {
                     appearance::follow(window);
-                    if let Some(e) = settings_error {
-                        window.defer(cx, move |window, cx| {
-                            window.push_notification(settings::error_notification(e), cx)
-                        });
+                    if let Some(note) = settings_note {
+                        window.defer(cx, move |window, cx| window.push_notification(note, cx));
                     }
                     let view = cx.new(|cx| AbroMux::new(cwd, session, window, cx));
                     plugins::set_host(view.downgrade(), cx);

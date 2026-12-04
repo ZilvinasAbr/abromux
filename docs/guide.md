@@ -417,7 +417,7 @@ abromux's own settings live in `~/.config/abromux/config.json` (or `$XDG_CONFIG_
 }
 ```
 
-`openLinksIn` is where a web page or Markdown file ⌘-clicked in a terminal opens: `"samePane"` (the default) as a new tab in the terminal's own pane, `"newPane"` in a pane to the right of the terminal (a new tab there if that pane already shows one). Settings has it under Panes › Open links in. `resizeStep` is how many pixels ⌃⇧H/J/K/L and `resize-pane` move a divider. `dividerColor` is the line between split panes, and `focusBorderColor` a border around the focused one: none by default, since unfocused panes are dimmed. Colors are `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Unknown keys are errors, so a typo doesn't go unnoticed.
+`openLinksIn` is where a web page or Markdown file ⌘-clicked in a terminal opens: `"samePane"` (the default) as a new tab in the terminal's own pane, `"newPane"` in a pane to the right of the terminal (a new tab there if that pane already shows one). Settings has it under Panes › Open links in. `resizeStep` is how many pixels ⌃⇧H/J/K/L and `resize-pane` move a divider. `dividerColor` is the line between split panes, and `focusBorderColor` a border around the focused one: none by default, since unfocused panes are dimmed. Colors are `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Unknown keys are errors, so a typo doesn't go unnoticed. A nightly is the exception: it leaves out keys it doesn't know and says which in a warning, since nightlies built from different branches all read this one file (`abromux config check` still refuses them).
 
 ### Persistence
 
