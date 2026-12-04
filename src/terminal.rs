@@ -226,6 +226,8 @@ pub struct TerminalView {
     window: Option<AnyWindowHandle>,
     /// A task will repaint when an animated image's next frame is due.
     animation_timer: bool,
+    /// The last copy, for the shine across the selection (`motion`).
+    shine: Option<(std::time::Instant, crate::motion::Motion)>,
     bounds: Bounds<Pixels>,
     pub title: String,
     pub cwd: String,
@@ -405,6 +407,7 @@ impl TerminalView {
             stale_images: Vec::new(),
             window: None,
             animation_timer: false,
+            shine: None,
             bounds: Bounds::default(),
             title: String::new(),
             cwd,
@@ -1100,10 +1103,13 @@ impl TerminalView {
         lock(&self.term).selection_text()
     }
 
-    pub fn copy(&self, cx: &mut App) -> bool {
+    pub fn copy(&mut self, cx: &mut Context<Self>) -> bool {
         match lock(&self.term).selection_text() {
             Some(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.shine = crate::motion::current(crate::motion::Kind::CopyShine, cx)
+                    .map(|m| (std::time::Instant::now(), m));
+                cx.notify();
                 true
             }
             None => false,
@@ -2509,6 +2515,8 @@ struct Prepaint {
     cursor_text: Option<Rgb>,
     /// The ⌘-hovered link's row and columns, underlined.
     link: Option<(u16, Range<u16>)>,
+    /// How far the copy shine has crossed the selection, while it runs.
+    shine: Option<f32>,
 }
 
 impl Element for TerminalElement {
@@ -2558,6 +2566,13 @@ impl Element for TerminalElement {
             view.config.selection_foreground,
         );
         let cursor_text = view.config.cursor_text;
+        let shine = view.shine.and_then(|(at, m)| {
+            let elapsed = at.elapsed();
+            (elapsed < m.duration).then(|| {
+                window.request_animation_frame();
+                m.progress(elapsed)
+            })
+        });
         let link = view.link.as_ref().map(|l| (l.y, l.x.clone()));
         let ts = window.text_system();
         let font_id = ts.resolve_font(&font);
@@ -2621,6 +2636,7 @@ impl Element for TerminalElement {
             selection,
             cursor_text,
             link,
+            shine,
         }
     }
 
@@ -2646,6 +2662,7 @@ impl Element for TerminalElement {
             selection,
             cursor_text,
             link,
+            shine,
         } = p;
         let focus = self.view.read(cx).focus.clone();
         window.handle_input(&focus, TerminalInput(self.view.clone()), cx);
@@ -2678,6 +2695,9 @@ impl Element for TerminalElement {
             for text_pass in [false, true] {
                 if text_pass {
                     paint_images(&[ImageLayer::BelowText], window);
+                    if let Some(t) = *shine {
+                        paint_shine(&frame.rows, origin, *cell, t, window);
+                    }
                 }
                 for (y, row) in frame.rows.iter().enumerate() {
                     let row_y = origin.y + cell.height * y as f32;
@@ -3656,5 +3676,76 @@ mod tests {
             .map(|x| (f32::from(x) * 100.).round() / 100.)
             .collect();
         assert_eq!(got, [-0.4, 7.8, 15.6]);
+    }
+}
+
+/// A soft band of light sweeping left to right across the selected cells,
+/// `t` of the way, slanted so lower rows trail. Painted over the selection
+/// background, under the text.
+fn paint_shine(
+    rows: &[Vec<ghostty::Cell>],
+    origin: Point<Pixels>,
+    cell: Size<Pixels>,
+    t: f32,
+    window: &mut Window,
+) {
+    // Each run of selected cells: (row, first column, end column).
+    let mut runs = vec![];
+    for (y, row) in rows.iter().enumerate() {
+        let mut x = 0;
+        while x < row.len() {
+            if !row[x].selected {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < row.len() && row[x].selected {
+                x += 1;
+            }
+            runs.push((y, start, x));
+        }
+    }
+    let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        return;
+    };
+    let (cw, ch) = (f32::from(cell.width), f32::from(cell.height));
+    let left = runs.iter().map(|r| r.1).min().unwrap_or(0) as f32 * cw;
+    let right = runs.iter().map(|r| r.2).max().unwrap_or(0) as f32 * cw;
+    let band = (cw * 8.).max(64.);
+    let slant = 0.5 * ch;
+    let travel = right - left + band * 2. + slant * (last.0 - first.0) as f32;
+    let light = hsla(0., 0., 1., 0.4);
+    let clear = hsla(0., 0., 1., 0.);
+    for &(y, a, b) in &runs {
+        let center = left - band + travel * t - slant * (y - first.0) as f32;
+        let row_y = origin.y + cell.height * y as f32;
+        let mask = Bounds::new(
+            point(origin.x + cell.width * a as f32, row_y),
+            size(cell.width * (b - a) as f32, cell.height),
+        );
+        let half = |from: f32| {
+            Bounds::new(
+                point(origin.x + px(from), row_y),
+                size(px(band / 2.), cell.height),
+            )
+        };
+        window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+            window.paint_quad(fill(
+                half(center - band / 2.),
+                linear_gradient(
+                    90.,
+                    linear_color_stop(clear, 0.),
+                    linear_color_stop(light, 1.),
+                ),
+            ));
+            window.paint_quad(fill(
+                half(center),
+                linear_gradient(
+                    90.,
+                    linear_color_stop(light, 0.),
+                    linear_color_stop(clear, 1.),
+                ),
+            ));
+        });
     }
 }

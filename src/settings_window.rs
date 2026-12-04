@@ -1029,13 +1029,23 @@ fn general_page() -> Page {
         groups: vec![
             group(
                 "Appearance",
-                [choice(
-                    "Appearance",
-                    "Light or dark, or follow macOS's setting.",
-                    &["app", "appearance"],
-                    &[("system", "System"), ("light", "Light"), ("dark", "Dark")],
-                    |s| s.app.appearance.as_str(),
-                )],
+                [
+                    choice(
+                        "Appearance",
+                        "Light or dark, or follow macOS's setting.",
+                        &["app", "appearance"],
+                        &[("system", "System"), ("light", "Light"), ("dark", "Dark")],
+                        |s| s.app.appearance.as_str(),
+                    ),
+                    choice(
+                        "Animation",
+                        "How panes dim and fade in, the sidebar slides, a copy shines \
+                     and notification rings pulse. Off while macOS's Reduce Motion is on.",
+                        &["app", "animation"],
+                        &[("snappy", "Snappy"), ("natural", "Natural"), ("off", "Off")],
+                        |s| s.app.animation.key(),
+                    ),
+                ],
             ),
             group(
                 "New Workspaces",

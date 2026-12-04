@@ -358,6 +358,32 @@ pub struct AppSettings {
     /// cmux's `"agentActivity"` is taken as `"notifications"`.
     #[serde(deserialize_with = "reorder")]
     pub reorder_on_notification: bool,
+    /// How the app's own animations run (`crate::motion`): focus dimming,
+    /// the sidebar, new panes, the copy shine and notification rings.
+    pub animation: AnimationStyle,
+}
+
+/// `app.animation`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum AnimationStyle {
+    /// Quick, with no overshoot.
+    #[default]
+    Snappy,
+    /// Slower and softer.
+    Natural,
+    Off,
+}
+
+impl AnimationStyle {
+    /// Its value in the config file.
+    pub fn key(self) -> &'static str {
+        match self {
+            AnimationStyle::Snappy => "snappy",
+            AnimationStyle::Natural => "natural",
+            AnimationStyle::Off => "off",
+        }
+    }
 }
 
 fn reorder<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -389,6 +415,7 @@ impl Default for AppSettings {
             workspace_folders_directory: None,
             keep_workspace_open_when_closing_last_surface: false,
             reorder_on_notification: true,
+            animation: AnimationStyle::Snappy,
         }
     }
 }

@@ -11,3 +11,8 @@ pub enum Look {
 
 /// Nothing yet: Phase 2 reads xdg-desktop-portal's `color-scheme`.
 pub fn set(_look: Look) {}
+
+/// Nothing yet: GNOME's `enable-animations` would say.
+pub fn reduce_motion() -> bool {
+    false
+}

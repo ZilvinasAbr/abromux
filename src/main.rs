@@ -28,6 +28,7 @@ mod link;
 mod lua;
 mod markdown;
 mod menu;
+mod motion;
 mod naming;
 mod notification;
 mod palette;
@@ -380,6 +381,8 @@ struct AbroMux {
     hint_gen: usize,
     /// Pane being flashed (⌘⇧H), with a counter that restarts the animation.
     flash: Option<(usize, usize)>,
+    /// The `crate::motion` animations running now; see `track_animations`.
+    anim: Animations,
     focus: FocusHandle,
     /// Frame timings for `debug.frames`.
     frames: Rc<RefCell<debug::FrameLog>>,
@@ -465,6 +468,7 @@ impl AbroMux {
             hints: None,
             hint_gen: 0,
             flash: None,
+            anim: Animations::default(),
             focus: cx.focus_handle(),
             frames: Default::default(),
             notifications: vec![],
@@ -2668,6 +2672,113 @@ impl AbroMux {
         );
     }
 
+    /// Start the animations for what changed since the last render: focus
+    /// moving between panes, new panes, notification rings lighting up,
+    /// and the sidebar shown or hidden. Each ends on a timer, which redraws
+    /// without it.
+    fn track_animations(&mut self, cx: &mut Context<Self>) {
+        let focus = (self.active, self.ws().focused_pane);
+        if let Some(prev) = self.anim.last_focus.replace(focus)
+            && prev != focus
+        {
+            self.anim.focus = None;
+            let ws = self.ws();
+            let fades = prev.0 == focus.0
+                && ws.zoom.is_none()
+                && ws.panes().count() > 1
+                && ws.panes().any(|p| p.id == prev.1);
+            if let Some(m) = motion::current(motion::Kind::Focus, cx).filter(|_| fades) {
+                let n = self.anim.next();
+                self.anim.focus = Some(FocusFade {
+                    from: prev.1,
+                    to: focus.1,
+                    n,
+                    motion: m,
+                });
+                self.expire(m.duration, cx, move |a| {
+                    if a.focus.is_some_and(|f| f.n == n) {
+                        a.focus = None;
+                    }
+                });
+            }
+        }
+
+        let (mut panes, mut rings) = (HashSet::new(), HashSet::new());
+        for p in self.workspaces.iter().flat_map(|w| w.panes()) {
+            panes.insert(p.id);
+            if p.tabs.iter().any(|s| self.surface_unread(s.entity_id())) {
+                rings.insert(p.id);
+            }
+        }
+        // Not on the first render: what's there at launch is just there.
+        let new: Vec<usize> = match &self.anim.seen_panes {
+            Some(seen) => panes.difference(seen).copied().collect(),
+            None => vec![],
+        };
+        let lit: Vec<usize> = match &self.anim.ringed {
+            Some(old) => rings.difference(old).copied().collect(),
+            None => vec![],
+        };
+        self.anim.pulses.retain(|id, _| rings.contains(id));
+        self.anim.seen_panes = Some(panes);
+        self.anim.ringed = Some(rings);
+        if let Some(m) = motion::current(motion::Kind::PaneIn, cx) {
+            for id in new {
+                let n = self.anim.next();
+                self.anim.fresh.insert(id, (n, m));
+                self.expire(m.duration, cx, move |a| {
+                    if a.fresh.get(&id).is_some_and(|f| f.0 == n) {
+                        a.fresh.remove(&id);
+                    }
+                });
+            }
+        }
+        if let Some(m) = motion::current(motion::Kind::Pulse, cx) {
+            for id in lit {
+                let n = self.anim.next();
+                self.anim.pulses.insert(id, (n, m));
+                self.expire(m.duration, cx, move |a| {
+                    if a.pulses.get(&id).is_some_and(|f| f.0 == n) {
+                        a.pulses.remove(&id);
+                    }
+                });
+            }
+        }
+
+        if let Some(was) = self.anim.last_sidebar.replace(self.sidebar)
+            && was != self.sidebar
+        {
+            self.anim.sidebar = None;
+            if let Some(m) = motion::current(motion::Kind::Sidebar, cx) {
+                let n = self.anim.next();
+                self.anim.sidebar = Some((self.sidebar, n, m));
+                self.expire(m.duration, cx, move |a| {
+                    if a.sidebar.is_some_and(|s| s.1 == n) {
+                        a.sidebar = None;
+                    }
+                });
+            }
+        }
+    }
+
+    /// After `d`, run `f` on the animations and redraw.
+    fn expire(
+        &self,
+        d: Duration,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Animations) + 'static,
+    ) {
+        cx.spawn(async move |this, cx| {
+            Timer::after(d).await;
+            this.update(cx, |this, cx| {
+                f(&mut this.anim);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Flash pane `pane` (⌘⇧H flashes the focused one, `trigger-flash` any).
     fn flash_pane(&mut self, pane: usize, cx: &mut Context<Self>) {
         let n = self.flash.map_or(0, |(_, n)| n + 1);
@@ -3278,9 +3389,23 @@ impl AbroMux {
                     .relative()
                     .when(browser, |d| d.px(border).pb(border))
                     .child(content)
-                    // Unfocused splits are dimmed, like cmux/ghostty.
-                    .when(multi && !focused, |d| {
-                        d.child(div().absolute().inset_0().bg(rgba(pal().scrim)))
+                    // Unfocused splits are dimmed, like cmux/ghostty; on a
+                    // focus change the dimming fades from one to the other.
+                    .when(multi, |d| {
+                        let scrim = || div().absolute().inset_0().bg(rgba(pal().scrim));
+                        match self
+                            .anim
+                            .focus
+                            .filter(|f| f.from == pane_id || f.to == pane_id)
+                        {
+                            Some(f) => d.child(scrim().with_animation(
+                                ("focus-fade", f.n),
+                                f.motion.animation(),
+                                move |d, t| d.opacity(if focused { 1. - t } else { t }),
+                            )),
+                            None if !focused => d.child(scrim()),
+                            None => d,
+                        }
                     })
                     // Catches a dragged tab over the content (terminals and
                     // webviews would otherwise swallow it).
@@ -3324,6 +3449,31 @@ impl AbroMux {
                         .border_color(rgb(pal().accent_bright)),
                 )
             })
+            // The ring just lit up: a glow swells and fades once.
+            .when_some(
+                self.anim.pulses.get(&pane_id).filter(|_| ring),
+                |d, &(n, m)| {
+                    d.child(
+                        window_corners(div().absolute().inset_0(), corners)
+                            .border_4()
+                            .border_color(rgb(pal().accent_bright))
+                            .bg(rgba(pal().accent_bright << 8 | 0x26))
+                            .with_animation(("ring-pulse", n), m.animation(), |d, t| {
+                                d.opacity((std::f32::consts::PI * t).sin())
+                            }),
+                    )
+                },
+            )
+            // A new pane fades in from its background.
+            .when_some(self.anim.fresh.get(&pane_id), |d, &(n, m)| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgb(pal().pane_bg))
+                        .with_animation(("pane-in", n), m.animation(), |d, t| d.opacity(1. - t)),
+                )
+            })
             // A border around the focused split, only if the config asks for
             // one: the dimmed unfocused splits show which has the keyboard.
             .when_some(
@@ -3341,6 +3491,44 @@ impl AbroMux {
             )
             .into_any_element()
     }
+}
+
+/// What `AbroMux::track_animations` watches, and the animations it
+/// started. Each carries a number that keys its element, so starting it
+/// again restarts it.
+#[derive(Default)]
+struct Animations {
+    n: usize,
+    /// Workspace and pane that had focus at the last render.
+    last_focus: Option<(usize, usize)>,
+    focus: Option<FocusFade>,
+    /// Every pane at the last render; None before the first.
+    seen_panes: Option<HashSet<usize>>,
+    /// Panes fading in.
+    fresh: HashMap<usize, (usize, motion::Motion)>,
+    /// Panes whose notification ring was lit at the last render.
+    ringed: Option<HashSet<usize>>,
+    /// Rings pulsing.
+    pulses: HashMap<usize, (usize, motion::Motion)>,
+    last_sidebar: Option<bool>,
+    /// The sidebar sliding: in (true) or out.
+    sidebar: Option<(bool, usize, motion::Motion)>,
+}
+
+impl Animations {
+    fn next(&mut self) -> usize {
+        self.n += 1;
+        self.n
+    }
+}
+
+/// Focus moved from pane `from` to `to`: its dimming fades across.
+#[derive(Clone, Copy)]
+struct FocusFade {
+    from: usize,
+    to: usize,
+    n: usize,
+    motion: motion::Motion,
 }
 
 impl Render for AbroMux {
@@ -3376,6 +3564,7 @@ impl Render for AbroMux {
             cx,
         );
         let toasts = Root::render_notification_layer(window, cx);
+        self.track_animations(cx);
         let ws = self.ws();
         let multi = ws.panes().count() > 1;
         // The pane area's corners that are the window's: the top ones sit
@@ -3392,10 +3581,38 @@ impl Render for AbroMux {
             Some(p) => self.render_pane(p, multi, corners, cx),
             None => self.render_node(&ws.root, multi, corners, cx),
         };
-        let sidebar = if self.sidebar {
-            Some(self.render_sidebar(cx))
-        } else {
-            None
+        let sliding = self.anim.sidebar;
+        let sidebar = (self.sidebar || sliding.is_some()).then(|| self.render_sidebar(cx));
+        // Sliding: it keeps its full width (so the terminals beside it
+        // resize once, not every frame) and moves in or out of it.
+        let sidebar = match (sidebar, sliding) {
+            (Some(s), Some((showing, n, m))) => {
+                let w = self.sidebar_width;
+                Some(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .w(px(w))
+                        .overflow_hidden()
+                        .relative()
+                        .bg(rgb(pal().pane_bg))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .h_full()
+                                .w(px(w))
+                                .child(s)
+                                .with_animation(
+                                    ("sidebar-slide", n),
+                                    m.animation(),
+                                    move |d, t| d.left(px(-w * if showing { 1. - t } else { t })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            (s, _) => s,
         };
         let title = self.ws().name(cx);
 
