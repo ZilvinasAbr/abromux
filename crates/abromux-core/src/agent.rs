@@ -86,6 +86,15 @@ impl Kind {
         Kind::ALL.into_iter().find(|k| k.as_str() == s)
     }
 
+    /// The agent a program's OSC 7501 `app` names: its own id, or the
+    /// longer one it reports itself by ("claude-code").
+    pub fn from_app(app: &str) -> Option<Self> {
+        match app {
+            "claude-code" => Some(Kind::Claude),
+            _ => Kind::parse(app),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Claude => "claude",
@@ -1004,6 +1013,13 @@ fn write(path: &Path, text: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_program_status_apps() {
+        assert_eq!(Kind::from_app("claude-code"), Some(Kind::Claude));
+        assert_eq!(Kind::from_app("codex"), Some(Kind::Codex));
+        assert_eq!(Kind::from_app("cargo"), None);
+    }
 
     #[test]
     fn decodes_reports() {
