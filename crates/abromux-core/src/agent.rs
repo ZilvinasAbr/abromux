@@ -91,8 +91,6 @@ impl Kind {
     pub fn from_app(app: &str) -> Option<Self> {
         match app {
             "claude-code" => Some(Kind::Claude),
-            "gemini-cli" => Some(Kind::Gemini),
-            "cursor-agent" => Some(Kind::Cursor),
             _ => Kind::parse(app),
         }
     }
