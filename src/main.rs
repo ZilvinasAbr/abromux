@@ -1398,6 +1398,7 @@ impl AbroMux {
                 self.set_agent_status(surface, label, pill, cx);
             }
             Notice::NeedsInput(message) => {
+                self.set_activity_asked(surface, Some(message.clone()));
                 self.add_notification(
                     surface,
                     title.into(),
@@ -1976,8 +1977,11 @@ impl AbroMux {
         // Hide any webviews before they drop so nothing lingers on screen.
         // Hidden pinned tabs go with it.
         for s in ws.all_surfaces() {
-            self.surface_refs.remove(&s.entity_id());
-            self.forget_notifications(s.entity_id());
+            let id = s.entity_id();
+            self.surface_refs.remove(&id);
+            self.forget_notifications(id);
+            self.forget_status(id);
+            self.agent_pending.remove(&id);
             match s {
                 Surface::Browser(b) => b.update(cx, |b, cx| b.set_shown(false, cx)),
                 Surface::Terminal(t) => t.update(cx, |t, _| t.close()),

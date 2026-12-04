@@ -3232,10 +3232,12 @@ impl AbroMux {
                 // The tool it just ran, kept until the next one; a new prompt
                 // starts afresh. A report without it (an older abromux's
                 // hook beside this one's) leaves it be.
-                if str_param(p, "event") == Some("UserPromptSubmit") {
-                    self.set_activity_doing(surface, None);
-                } else if let Some(doing) = str_param(p, "doing") {
-                    self.set_activity_doing(surface, Some(doing.into()));
+                if !speaks {
+                    if str_param(p, "event") == Some("UserPromptSubmit") {
+                        self.set_activity_doing(surface, None);
+                    } else if let Some(doing) = str_param(p, "doing") {
+                        self.set_activity_doing(surface, Some(doing.into()));
+                    }
                 }
             }
             AgentEvent::NeedsInput(message) => {
@@ -3244,6 +3246,7 @@ impl AbroMux {
                 if speaks {
                     return;
                 }
+                self.set_activity_asked(surface, Some(message.clone()));
                 self.add_notification(
                     surface,
                     title.into(),

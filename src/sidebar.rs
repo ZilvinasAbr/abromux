@@ -1449,9 +1449,13 @@ impl AbroMux {
         let hint =
             shortcut_digit(i, self.workspaces.len()).filter(|_| self.hints == Some(Hints::Command));
         // An agent's notification shows on its status pill instead
-        // (`render_ws_status`).
+        // (`render_ws_status`), when that pill is shown.
         let on_pill = self.latest_unread(ws).is_some_and(|n| {
-            sb.show_custom_metadata && ws.status.iter().any(|s| s.owner == Some(n.surface))
+            sb.show_custom_metadata
+                && ws
+                    .status
+                    .iter()
+                    .any(|s| s.owner == Some(n.surface) && crate::status::show_pill(s))
         });
         let latest = self
             .latest_unread(ws)

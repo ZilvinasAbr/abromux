@@ -7,9 +7,10 @@
 //! (`set_agent_status`) and programs' own OSC 7501 / 9;4 reports
 //! (`program_status_changed`).
 
-use crate::{AbroMux, notification::Notification, theme::*};
+use crate::{AbroMux, theme::*};
 use abromux_core::program_status::State as ProgramState;
 use gpui::{prelude::*, *};
+use std::collections::HashMap;
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,10 +59,50 @@ pub struct Entry {
     /// What it's doing while working: the tool it last ran, or a
     /// program's own message.
     pub doing: Option<String>,
+    /// What it asked while blocked (permission prompt, question, OSC 7501 msg).
+    pub asked: Option<String>,
     /// Reported by the program itself, not an agent's hooks.
     pub program: bool,
     /// Failed rather than finished (a program's error state).
     pub failed: bool,
+}
+
+fn update_entry<K: Eq + std::hash::Hash>(
+    activity: &mut HashMap<K, Entry>,
+    surface: K,
+    who: &str,
+    state: Option<State>,
+    failed: bool,
+    program: bool,
+) {
+    let Some(state) = state else {
+        if activity.get(&surface).is_some_and(|e| e.program == program) {
+            activity.remove(&surface);
+        }
+        return;
+    };
+    let e = activity.entry(surface).or_insert_with(|| Entry {
+        who: who.into(),
+        state,
+        since: SystemTime::now(),
+        doing: None,
+        asked: None,
+        program,
+        failed,
+    });
+    if e.state != state || e.failed != failed {
+        e.state = state;
+        e.since = SystemTime::now();
+        e.failed = failed;
+        if state != State::Working {
+            e.doing = None;
+        }
+        if state != State::Blocked {
+            e.asked = None;
+        }
+    }
+    e.who = who.into();
+    e.program = program;
 }
 
 impl AbroMux {
@@ -71,47 +112,25 @@ impl AbroMux {
         surface: EntityId,
         who: &str,
         state: Option<State>,
+        failed: bool,
         program: bool,
     ) {
-        let Some(state) = state else {
-            if self
-                .activity
-                .get(&surface)
-                .is_some_and(|e| e.program == program)
-            {
-                self.activity.remove(&surface);
-            }
-            return;
-        };
-        let e = self.activity.entry(surface).or_insert_with(|| Entry {
-            who: who.into(),
-            state,
-            since: SystemTime::now(),
-            doing: None,
-            program,
-            failed: false,
-        });
-        if e.state != state {
-            e.state = state;
-            e.since = SystemTime::now();
-            e.failed = false;
-            if state != State::Working {
-                e.doing = None;
-            }
-        }
-        e.who = who.into();
-        e.program = program;
+        update_entry(&mut self.activity, surface, who, state, failed, program);
     }
 
     pub(crate) fn set_activity_doing(&mut self, surface: EntityId, doing: Option<String>) {
-        if let Some(e) = self.activity.get_mut(&surface) {
-            e.doing = doing.map(|d| crate::one_line(&d));
+        if let Some(e) = self.activity.get_mut(&surface)
+            && e.state == State::Working
+        {
+            e.doing = doing.map(|d| crate::one_line(&d)).filter(|d| !d.is_empty());
         }
     }
 
-    pub(crate) fn set_activity_failed(&mut self, surface: EntityId) {
-        if let Some(e) = self.activity.get_mut(&surface) {
-            e.failed = true;
+    pub(crate) fn set_activity_asked(&mut self, surface: EntityId, asked: Option<String>) {
+        if let Some(e) = self.activity.get_mut(&surface)
+            && e.state == State::Blocked
+        {
+            e.asked = asked.map(|a| crate::one_line(&a)).filter(|a| !a.is_empty());
         }
     }
 
@@ -127,7 +146,9 @@ impl AbroMux {
 
     /// Something is working, so its dots need redrawing.
     pub(crate) fn activity_spinning(&self) -> bool {
-        self.activity.values().any(|e| e.state == State::Working)
+        self.activity
+            .iter()
+            .any(|(s, e)| e.state == State::Working && self.workspaces.iter().any(|w| w.owns(*s)))
     }
 
     /// An agent or program in workspace `ws` is working: its row gets dots.
@@ -150,47 +171,79 @@ impl AbroMux {
     pub(crate) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
         let now = SystemTime::now();
         let look = Look::new(cx);
-        let mut sections: Vec<AnyElement> = vec![];
-        for state in State::ALL {
-            let mut entries: Vec<(EntityId, &Entry)> = self
-                .activity
+        let unread_rows = self.render_unread_rows(now, &look, cx);
+        let any_unread = self.notifications.iter().any(|n| !n.read) || !self.manual_unread.is_empty();
+        let groups: Vec<(State, Vec<(EntityId, &Entry)>)> = State::ALL
+            .into_iter()
+            .map(|state| {
+                let mut entries: Vec<(EntityId, &Entry)> = self
+                    .activity
+                    .iter()
+                    .filter(|(s, e)| e.state == state && self.workspaces.iter().any(|w| w.owns(**s)))
+                    .map(|(s, e)| (*s, e))
+                    .collect();
+                entries.sort_by_key(|e| std::cmp::Reverse(e.1.since));
+                (state, entries)
+            })
+            .collect();
+        // Put "Mark all read" on the Unread section when it's shown; else on
+        // the first section with an unread row (or the first non-empty one) so
+        // unread agent notifications can always be cleared from here.
+        let mark_on = if !unread_rows.is_empty() || !any_unread {
+            None
+        } else {
+            groups
                 .iter()
-                .filter(|(s, e)| e.state == state && self.workspaces.iter().any(|w| w.owns(**s)))
-                .map(|(s, e)| (*s, e))
-                .collect();
-            entries.sort_by_key(|e| std::cmp::Reverse(e.1.since));
+                .find(|(_, es)| es.iter().any(|(s, _)| self.surface_unread(*s)))
+                .or_else(|| groups.iter().find(|(_, es)| !es.is_empty()))
+                .map(|(state, _)| *state)
+        };
+        let mark_read_button = |cx: &mut Context<Self>| {
+            div()
+                .id("activity-mark-read")
+                .px(px(4.))
+                .rounded(px(4.))
+                .font_weight(FontWeight::NORMAL)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(pal().hover)).text_color(rgb(pal().text)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    for n in this.notifications.iter_mut() {
+                        n.read = true;
+                    }
+                    this.manual_unread.clear();
+                    this.refresh_unread(cx);
+                    cx.notify();
+                }))
+                .child("Mark all read")
+                .into_any_element()
+        };
+        let mut sections: Vec<AnyElement> = vec![];
+        let mut unread_rows = Some(unread_rows);
+        for (state, entries) in groups {
             let rows: Vec<AnyElement> = entries
                 .into_iter()
                 .map(|(s, e)| self.render_activity_row(s, e, now, &look, cx))
                 .collect();
+            let action = (mark_on == Some(state)).then(|| mark_read_button(cx));
             sections.extend(section(
                 state.heading(),
                 state == State::Blocked,
-                None,
+                action,
                 rows,
                 look.z,
             ));
             // Right after what's blocked: what other terminals told you.
-            if state == State::Blocked {
-                let rows = self.render_unread_rows(now, &look, cx);
-                let mark_read = div()
-                    .id("activity-mark-read")
-                    .px(px(4.))
-                    .rounded(px(4.))
-                    .font_weight(FontWeight::NORMAL)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(pal().hover)).text_color(rgb(pal().text)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        for n in this.notifications.iter_mut() {
-                            n.read = true;
-                        }
-                        this.manual_unread.clear();
-                        this.refresh_unread(cx);
-                        cx.notify();
-                    }))
-                    .child("Mark all read")
-                    .into_any_element();
-                sections.extend(section("Unread", false, Some(mark_read), rows, look.z));
+            if state == State::Blocked
+                && let Some(rows) = unread_rows.take()
+                && !rows.is_empty()
+            {
+                sections.extend(section(
+                    "Unread",
+                    false,
+                    Some(mark_read_button(cx)),
+                    rows,
+                    look.z,
+                ));
             }
         }
         let empty = sections.is_empty();
@@ -251,16 +304,8 @@ impl AbroMux {
             .unwrap_or_else(|| e.who.clone());
         let age = ago(now, e.since);
         let selected = self.on_screen(surface);
+        let unread = self.surface_unread(surface);
         let c = look.colors(selected);
-        // What it asked: its newest notification since it got blocked.
-        let asked: Option<&Notification> = (e.state == State::Blocked)
-            .then(|| {
-                self.notifications
-                    .iter()
-                    .rev()
-                    .find(|n| n.surface == surface && !n.bell && n.at >= e.since)
-            })
-            .flatten();
         let lead = match e.who.as_str() {
             "Claude" => badge("claude", 0xd97757, z),
             "Codex" => badge("codex", 0x3a3a3a, z),
@@ -292,11 +337,11 @@ impl AbroMux {
                             })
                             .child("Needs input"),
                     )
-                    .children(asked.map(|n| {
+                    .children(e.asked.as_ref().map(|asked| {
                         div()
                             .text_color(c.fg)
                             .line_clamp(2)
-                            .child(crate::one_line(&n.body))
+                            .child(asked.clone())
                     }))
                     .into_any_element(),
             ),
@@ -331,7 +376,20 @@ impl AbroMux {
                     )
                     .into_any_element()
             }),
-            State::Done => None,
+            State::Done => self
+                .notifications
+                .iter()
+                .rev()
+                .find(|n| !n.read && n.surface == surface && !n.body.is_empty())
+                .map(|n| {
+                    div()
+                        .mt(px(2.))
+                        .text_size(px(11. * z))
+                        .text_color(c.sub)
+                        .line_clamp(2)
+                        .child(crate::one_line(&n.body))
+                        .into_any_element()
+                }),
         };
         let failed = e.failed.then(|| {
             div()
@@ -354,6 +412,7 @@ impl AbroMux {
             age,
             failed,
             detail,
+            unread,
             e.state == State::Working,
         )
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -399,6 +458,7 @@ impl AbroMux {
                         .child(crate::one_line(&n.body))
                         .into_any_element()
                 });
+                let surface = n.surface;
                 Some(
                     look.row(
                         ("activity-note", id).into(),
@@ -411,9 +471,10 @@ impl AbroMux {
                         None,
                         body,
                         false,
+                        false,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_notification(id, window, cx);
+                        this.open_surface(surface, window, cx);
                     }))
                     .into_any_element(),
                 )
@@ -497,6 +558,7 @@ impl Look {
         age: String,
         flag: Option<AnyElement>,
         detail: Option<AnyElement>,
+        unread: bool,
         busy: bool,
     ) -> Stateful<Div> {
         let z = self.z;
@@ -558,6 +620,19 @@ impl Look {
                                     }),
                             ),
                     )
+                    .when(unread, |d| {
+                        d.child(
+                            div()
+                                .size(px(6. * z))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(if selected {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(pal().accent_bright)
+                                }),
+                        )
+                    })
                     .when(busy, |d| d.child(working_dots(z, c.sub))),
             )
             .child(
@@ -673,7 +748,8 @@ fn section(
 
 #[cfg(test)]
 mod tests {
-    use super::State;
+    use super::{Entry, State, update_entry};
+    use std::collections::HashMap;
 
     #[test]
     fn pill_colors_map_to_states() {
@@ -682,5 +758,37 @@ mod tests {
         assert_eq!(State::of_color(RUNNING), State::Working);
         assert_eq!(State::of_color(SUCCESS), State::Done);
         assert_eq!(State::of_color(ERROR), State::Done);
+    }
+
+    #[test]
+    fn failed_resets_when_error_becomes_done() {
+        let mut map: HashMap<u64, Entry> = HashMap::new();
+        update_entry(&mut map, 1, "cargo", Some(State::Done), true, true);
+        assert!(map[&1].failed);
+        update_entry(&mut map, 1, "cargo", Some(State::Done), false, true);
+        assert!(!map[&1].failed);
+        assert_eq!(map[&1].state, State::Done);
+    }
+
+    #[test]
+    fn state_transitions_clear_doing_and_asked() {
+        let mut map: HashMap<u64, Entry> = HashMap::new();
+        update_entry(&mut map, 1, "Claude", Some(State::Working), false, false);
+        map.get_mut(&1).unwrap().doing = Some("Read main.rs".into());
+        update_entry(&mut map, 1, "Claude", Some(State::Blocked), false, false);
+        assert_eq!(map[&1].doing, None);
+        map.get_mut(&1).unwrap().asked = Some("Allow Bash?".into());
+        update_entry(&mut map, 1, "Claude", Some(State::Working), false, false);
+        assert_eq!(map[&1].asked, None);
+    }
+
+    #[test]
+    fn none_only_clears_matching_source() {
+        let mut map: HashMap<u64, Entry> = HashMap::new();
+        update_entry(&mut map, 1, "Claude", Some(State::Done), false, true);
+        update_entry(&mut map, 1, "", None, false, false);
+        assert!(map.contains_key(&1));
+        update_entry(&mut map, 1, "", None, false, true);
+        assert!(!map.contains_key(&1));
     }
 }
