@@ -10,19 +10,37 @@ use crate::settings::{AnimationStyle, Settings};
 use gpui::{Animation, App};
 use std::time::Duration;
 
-/// The app's animations, each with its Snappy length in milliseconds.
+/// The app's animations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Unfocused panes dimming, the focused one brightening.
-    Focus = 120,
+    Focus,
     /// The sidebar sliding in or out.
-    Sidebar = 160,
+    Sidebar,
+    /// A sidebar group's rows folding away or back.
+    Group,
     /// A new pane fading in.
-    PaneIn = 140,
+    PaneIn,
+    /// A split opening or a pane closing: the divider gliding.
+    Split,
     /// The shine across a terminal selection on copy.
-    CopyShine = 450,
+    CopyShine,
     /// A pane's notification ring pulsing once when it lights up.
-    Pulse = 700,
+    Pulse,
+}
+
+impl Kind {
+    /// How long it takes when Snappy, in milliseconds.
+    fn ms(self) -> u64 {
+        match self {
+            Kind::Focus => 120,
+            Kind::Sidebar | Kind::Group => 160,
+            Kind::PaneIn => 140,
+            Kind::Split => 180,
+            Kind::CopyShine => 450,
+            Kind::Pulse => 700,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,7 +67,7 @@ pub fn current(kind: Kind, cx: &App) -> Option<Motion> {
 }
 
 fn style(style: AnimationStyle, kind: Kind, reduce_motion: bool) -> Option<Motion> {
-    let ms = kind as u64;
+    let ms = kind.ms();
     match style {
         _ if reduce_motion => None,
         AnimationStyle::Off => None,

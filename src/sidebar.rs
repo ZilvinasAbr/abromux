@@ -1002,9 +1002,50 @@ impl AbroMux {
                 .group
                 .and_then(|g| self.groups.iter().find(|x| x.id == g))
                 .is_some_and(|g| g.collapsed);
-            // A folded group still shows its selected workspace.
-            if !folded || i == self.active {
-                rows.push(self.render_workspace_row(i, ws, cx));
+            // A folded group still shows its selected workspace. Its other
+            // rows shrink away as it folds and grow back as it unfolds.
+            let fold = ws
+                .group
+                .and_then(|g| self.anim.folding.get(&g).copied())
+                .filter(|_| i != self.active);
+            if !folded || i == self.active || fold.is_some() {
+                let row = self.render_workspace_row(i, ws, cx);
+                let (id, heights) = (ws.id, self.anim.row_heights.clone());
+                let height = heights.borrow().get(&id).copied();
+                rows.push(match fold {
+                    Some((folding, n, m)) => {
+                        let shown = move |t: f32| if folding { 1. - t } else { t };
+                        let key = ElementId::Name(format!("fold-{n}-{id}").into());
+                        div()
+                            .flex_none()
+                            .overflow_hidden()
+                            .child(row)
+                            .with_animation(key, m.animation(), move |d, t| {
+                                let p = shown(t);
+                                // Unknown height (never shown): just fade.
+                                match height {
+                                    Some(h) => d.h(h * p).mt(px(-2. * (1. - p))),
+                                    None => d,
+                                }
+                                .opacity(p)
+                            })
+                            .into_any_element()
+                    }
+                    None => div()
+                        .relative()
+                        .child(row)
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    heights.borrow_mut().insert(id, b.size.height);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .into_any_element(),
+                });
             }
             if i == self.active {
                 active_row = Some(rows.len() - 1);

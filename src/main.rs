@@ -2720,6 +2720,7 @@ impl AbroMux {
             None => vec![],
         };
         self.anim.pulses.retain(|id, _| rings.contains(id));
+        self.track_splits(&panes, &new, cx);
         self.anim.seen_panes = Some(panes);
         self.anim.ringed = Some(rings);
         if let Some(m) = motion::current(motion::Kind::PaneIn, cx) {
@@ -2745,6 +2746,23 @@ impl AbroMux {
             }
         }
 
+        let folds: HashMap<usize, bool> = self.groups.iter().map(|g| (g.id, g.collapsed)).collect();
+        if let Some(old) = self.anim.group_folds.replace(folds.clone())
+            && let Some(m) = motion::current(motion::Kind::Group, cx)
+        {
+            for (&id, &collapsed) in &folds {
+                if old.get(&id).is_some_and(|&was| was != collapsed) {
+                    let n = self.anim.next();
+                    self.anim.folding.insert(id, (collapsed, n, m));
+                    self.expire(m.duration, cx, move |a| {
+                        if a.folding.get(&id).is_some_and(|f| f.1 == n) {
+                            a.folding.remove(&id);
+                        }
+                    });
+                }
+            }
+        }
+
         if let Some(was) = self.anim.last_sidebar.replace(self.sidebar)
             && was != self.sidebar
         {
@@ -2758,6 +2776,74 @@ impl AbroMux {
                     }
                 });
             }
+        }
+    }
+
+    /// A split that just opened (one side a new pane) has its divider glide
+    /// in from the edge; a pane that just closed has its space shrink away
+    /// as its sibling grows into it. `panes` are all panes now, `new` the
+    /// ones that weren't there at the last render.
+    fn track_splits(&mut self, panes: &HashSet<usize>, new: &[usize], cx: &mut Context<Self>) {
+        let mut splits = HashMap::new();
+        let mut idents = HashSet::new();
+        for w in &self.workspaces {
+            collect_splits(&w.root, &mut splits, &mut idents);
+        }
+        let prev = self.anim.splits.replace((splits, idents));
+        let (Some((old_splits, old_idents)), Some((splits, idents))) = (prev, &self.anim.splits)
+        else {
+            return;
+        };
+        let Some(m) = motion::current(motion::Kind::Split, cx) else {
+            return;
+        };
+        let started = Instant::now();
+        let mut opened = vec![];
+        for (&id, s) in splits.iter().filter(|(id, _)| !old_splits.contains_key(id)) {
+            let is_new = |i: Ident| matches!(i, Ident::Pane(p) if new.contains(&p));
+            let (new_a, new_b) = (is_new(s.a), is_new(s.b));
+            let other = if new_a { s.b } else { s.a };
+            if new_a != new_b && old_idents.contains(&other) {
+                opened.push((id, new_a));
+            }
+        }
+        let mut closed = vec![];
+        for s in old_splits.iter().filter(|(id, _)| !splits.contains_key(id)).map(|e| e.1) {
+            let gone = |i: Ident| matches!(i, Ident::Pane(p) if !panes.contains(&p));
+            let (gone_a, gone_b) = (gone(s.a), gone(s.b));
+            let survivor = if gone_a { s.b } else { s.a };
+            if gone_a != gone_b && idents.contains(&survivor) {
+                let frac = if gone_a { s.ratio } else { 1. - s.ratio };
+                closed.push((survivor, s.axis, gone_a, frac));
+            }
+        }
+        for (id, new_a) in opened {
+            let n = self.anim.next();
+            self.anim.opening.insert(id, (new_a, n, started, m));
+            self.expire(m.duration, cx, move |a| {
+                if a.opening.get(&id).is_some_and(|o| o.1 == n) {
+                    a.opening.remove(&id);
+                }
+            });
+        }
+        for (survivor, axis, gone_a, frac) in closed {
+            let n = self.anim.next();
+            self.anim.closing.insert(
+                survivor,
+                Closing {
+                    axis,
+                    gone_a,
+                    frac,
+                    n,
+                    started,
+                    motion: m,
+                },
+            );
+            self.expire(m.duration, cx, move |a| {
+                if a.closing.get(&survivor).is_some_and(|c| c.n == n) {
+                    a.closing.remove(&survivor);
+                }
+            });
         }
     }
 
@@ -3011,6 +3097,62 @@ impl AbroMux {
         corners: Corners<bool>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(c) = self.anim.closing.get(&Ident::of(node)).copied() else {
+            return self.render_tree(node, multi, corners, cx);
+        };
+        // A sibling just closed: its space (blank) shrinks away while this
+        // grows into it, drawn at its full size and clipped meanwhile.
+        let t = c.motion.progress(c.started.elapsed());
+        let gap = (c.frac * (1. - t)).clamp(0., 0.999);
+        let horizontal = c.axis == Axis::Horizontal;
+        let along = move |d: Div, f: f32| {
+            if horizontal {
+                d.w(relative(f)).h_full()
+            } else {
+                d.h(relative(f)).w_full()
+            }
+        };
+        let divider = cx.global::<settings::Settings>().panes.divider();
+        // The blank keeps the divider line on the survivor's side.
+        let blank = along(div().flex_none().bg(rgb(pal().pane_bg)), gap)
+            .border_color(divider)
+            .when(horizontal && c.gone_a, |d| d.border_r_1())
+            .when(horizontal && !c.gone_a, |d| d.border_l_1())
+            .when(!horizontal && c.gone_a, |d| d.border_b_1())
+            .when(!horizontal && !c.gone_a, |d| d.border_t_1());
+        let rest = along(
+            div()
+                .flex()
+                .when(!horizontal, |d| d.flex_col())
+                .when(c.gone_a, |d| d.justify_end())
+                .overflow_hidden(),
+            1. - gap,
+        )
+        .child(
+            along(div().flex_none(), 1. / (1. - gap))
+                .child(self.render_tree(node, multi, corners, cx)),
+        );
+        let (first, second) = if c.gone_a {
+            (blank.into_any_element(), rest.into_any_element())
+        } else {
+            (rest.into_any_element(), blank.into_any_element())
+        };
+        div()
+            .size_full()
+            .flex()
+            .when(!horizontal, |d| d.flex_col())
+            .child(first)
+            .child(second)
+            .into_any_element()
+    }
+
+    fn render_tree(
+        &self,
+        node: &Node,
+        multi: bool,
+        corners: Corners<bool>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match node {
             Node::Leaf(p) => self.render_pane(p, multi, corners, cx),
             Node::Split {
@@ -3088,18 +3230,49 @@ impl AbroMux {
                         },
                     )
                 };
-                let a = div()
-                    .flex_none()
-                    .overflow_hidden()
-                    .when(horizontal, |s| s.w(relative(*ratio)).h_full())
-                    .when(!horizontal, |s| s.h(relative(*ratio)).w_full())
-                    .child(self.render_node(&children[0], multi, ca, cx));
-                let b = div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(self.render_node(&children[1], multi, cb, cx));
+                // Just opened: the divider glides in from the edge the new
+                // pane comes from. Both sides are drawn at their final size
+                // (so terminals resize once) and clipped meanwhile, the old
+                // pane still and the new one moving with the divider.
+                let opening = self.anim.opening.get(&id).map(|&(new_a, _, started, m)| {
+                    let from = if new_a { 0. } else { 1. };
+                    let t = m.progress(started.elapsed());
+                    (new_a, (from + (*ratio - from) * t).clamp(0.001, 0.999))
+                });
+                let shown = opening.map_or(*ratio, |o| o.1);
+                let along = move |d: Div, f: f32| {
+                    if horizontal {
+                        d.w(relative(f)).h_full()
+                    } else {
+                        d.h(relative(f)).w_full()
+                    }
+                };
+                let side = |d: Div, i: usize, full: f32, part: f32, cx: &mut Context<Self>| {
+                    let corners = if i == 0 { ca } else { cb };
+                    let tree = self.render_node(&children[i], multi, corners, cx);
+                    match opening {
+                        Some((new_a, _)) => d
+                            .flex()
+                            .when(!horizontal, |d| d.flex_col())
+                            .when(new_a, |d| d.justify_end())
+                            .child(along(div().flex_none(), full / part).child(tree)),
+                        None => d.child(tree),
+                    }
+                };
+                let a = side(
+                    along(div().flex_none().overflow_hidden(), shown),
+                    0,
+                    *ratio,
+                    shown,
+                    cx,
+                );
+                let b = side(
+                    div().flex_1().min_w_0().min_h_0().overflow_hidden(),
+                    1,
+                    1. - *ratio,
+                    1. - shown,
+                    cx,
+                );
                 div()
                     .size_full()
                     .flex()
@@ -3513,6 +3686,80 @@ struct Animations {
     last_sidebar: Option<bool>,
     /// The sidebar sliding: in (true) or out.
     sidebar: Option<(bool, usize, motion::Motion)>,
+    /// Every split (by id) and node at the last render; None before the first.
+    splits: Option<(HashMap<usize, SplitInfo>, HashSet<Ident>)>,
+    /// Splits just opened: whether the new pane is the first child, and
+    /// when it started.
+    opening: HashMap<usize, (bool, usize, Instant, motion::Motion)>,
+    /// Nodes whose sibling pane just closed, growing into its space.
+    closing: HashMap<Ident, Closing>,
+    /// Each sidebar group's collapsed state at the last render.
+    group_folds: Option<HashMap<usize, bool>>,
+    /// Groups folding (true) or unfolding, by id.
+    folding: HashMap<usize, (bool, usize, motion::Motion)>,
+    /// Each workspace row's height in the sidebar as last drawn, by
+    /// workspace id: how far a folding group's rows shrink.
+    row_heights: Rc<RefCell<HashMap<usize, Pixels>>>,
+}
+
+/// A node of a split tree, by its pane's or split's id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Ident {
+    Pane(usize),
+    Split(usize),
+}
+
+impl Ident {
+    fn of(node: &Node) -> Self {
+        match node {
+            Node::Leaf(p) => Ident::Pane(p.id),
+            Node::Split { id, .. } => Ident::Split(*id),
+        }
+    }
+}
+
+/// A split as `track_splits` remembers it.
+struct SplitInfo {
+    a: Ident,
+    b: Ident,
+    axis: Axis,
+    ratio: f32,
+}
+
+fn collect_splits(node: &Node, splits: &mut HashMap<usize, SplitInfo>, idents: &mut HashSet<Ident>) {
+    idents.insert(Ident::of(node));
+    if let Node::Split {
+        id,
+        axis,
+        ratio,
+        children,
+    } = node
+    {
+        splits.insert(
+            *id,
+            SplitInfo {
+                a: Ident::of(&children[0]),
+                b: Ident::of(&children[1]),
+                axis: *axis,
+                ratio: *ratio,
+            },
+        );
+        for c in children.iter() {
+            collect_splits(c, splits, idents);
+        }
+    }
+}
+
+/// A node's sibling pane closed: the space it had (`frac` of their split,
+/// before the node if `gone_a`) shrinks away.
+#[derive(Clone, Copy)]
+struct Closing {
+    axis: Axis,
+    gone_a: bool,
+    frac: f32,
+    n: usize,
+    started: Instant,
+    motion: motion::Motion,
 }
 
 impl Animations {
@@ -3565,6 +3812,9 @@ impl Render for AbroMux {
         );
         let toasts = Root::render_notification_layer(window, cx);
         self.track_animations(cx);
+        if !self.anim.opening.is_empty() || !self.anim.closing.is_empty() {
+            window.request_animation_frame();
+        }
         let ws = self.ws();
         let multi = ws.panes().count() > 1;
         // The pane area's corners that are the window's: the top ones sit
