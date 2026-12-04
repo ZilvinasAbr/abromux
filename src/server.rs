@@ -3228,7 +3228,17 @@ impl AbroMux {
         let speaks = self.speaks_program_status(surface, cx);
         match event {
             AgentEvent::Working => {
-                self.set_agent_status(surface, label, Some(("Running", RUNNING)), cx)
+                self.set_agent_status(surface, label, Some(("Running", RUNNING)), cx);
+                // The tool it just ran, kept until the next one; a new prompt
+                // starts afresh. A report without it (an older abromux's
+                // hook beside this one's) leaves it be.
+                if !speaks {
+                    if str_param(p, "event") == Some("UserPromptSubmit") {
+                        self.set_activity_doing(surface, None);
+                    } else if let Some(doing) = str_param(p, "doing") {
+                        self.set_activity_doing(surface, Some(doing.into()));
+                    }
+                }
             }
             AgentEvent::NeedsInput(message) => {
                 let message = message.unwrap_or_else(|| format!("{label} needs your attention"));
@@ -3236,6 +3246,7 @@ impl AbroMux {
                 if speaks {
                     return;
                 }
+                self.set_activity_asked(surface, Some(message.clone()));
                 self.add_notification(
                     surface,
                     title.into(),

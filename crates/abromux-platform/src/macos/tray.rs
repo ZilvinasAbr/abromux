@@ -22,7 +22,7 @@ use std::{cell::Cell, sync::Mutex};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pick {
     ShowApp,
-    ShowNotifications,
+    ShowActivity,
     JumpToUnread,
     MarkAllRead,
     ClearAll,
@@ -35,7 +35,7 @@ pub enum Pick {
 /// Menu item tags; a notification's is `NOTIFICATION + id`.
 const FIXED: [(isize, Pick); 7] = [
     (1, Pick::ShowApp),
-    (2, Pick::ShowNotifications),
+    (2, Pick::ShowActivity),
     (3, Pick::JumpToUnread),
     (4, Pick::MarkAllRead),
     (5, Pick::ClearAll),
@@ -173,7 +173,7 @@ unsafe fn menu(unread: usize, recent: &[Entry]) -> *mut Object {
             &format!("Show {}", crate::channel::app_name()),
             Some(Pick::ShowApp),
         );
-        add(menu, "Show Notifications", Some(Pick::ShowNotifications));
+        add(menu, "Show Activity", Some(Pick::ShowActivity));
         add(
             menu,
             "Jump to Latest Unread",

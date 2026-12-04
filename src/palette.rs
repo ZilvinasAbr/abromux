@@ -317,7 +317,6 @@ impl AbroMux {
             }
             None => window.focused(cx),
         };
-        self.notifications_open = false;
         let entries = match mode {
             Mode::Commands => self.command_entries(window, cx),
             Mode::Workspaces => self.switcher_entries(cx),

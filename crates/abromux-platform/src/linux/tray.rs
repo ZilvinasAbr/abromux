@@ -12,7 +12,7 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pick {
     ShowApp,
-    ShowNotifications,
+    ShowActivity,
     JumpToUnread,
     MarkAllRead,
     ClearAll,
@@ -145,7 +145,7 @@ impl ksni::Tray for Bell {
         items.extend([
             MenuItem::Separator,
             item(format!("Show {app}"), Some(Pick::ShowApp)),
-            item("Show Notifications".into(), Some(Pick::ShowNotifications)),
+            item("Show Activity".into(), Some(Pick::ShowActivity)),
             item(
                 "Jump to Latest Unread".into(),
                 unread.map(|()| Pick::JumpToUnread),

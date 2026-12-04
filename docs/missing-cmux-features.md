@@ -76,7 +76,7 @@ So the list below reads in context:
 
 - [x] **OSC 9 / 99 / 777 desktop notifications** from terminal programs.
 - [x] **Unread ring on the pane** and lit-up tabs.
-- [x] **Notifications panel**: ⌘I lists pending notifications.
+- [x] **Notifications panel**: the Activity view (⌘. / ⌘I) lists unread notifications beside agents grouped as Blocked, Working and Done.
 - [x] **Reorder on notification**: a workspace with a new notification moves to the top. *(`app.reorderOnNotification`, on by default as in cmux; within its group for a grouped workspace; `"agentActivity"` behaves as `"notifications"`)*
 - [x] **Jump to the latest unread**: ⌘⇧U. Also ⌥⌘U to toggle unread, and ⌃⌘U to mark one as oldest and move to the next.
 - [x] **Native macOS notifications**: banners, dock badge, menu-bar item, sounds, and suppression while the app is focused. *(partial: banners only from AbroMux.app; the menu-bar item (`notifications.showInMenuBar`) has the unread list and actions, not cmux's search or task manager)*
@@ -89,7 +89,7 @@ So the list below reads in context:
 - [x] **Browser shortcuts**: ⌘[ / ⌘] for back and forward, ⌘R to reload, ⌥⌘I for devtools, ⌥⌘C for the JS console.
 - [x] **Passkeys, WebAuthn and security keys**: a JS bridge to AuthenticationServices, as in cmux. *(partial: needs Apple's web-browser entitlement in a provisioning profile, see "Passkeys" in guide.md; no conditional/autofill UI)*
 - [x] **Shortcuts while a webview has focus**: tested with real key events, WebKit kept every ⌘ key once the page had focus. A key monitor now offers ⌘/⌃ keys to gpui first while a page has focus; ones the app handles (⌘T, ⌘W, ⌘=, ⌘⇧P…) stop there, the rest (⌘C, ⌘A, a site's own shortcuts) still reach the page.
-- [x] **Popovers over webviews**: native webviews draw on top of everything, so UI can't overlap a visible browser. *(a page under the palette, ⌘I, the update popover, sidebar menus, address-bar suggestions, the downloads list or a tab drag is swapped for a bitmap of itself while it's open)*
+- [x] **Popovers over webviews**: native webviews draw on top of everything, so UI can't overlap a visible browser. *(a page under the palette, the update popover, sidebar menus, address-bar suggestions, the downloads list or a tab drag is swapped for a bitmap of itself while it's open)*
 - [x] **Zoom**: ⌘= / ⌘- / ⌘0 in browser panes, in Safari's steps (50%–300%), saved with the session. *(also `browser zoom in|out|reset|<factor>|<n>%`)*
 - [x] **Downloads**: ask where to save, list downloads, wait for one to finish. *(partial: saved to ~/Downloads, `Content-Disposition: attachment` too; a toolbar button with progress and the session's list; `browser downloads` and `wait-download [--path]`; no asking where to save)*
 - [ ] **Reload a page whose web process was killed**: macOS ends background WebContent processes under memory pressure, which leaves the tab blank. Handle `webViewWebContentProcessDidTerminate` and reload the page when its tab is shown again (right away if it's visible).

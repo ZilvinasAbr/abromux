@@ -130,7 +130,8 @@ pub const ACTIONS: &[Act] = {
         "reviewInHunk", Some("Review Changes in Hunk (Each Repository Beside)"), ReviewInHunk,
             [(None, [])];
         "openInEditor", Some("Open Workspace in Editor"), OpenInEditor, [(None, [])];
-        "showNotifications", Some("Show Notifications"), ToggleNotifications, [(None, ["cmd-i"])];
+        // ⌘I was the notifications list, which this replaced.
+        "showActivity", Some("Show Activity"), ToggleActivity, [(None, ["cmd-.", "cmd-i"])];
         "jumpToUnread", Some("Jump to Latest Unread"), JumpToUnread, [(None, ["cmd-shift-u"])];
         "toggleUnread", Some("Toggle Unread"), ToggleUnread, [(None, ["alt-cmd-u"])];
         "toggleWorkspaceUnread", Some("Mark Workspace as Unread, or Read"),
@@ -253,7 +254,7 @@ pub const LINUX: &[(&str, Keys)] = &[
     ("goToMergeRequest", &[(None, &["ctrl-shift-m"])]),
     ("reviewChanges", &[(None, &["ctrl-alt-d"])]),
     // Not ctrl-shift-i: that's in PTY_KEYS.
-    ("showNotifications", &[(None, &["ctrl-alt-i"])]),
+    ("showActivity", &[(None, &["ctrl-alt-i"])]),
     // Not ctrl-shift-u: input methods (IBus, fcitx) take it for Unicode entry.
     ("jumpToUnread", &[(None, &["ctrl-alt-j"])]),
     ("toggleUnread", &[(None, &["ctrl-alt-u"])]),
@@ -322,8 +323,25 @@ fn linux_keys(name: &str) -> Option<Keys> {
     LINUX.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
 }
 
+/// Old names a config file may still use: (old, new).
+const RENAMED: &[(&str, &str)] = &[("showNotifications", "showActivity")];
+
 pub fn find(name: &str) -> Option<&'static Act> {
+    let name = RENAMED
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |(_, new)| new);
     ACTIONS.iter().find(|a| a.name == name)
+}
+
+/// The config file's shortcut for `act`, under its name or an old one.
+fn user_shortcut<'a>(settings: &'a Settings, act: &Act) -> Option<&'a crate::settings::Shortcut> {
+    settings.shortcuts.get(act.name).or_else(|| {
+        RENAMED
+            .iter()
+            .filter(|(_, new)| *new == act.name)
+            .find_map(|(old, _)| settings.shortcuts.get(*old))
+    })
 }
 
 /// A new workspace (`tab` false) or a terminal tab in the focused pane
@@ -432,7 +450,7 @@ fn bindings_for(settings: &Settings) -> Vec<KeyBinding> {
     let mut defaults = vec![];
     let mut user = vec![];
     for act in ACTIONS {
-        match settings.shortcuts.get(act.name) {
+        match user_shortcut(settings, act) {
             None => {
                 for (ctx, keys) in act.defaults() {
                     for k in *keys {
@@ -509,7 +527,7 @@ fn bindings_for(settings: &Settings) -> Vec<KeyBinding> {
 /// else the defaults (each once, though bound in several contexts). True
 /// when the config file sets them.
 pub fn keys_for(settings: &Settings, act: &Act) -> (Vec<Vec<Keystroke>>, bool) {
-    match settings.shortcuts.get(act.name) {
+    match user_shortcut(settings, act) {
         Some(s) => (s.keys.clone(), true),
         None => {
             let mut keys: Vec<Vec<Keystroke>> = vec![];
@@ -652,6 +670,17 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn old_names_still_bind() {
+        crate::settings::tests::know_shortcuts();
+        assert_eq!(find("showNotifications").unwrap().name, "showActivity");
+        let s: Settings =
+            serde_json::from_str(r#"{ "shortcuts": { "showNotifications": "cmd-j" } }"#).unwrap();
+        let (keys, user) = keys_for(&s, find("showActivity").unwrap());
+        assert!(user);
+        assert_eq!(keys, vec![parse_seq("cmd-j").unwrap()]);
     }
 
     #[test]

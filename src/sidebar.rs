@@ -1156,50 +1156,55 @@ impl AbroMux {
                         }
                     }),
             )
-            .child(
-                div()
-                    .id("workspaces")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.sidebar_scroll)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .pb_2()
-                    .children(rows)
-                    // The space below the last row: a group or workspace
-                    // dropped here goes to the end of the list.
-                    .child(
-                        div()
-                            .id("sidebar-end")
-                            .flex_1()
-                            .min_h(px(24.))
-                            .mx(px(8.))
-                            .rounded(px(6.))
-                            .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-                            .on_drop(cx.listener(|this, d: &DraggedGroup, _, cx| {
-                                this.move_group(d.id, GroupMove::Bottom, cx);
-                            }))
-                            .on_drag_move(cx.listener(
-                                |this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| {
-                                    if ev.bounds.contains(&ev.event.position)
-                                        && this.ws_drop.is_some()
-                                    {
-                                        this.ws_drop = None;
-                                        cx.notify();
+            .when(self.activity_open, |d| d.child(self.render_activity(cx)))
+            .when(!self.activity_open, |d| {
+                d.child(
+                    div()
+                        .id("workspaces")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.sidebar_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .pb_2()
+                        .children(rows)
+                        // The space below the last row: a group or workspace
+                        // dropped here goes to the end of the list.
+                        .child(
+                            div()
+                                .id("sidebar-end")
+                                .flex_1()
+                                .min_h(px(24.))
+                                .mx(px(8.))
+                                .rounded(px(6.))
+                                .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                                .on_drop(cx.listener(|this, d: &DraggedGroup, _, cx| {
+                                    this.move_group(d.id, GroupMove::Bottom, cx);
+                                }))
+                                .on_drag_move(cx.listener(
+                                    |this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| {
+                                        if ev.bounds.contains(&ev.event.position)
+                                            && this.ws_drop.is_some()
+                                        {
+                                            this.ws_drop = None;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .drag_over::<DraggedWorkspace>(|d, _, _, _| {
+                                    d.bg(rgba(pal().drop_tint))
+                                })
+                                .on_drop(cx.listener(|this, d: &DraggedWorkspace, _, cx| {
+                                    this.ws_drop = None;
+                                    if let Some(from) = this.ws_index(d.id) {
+                                        this.drop_workspace_at_end(from, cx);
                                     }
-                                },
-                            ))
-                            .drag_over::<DraggedWorkspace>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-                            .on_drop(cx.listener(|this, d: &DraggedWorkspace, _, cx| {
-                                this.ws_drop = None;
-                                if let Some(from) = this.ws_index(d.id) {
-                                    this.drop_workspace_at_end(from, cx);
-                                }
-                            })),
-                    ),
-            )
+                                })),
+                        ),
+                )
+            })
             // The update pill, while there's an update to tell about (update.rs).
             .children(crate::update_view::pill(cx).map(|p| {
                 div()
@@ -1407,6 +1412,32 @@ impl AbroMux {
             .with_own_id(("group-menu", gid))
     }
 
+    /// A workspace row's ✕, shown while the pointer is over the row.
+    fn close_button(
+        &self,
+        id: usize,
+        group: &SharedString,
+        z: f32,
+        color: Rgba,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(("ws-close", id))
+            .invisible()
+            .group_hover(group.clone(), |s| s.visible())
+            .flex_none()
+            .rounded(px(4.))
+            .p(px(2.))
+            .hover(|s| s.bg(tint(0x22)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(i) = this.ws_index(id) {
+                    this.request_close_workspace(i, window, cx)
+                }
+            }))
+            .child(icon("x").size(px(11. * z)).text_color(color))
+    }
+
     fn render_workspace_row(&self, i: usize, ws: &Workspace, cx: &mut Context<Self>) -> AnyElement {
         let settings = cx.global::<Settings>();
         let sb = settings.sidebar.clone();
@@ -1416,6 +1447,7 @@ impl AbroMux {
         let active = i == self.active;
         let name = ws.name(cx);
         let claude_running = ws.claude_running(cx);
+        let working = self.ws_working(ws);
         // The selected workspace's pinned list marks the tab on screen, so
         // a focused pinned tab isn't named here too (and the row keeps its
         // height going from one to another).
@@ -1485,9 +1517,13 @@ impl AbroMux {
         let hint =
             shortcut_digit(i, self.workspaces.len()).filter(|_| self.hints == Some(Hints::Command));
         // An agent's notification shows on its status pill instead
-        // (`render_ws_status`).
+        // (`render_ws_status`), when that pill is shown.
         let on_pill = self.latest_unread(ws).is_some_and(|n| {
-            sb.show_custom_metadata && ws.status.iter().any(|s| s.owner == Some(n.surface))
+            sb.show_custom_metadata
+                && ws
+                    .status
+                    .iter()
+                    .any(|s| s.owner == Some(n.surface) && crate::status::show_pill(s))
         });
         let latest = self
             .latest_unread(ws)
@@ -1690,23 +1726,30 @@ impl AbroMux {
                             .child(name.clone())
                             .into_any_element(),
                     })
+                    // The ✕ under the pointer; while something works, dots
+                    // in its place otherwise. Only visibility changes on
+                    // hover: gpui can't take a hover changing `display`.
                     .when(!is_renaming, |s| {
                         s.child(
                             div()
-                                .id(("ws-close", ws.id))
-                                .invisible()
-                                .group_hover(group.clone(), |s| s.visible())
+                                .relative()
                                 .flex_none()
-                                .rounded(px(4.))
-                                .p(px(2.))
-                                .hover(|s| s.bg(tint(0x22)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(i) = this.ws_index(id) {
-                                        this.request_close_workspace(i, window, cx)
-                                    }
-                                }))
-                                .child(icon("x").size(px(11. * z)).text_color(sub)),
+                                .flex()
+                                .items_center()
+                                .child(self.close_button(id, &group, z, sub, cx))
+                                .when(working, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .right_0()
+                                            .flex()
+                                            .items_center()
+                                            .group_hover(group.clone(), |s| s.invisible())
+                                            .child(crate::activity::working_dots(z, sub)),
+                                    )
+                                }),
                         )
                     }),
             )
