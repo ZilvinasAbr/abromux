@@ -295,6 +295,9 @@ pub struct Records {
     tick: u64,
     /// A real OSC 7501 report came; OSC 9;4 is ignored until a reset.
     native: bool,
+    /// One came since the last shell prompt: the program running now
+    /// speaks OSC 7501 (see [`Records::speaks`]).
+    speaking: bool,
 }
 
 /// What a terminal shows for its records: the one that needs the user
@@ -314,6 +317,7 @@ impl Records {
             Report::Query => false,
             Report::Clear { id } => {
                 self.native = true;
+                self.speaking = true;
                 let before = self.map.len();
                 match id {
                     None => self.map.clear(),
@@ -326,6 +330,7 @@ impl Records {
             }
             Report::Set { id, record } => {
                 self.native = true;
+                self.speaking = true;
                 self.put(id, record)
             }
         }
@@ -366,6 +371,7 @@ impl Records {
     /// A new shell prompt (OSC 133 A) or the process exited: working,
     /// blocked and idle records end; done and error stay.
     pub fn prompt(&mut self) -> bool {
+        self.speaking = false;
         let before = self.map.len();
         self.map.retain(|_, (r, _)| !r.state.transient());
         before != self.map.len()
@@ -382,6 +388,13 @@ impl Records {
     /// A full reset (RIS) removes every record and listens to OSC 9;4 again.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// The program running here has reported OSC 7501 itself (since the
+    /// shell's last prompt). Its reports then win over what a coding
+    /// agent's hooks say about it.
+    pub fn speaks(&self) -> bool {
+        self.speaking
     }
 
     pub fn is_empty(&self) -> bool {
@@ -572,6 +585,21 @@ mod tests {
         r.apply(parse(b"state=working:msg=aGk=").unwrap());
         assert!(!r.conemu(conemu_progress(b"1;10").unwrap()));
         assert_eq!(r.shown().unwrap().record.msg.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn speaks_until_the_next_prompt() {
+        let mut r = Records::default();
+        r.conemu(conemu_progress(b"1;50").unwrap());
+        assert!(!r.speaks(), "OSC 9;4 isn't speaking OSC 7501");
+        r.apply(parse(b"state=idle:app=claude-code").unwrap());
+        assert!(r.speaks());
+        r.prompt();
+        assert!(!r.speaks());
+        r.apply(parse(b"state=clear").unwrap());
+        assert!(r.speaks());
+        r.reset();
+        assert!(!r.speaks());
     }
 
     #[test]

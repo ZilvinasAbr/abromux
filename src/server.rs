@@ -3223,6 +3223,9 @@ impl AbroMux {
             surface,
             json!({ "agent": kind.as_str(), "state": state }),
         );
+        // An agent that reports itself with OSC 7501 (Claude Code does)
+        // notifies through that: blocked and done, with its message.
+        let speaks = self.speaks_program_status(surface, cx);
         match event {
             AgentEvent::Working => {
                 self.set_agent_status(surface, label, Some(("Running", RUNNING)), cx)
@@ -3230,6 +3233,9 @@ impl AbroMux {
             AgentEvent::NeedsInput(message) => {
                 let message = message.unwrap_or_else(|| format!("{label} needs your attention"));
                 self.set_agent_status(surface, label, Some(("Needs input", WARNING)), cx);
+                if speaks {
+                    return;
+                }
                 self.add_notification(
                     surface,
                     title.into(),
@@ -3249,7 +3255,7 @@ impl AbroMux {
                     ("Running", RUNNING)
                 };
                 self.set_agent_status(surface, label, Some(state), cx);
-                if stop.notify {
+                if stop.notify && !speaks {
                     let body = summary.unwrap_or_else(|| "Finished".into());
                     self.add_notification(surface, title.into(), body, NoteKind::Done, window, cx);
                 }

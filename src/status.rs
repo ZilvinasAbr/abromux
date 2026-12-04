@@ -96,6 +96,14 @@ impl AbroMux {
         let Some(wi) = self.workspaces.iter().position(|w| w.owns(surface)) else {
             return;
         };
+        // The agent reports itself with OSC 7501: that pill is the one shown.
+        if self.speaks_program_status(surface, cx) {
+            self.workspaces[wi]
+                .status
+                .retain(|s| s.owner != Some(surface) || s.program);
+            cx.notify();
+            return;
+        }
         // "Claude 3": the surface number keeps two agents in one workspace apart.
         let key = format!(
             "{label} {}",
@@ -126,9 +134,10 @@ impl AbroMux {
 
     /// A program in terminal `surface` changed what it reports about itself
     /// (OSC 7501, OSC 9;4): its pill follows what it shows now, and becoming
-    /// blocked, done or failed notifies, as an agent's hooks do. Not while an
-    /// agent with hooks runs there: Claude Code's own OSC 9;4 would be a
-    /// second pill and a second notification for what its hooks report.
+    /// blocked, done or failed notifies, as an agent's hooks do. A program
+    /// that speaks OSC 7501 wins over an agent's hooks there: its pill
+    /// replaces theirs. Only OSC 9;4 (no OSC 7501) from an agent with hooks
+    /// is left out, as a second pill for what its hooks report.
     pub(crate) fn program_status_changed(
         &mut self,
         surface: EntityId,
@@ -139,12 +148,13 @@ impl AbroMux {
         let Some(Surface::Terminal(term)) = self.find_tab(surface) else {
             return;
         };
-        let (now, title, hooked) = {
+        let (now, title, hooked, speaks) = {
             let t = term.read(cx);
             (
                 t.program.shown(),
                 t.shown_title().to_string(),
-                t.agent.is_some(),
+                t.agent.is_some() && !t.program.speaks(),
+                t.program.speaks(),
             )
         };
         if now != was {
@@ -158,20 +168,26 @@ impl AbroMux {
             return;
         };
         let n = self.surface_refs.get(&surface).copied().unwrap_or(0);
+        // Speaking OSC 7501, it replaces the agent's hook pill too.
         self.workspaces[wi]
             .status
-            .retain(|s| !(s.owner == Some(surface) && s.program));
+            .retain(|s| !(s.owner == Some(surface) && (s.program || speaks)));
         let Some(now) = now.filter(|_| !hooked) else {
             cx.notify();
             return;
         };
         let r = &now.record;
+        // A known agent goes by its name ("Claude", "Claude Code"), as
+        // its hooks' pill and notifications do; others by their `app`.
+        let agent = r.app.as_deref().and_then(abromux_core::agent::Kind::from_app);
         let app = r.app.as_deref().map(program_status::display);
         let (value, color) = pill_text(&now);
+        let label = agent.map(|k| k.label().to_string()).or_else(|| app.clone());
+        let app = agent.map(|k| k.title().to_string()).or(app);
         self.set_status(
             wi,
             Status {
-                key: format!("{} {n}", app.as_deref().unwrap_or("Program")),
+                key: format!("{} {n}", label.as_deref().unwrap_or("Program")),
                 value,
                 icon: None,
                 color: Some(color),
@@ -206,6 +222,12 @@ impl AbroMux {
             };
             self.add_notification(surface, who, body, kind, window, cx);
         }
+    }
+
+    /// Terminal `surface` runs a program that reports itself with OSC 7501,
+    /// so its pill and notifications come from that, not an agent's hooks.
+    pub(crate) fn speaks_program_status(&self, surface: EntityId, cx: &App) -> bool {
+        matches!(self.find_tab(surface), Some(Surface::Terminal(t)) if t.read(cx).program.speaks())
     }
 
     /// Pills, progress and the newest log line for the sidebar row.
