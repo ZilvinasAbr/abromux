@@ -2808,7 +2808,11 @@ impl AbroMux {
             }
         }
         let mut closed = vec![];
-        for s in old_splits.iter().filter(|(id, _)| !splits.contains_key(id)).map(|e| e.1) {
+        for s in old_splits
+            .iter()
+            .filter(|(id, _)| !splits.contains_key(id))
+            .map(|e| e.1)
+        {
             let gone = |i: Ident| matches!(i, Ident::Pane(p) if !panes.contains(&p));
             let (gone_a, gone_b) = (gone(s.a), gone(s.b));
             let survivor = if gone_a { s.b } else { s.a };
@@ -3726,7 +3730,11 @@ struct SplitInfo {
     ratio: f32,
 }
 
-fn collect_splits(node: &Node, splits: &mut HashMap<usize, SplitInfo>, idents: &mut HashSet<Ident>) {
+fn collect_splits(
+    node: &Node,
+    splits: &mut HashMap<usize, SplitInfo>,
+    idents: &mut HashSet<Ident>,
+) {
     idents.insert(Ident::of(node));
     if let Node::Split {
         id,

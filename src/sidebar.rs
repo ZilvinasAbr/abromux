@@ -1011,29 +1011,11 @@ impl AbroMux {
             if !folded || i == self.active || fold.is_some() {
                 let row = self.render_workspace_row(i, ws, cx);
                 let (id, heights) = (ws.id, self.anim.row_heights.clone());
-                let height = heights.borrow().get(&id).copied();
-                rows.push(match fold {
-                    Some((folding, n, m)) => {
-                        let shown = move |t: f32| if folding { 1. - t } else { t };
-                        let key = ElementId::Name(format!("fold-{n}-{id}").into());
-                        div()
-                            .flex_none()
-                            .overflow_hidden()
-                            .child(row)
-                            .with_animation(key, m.animation(), move |d, t| {
-                                let p = shown(t);
-                                // Unknown height (never shown): just fade.
-                                match height {
-                                    Some(h) => d.h(h * p).mt(px(-2. * (1. - p))),
-                                    None => d,
-                                }
-                                .opacity(p)
-                            })
-                            .into_any_element()
-                    }
-                    None => div()
+                let measured = {
+                    let heights = heights.clone();
+                    div()
+                        .flex_none()
                         .relative()
-                        .child(row)
                         .child(
                             canvas(
                                 move |b, _, _| {
@@ -1044,7 +1026,32 @@ impl AbroMux {
                             .absolute()
                             .size_full(),
                         )
-                        .into_any_element(),
+                        .child(row)
+                };
+                rows.push(match fold {
+                    Some((folding, n, m)) => {
+                        let shown = move |t: f32| if folding { 1. - t } else { t };
+                        let key = ElementId::Name(format!("fold-{n}-{id}").into());
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(measured)
+                            .with_animation(key, m.animation(), move |d, t| {
+                                let p = shown(t);
+                                // First frame of a group that started collapsed:
+                                // hide at 0px while `measured` records its height
+                                // for the next frame.
+                                match heights.borrow().get(&id).copied() {
+                                    Some(h) => d.h(h * p).mt(px(-2. * (1. - p))).opacity(p),
+                                    None if !folding => d.h(px(0.)).mt(px(-2.)).opacity(0.),
+                                    None => d.opacity(p),
+                                }
+                            })
+                            .into_any_element()
+                    }
+                    None => measured.into_any_element(),
                 });
             }
             if i == self.active {
@@ -1127,7 +1134,27 @@ impl AbroMux {
                             });
                         }
                     }))
-                    .children(self.titlebar_buttons(cx)),
+                    // Hide while sliding out (the pane titlebar already shows
+                    // them, and these would pass under the traffic lights);
+                    // fade in on macOS as they clear the traffic lights.
+                    .when(self.sidebar, |d| {
+                        let buttons = div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(self.titlebar_buttons(cx));
+                        let w = self.sidebar_width;
+                        match self.anim.sidebar {
+                            Some((true, n, m)) if abromux_platform::MACOS => {
+                                d.child(buttons.with_animation(
+                                    ("sidebar-buttons-in", n),
+                                    m.animation(),
+                                    move |d, t| d.opacity(((w * t - 150.) / 30.).clamp(0., 1.)),
+                                ))
+                            }
+                            _ => d.child(buttons),
+                        }
+                    }),
             )
             .child(
                 div()

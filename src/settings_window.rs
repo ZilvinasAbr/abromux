@@ -1039,8 +1039,8 @@ fn general_page() -> Page {
                     ),
                     choice(
                         "Animation",
-                        "How panes dim and fade in, the sidebar slides, a copy shines \
-                     and notification rings pulse. Off while macOS's Reduce Motion is on.",
+                        "How panes dim, fade and split, the sidebar and its groups slide, \
+                     a copy shines and notification rings pulse. Off while macOS's Reduce Motion is on.",
                         &["app", "animation"],
                         &[("snappy", "Snappy"), ("natural", "Natural"), ("off", "Off")],
                         |s| s.app.animation.key(),
