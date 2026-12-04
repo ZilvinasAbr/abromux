@@ -411,13 +411,13 @@ abromux's own settings live in `~/.config/abromux/config.json` (or `$XDG_CONFIG_
   "panes": {
     "resizeStep": 20,
     "dividerColor": "#3a3935",
-    "focusBorderColor": "#c96442b0",
+    "focusBorderColor": null,
     "openLinksIn": "samePane"
   }
 }
 ```
 
-`openLinksIn` is where a web page or Markdown file ⌘-clicked in a terminal opens: `"samePane"` (the default) as a new tab in the terminal's own pane, `"newPane"` in a pane to the right of the terminal (a new tab there if that pane already shows one). Settings has it under Panes › Open links in. `resizeStep` is how many pixels ⌃⇧H/J/K/L and `resize-pane` move a divider. `dividerColor` is the line between split panes, and `focusBorderColor` the border around the focused one. Colors are `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Unknown keys are errors, so a typo doesn't go unnoticed.
+`openLinksIn` is where a web page or Markdown file ⌘-clicked in a terminal opens: `"samePane"` (the default) as a new tab in the terminal's own pane, `"newPane"` in a pane to the right of the terminal (a new tab there if that pane already shows one). Settings has it under Panes › Open links in. `resizeStep` is how many pixels ⌃⇧H/J/K/L and `resize-pane` move a divider. `dividerColor` is the line between split panes, and `focusBorderColor` a border around the focused one: none by default, since unfocused panes are dimmed. Colors are `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Unknown keys are errors, so a typo doesn't go unnoticed.
 
 ### Persistence
 
@@ -505,7 +505,8 @@ These use cmux's key names. Shown with their defaults:
     "automaticallyCheckForUpdates": true,
     "workspaceFoldersDirectory": null,
     "keepWorkspaceOpenWhenClosingLastSurface": false,
-    "reorderOnNotification": true
+    "reorderOnNotification": true,
+    "animation": "snappy"
   },
   "sidebar": {
     "fontSize": 12.5,
@@ -538,6 +539,7 @@ These use cmux's key names. Shown with their defaults:
 - `workspaceInheritWorkingDirectory`: ⌘N and the `+` start in the focused terminal's directory; `false` starts in your home folder.
 - `keepWorkspaceOpenWhenClosingLastSurface`: ⌘W on a workspace's last tab opens a fresh terminal in the same directory instead of closing the workspace. Only ⌘W: a shell that exits, or the tab's `×`, still closes it.
 - `reorderOnNotification`: a workspace that gets a notification you aren't looking at moves to the top of the sidebar, or to the top of its group if it's in one. `false` (or `"off"`) keeps the order as you left it. cmux's `"notifications"` is the same as `true`; its `"agentActivity"` is taken as `"notifications"` too, since agent turns already notify here.
+- `animation`: how the app's animations run. Focus changes fade the dimming between panes, splits glide open and closed, the sidebar slides in and out, sidebar groups fold and unfold, a new pane fades in, copying a terminal selection shines across it, and a pane's notification ring pulses once when it lights up. `"snappy"` (the default) is quick, `"natural"` slower and softer, and `"off"` changes everything at once. They're off while macOS's Reduce Motion is on. Settings has it under General › Appearance.
 - `automaticallyCheckForUpdates`: look for a new release once a day ([Updates](#updates)).
 - `workspaceFoldersDirectory`: where the [workspace folders](#workspace-folders) script makes them; `null` is `~/.abromux/ws` (per channel for nightlies). The app only shows it in Settings; the script reads it.
 - `newWorkspacePlacement`: where a new workspace goes, `top`, `afterCurrent` (after the selected one, or after its group) or `end`. `workspaceGroups.newWorkspacePlacement` is the same inside a group, where `top` means right after the group's first workspace.

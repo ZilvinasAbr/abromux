@@ -1002,9 +1002,57 @@ impl AbroMux {
                 .group
                 .and_then(|g| self.groups.iter().find(|x| x.id == g))
                 .is_some_and(|g| g.collapsed);
-            // A folded group still shows its selected workspace.
-            if !folded || i == self.active {
-                rows.push(self.render_workspace_row(i, ws, cx));
+            // A folded group still shows its selected workspace. Its other
+            // rows shrink away as it folds and grow back as it unfolds.
+            let fold = ws
+                .group
+                .and_then(|g| self.anim.folding.get(&g).copied())
+                .filter(|_| i != self.active);
+            if !folded || i == self.active || fold.is_some() {
+                let row = self.render_workspace_row(i, ws, cx);
+                let (id, heights) = (ws.id, self.anim.row_heights.clone());
+                let measured = {
+                    let heights = heights.clone();
+                    div()
+                        .flex_none()
+                        .relative()
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    heights.borrow_mut().insert(id, b.size.height);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(row)
+                };
+                rows.push(match fold {
+                    Some((folding, n, m)) => {
+                        let shown = move |t: f32| if folding { 1. - t } else { t };
+                        let key = ElementId::Name(format!("fold-{n}-{id}").into());
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(measured)
+                            .with_animation(key, m.animation(), move |d, t| {
+                                let p = shown(t);
+                                // First frame of a group that started collapsed:
+                                // hide at 0px while `measured` records its height
+                                // for the next frame.
+                                match heights.borrow().get(&id).copied() {
+                                    Some(h) => d.h(h * p).mt(px(-2. * (1. - p))).opacity(p),
+                                    None if !folding => d.h(px(0.)).mt(px(-2.)).opacity(0.),
+                                    None => d.opacity(p),
+                                }
+                            })
+                            .into_any_element()
+                    }
+                    None => measured.into_any_element(),
+                });
             }
             if i == self.active {
                 active_row = Some(rows.len() - 1);
@@ -1086,7 +1134,27 @@ impl AbroMux {
                             });
                         }
                     }))
-                    .children(self.titlebar_buttons(cx)),
+                    // Hide while sliding out (the pane titlebar already shows
+                    // them, and these would pass under the traffic lights);
+                    // fade in on macOS as they clear the traffic lights.
+                    .when(self.sidebar, |d| {
+                        let buttons = div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(self.titlebar_buttons(cx));
+                        let w = self.sidebar_width;
+                        match self.anim.sidebar {
+                            Some((true, n, m)) if abromux_platform::MACOS => {
+                                d.child(buttons.with_animation(
+                                    ("sidebar-buttons-in", n),
+                                    m.animation(),
+                                    move |d, t| d.opacity(((w * t - 150.) / 30.).clamp(0., 1.)),
+                                ))
+                            }
+                            _ => d.child(buttons),
+                        }
+                    }),
             )
             .child(
                 div()

@@ -34,3 +34,13 @@ pub fn set(look: Look) {
         let _: () = msg_send![app, setAppearance: appearance];
     }
 }
+
+/// Whether the user turned on Reduce Motion (System Settings ›
+/// Accessibility › Display), so the app's own animations stay off.
+pub fn reduce_motion() -> bool {
+    unsafe {
+        let ws: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let on: objc::runtime::BOOL = msg_send![ws, accessibilityDisplayShouldReduceMotion];
+        on != objc::runtime::NO
+    }
+}
