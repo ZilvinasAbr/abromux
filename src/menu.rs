@@ -9,8 +9,8 @@ use crate::{
     LastPane, MarkOldestUnreadAndJumpNext, MoveWorkspaceDown, MoveWorkspaceUp, NewBrowser,
     NewClaudeChat, NewGroup, NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenConfig,
     OpenInitLua, OpenSettings, PrevTab, PrevWorkspace, Quit, ReloadConfig, RenameTab,
-    RenameWorkspace, ReopenSession, SplitDown, SplitRight, ToggleClaudeView, ToggleGroup,
-    ToggleNotifications, ToggleSidebar, ToggleUnread, ToggleWorkspaceUnread, ToggleZoom, Ungroup,
+    RenameWorkspace, ReopenSession, SplitDown, SplitRight, ToggleActivity, ToggleClaudeView,
+    ToggleGroup, ToggleSidebar, ToggleUnread, ToggleWorkspaceUnread, ToggleZoom, Ungroup,
     WorkspaceSwitcher, browser, channel, terminal,
 };
 use gpui::*;
@@ -188,6 +188,7 @@ pub fn set_menus(cx: &mut App) {
             name: "View".into(),
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Show Activity", ToggleActivity),
                 MenuItem::action("Toggle Pane Zoom", ToggleZoom),
                 MenuItem::action("Flash Focused Pane", FlashPane),
                 MenuItem::separator(),
@@ -212,7 +213,6 @@ pub fn set_menus(cx: &mut App) {
         Menu {
             name: "Notifications".into(),
             items: vec![
-                MenuItem::action("Show Notifications", ToggleNotifications),
                 MenuItem::action("Jump to Latest Unread", JumpToUnread),
                 MenuItem::action("Toggle Unread", ToggleUnread),
                 MenuItem::action("Toggle Workspace Unread", ToggleWorkspaceUnread),

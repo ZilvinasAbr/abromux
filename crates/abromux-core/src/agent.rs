@@ -619,10 +619,12 @@ fn report(kind: Kind, payload: &Value, surface: &str, pid: Option<u32>) -> Optio
             params["prompt"] = json!(prompt.chars().take(PROMPT_CHARS).collect::<String>());
         }
     }
-    if event == "PostToolUse"
-        && let Some(b) = crate::pending::background(&payload)
-    {
-        params["background"] = b;
+    if event == "PostToolUse" {
+        if let Some(b) = crate::pending::background(&payload) {
+            params["background"] = b;
+        }
+        // For the Activity view: what it's busy with.
+        params["doing"] = json!(doing(&payload));
     }
     if event == "Stop" {
         let summary = match payload["last_assistant_message"].as_str() {
@@ -651,6 +653,39 @@ fn report(kind: Kind, payload: &Value, surface: &str, pid: Option<u32>) -> Optio
         params["message"] = json!(shorten(m));
     }
     Some(params)
+}
+
+/// A few words on the tool a `PostToolUse` ran: its own description when
+/// it has one (Bash's, a subagent's), else the tool and what it touched.
+fn doing(payload: &Value) -> Option<String> {
+    let tool = payload["tool_name"].as_str()?;
+    let input = &payload["tool_input"];
+    let s = |k: &str| input[k].as_str().filter(|v| !v.trim().is_empty());
+    let file = || {
+        s("file_path")
+            .or(s("path"))
+            .or(s("notebook_path"))
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+    };
+    let text = if let Some(d) = s("description") {
+        d.to_string()
+    } else {
+        match tool {
+            "Bash" | "shell" | "exec_command" | "local_shell" => {
+                format!("Ran {}", s("command").or(s("cmd"))?)
+            }
+            "Read" => format!("Read {}", file()?),
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "apply_patch" => match file() {
+                Some(f) => format!("Edited {f}"),
+                None => "Edited files".into(),
+            },
+            "Grep" | "Glob" => format!("Searched for {}", s("pattern")?),
+            "WebSearch" => format!("Searched the web for {}", s("query")?),
+            "WebFetch" => format!("Read {}", s("url")?),
+            t => format!("Used {t}"),
+        }
+    };
+    shorten(&text)
 }
 
 /// The start of the agent's last reply in a transcript (JSON lines), on one
@@ -1019,6 +1054,33 @@ mod tests {
         assert_eq!(Kind::from_app("claude-code"), Some(Kind::Claude));
         assert_eq!(Kind::from_app("codex"), Some(Kind::Codex));
         assert_eq!(Kind::from_app("cargo"), None);
+    }
+
+    #[test]
+    fn doing_says_what_a_tool_did() {
+        let d =
+            |tool: &str, input: Value| doing(&json!({ "tool_name": tool, "tool_input": input }));
+        assert_eq!(
+            d(
+                "Bash",
+                json!({ "command": "tail log", "description": "Reading the end of the app log" })
+            ),
+            Some("Reading the end of the app log".into())
+        );
+        assert_eq!(d("Bash", json!({ "command": "ls" })), Some("Ran ls".into()));
+        assert_eq!(
+            d("Read", json!({ "file_path": "/a/b/main.rs" })),
+            Some("Read main.rs".into())
+        );
+        assert_eq!(
+            d("Edit", json!({ "file_path": "src/x.rs" })),
+            Some("Edited x.rs".into())
+        );
+        assert_eq!(
+            d("Grep", json!({ "pattern": "fn main" })),
+            Some("Searched for fn main".into())
+        );
+        assert_eq!(d("mcp__x__y", json!({})), Some("Used mcp__x__y".into()));
     }
 
     #[test]

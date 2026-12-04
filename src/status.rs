@@ -49,6 +49,7 @@ impl AbroMux {
 
     /// A closed terminal takes its agent's pill with it.
     pub(crate) fn forget_status(&mut self, surface: EntityId) {
+        self.activity.remove(&surface);
         for ws in &mut self.workspaces {
             ws.status.retain(|s| s.owner != Some(surface));
         }
@@ -93,11 +94,21 @@ impl AbroMux {
         state: Option<(&str, u32)>,
         cx: &mut Context<Self>,
     ) {
+        let speaks = self.speaks_program_status(surface, cx);
+        // Its own OSC 7501 report wins here too (`program_status_changed`).
+        if !speaks {
+            self.set_activity(
+                surface,
+                label,
+                state.map(|(_, c)| crate::activity::State::of_color(c)),
+                false,
+            );
+        }
         let Some(wi) = self.workspaces.iter().position(|w| w.owns(surface)) else {
             return;
         };
         // The agent reports itself with OSC 7501: that pill is the one shown.
-        if self.speaks_program_status(surface, cx) {
+        if speaks {
             self.workspaces[wi]
                 .status
                 .retain(|s| s.owner != Some(surface) || s.program);
@@ -173,14 +184,41 @@ impl AbroMux {
             .status
             .retain(|s| !(s.owner == Some(surface) && (s.program || speaks)));
         let Some(now) = now.filter(|_| !hooked) else {
+            if !hooked {
+                self.set_activity(surface, "", None, true);
+            }
             cx.notify();
             return;
         };
         let r = &now.record;
         // A known agent goes by its name ("Claude", "Claude Code"), as
         // its hooks' pill and notifications do; others by their `app`.
-        let agent = r.app.as_deref().and_then(abromux_core::agent::Kind::from_app);
+        let agent = r
+            .app
+            .as_deref()
+            .and_then(abromux_core::agent::Kind::from_app);
         let app = r.app.as_deref().map(program_status::display);
+        // In the Activity view too, a known agent by its name ("Claude"),
+        // for its badge; others by their `app`.
+        let who = agent
+            .map(|k| k.label().to_string())
+            .or_else(|| app.clone())
+            .unwrap_or_else(|| "Program".into());
+        self.set_activity(
+            surface,
+            &who,
+            Some(crate::activity::State::of_program(r.state)),
+            true,
+        );
+        if r.state == State::Error {
+            self.set_activity_failed(surface);
+        }
+        let doing = r.msg.as_deref().map(program_status::display);
+        let doing = match (r.title.as_deref().map(program_status::display), doing) {
+            (Some(t), Some(m)) => Some(format!("{t}: {m}")),
+            (t, m) => m.or(t),
+        };
+        self.set_activity_doing(surface, doing);
         let (value, color) = pill_text(&now);
         let label = agent.map(|k| k.label().to_string()).or_else(|| app.clone());
         let app = agent.map(|k| k.title().to_string()).or(app);
@@ -238,11 +276,14 @@ impl AbroMux {
         sb: &SidebarSettings,
     ) -> Option<AnyElement> {
         let z = sb.font_size / 12.5;
-        let status = if sb.show_custom_metadata {
-            &ws.status[..]
-        } else {
-            &[]
-        };
+        // An agent working or done shows as the row's dots or nothing (the
+        // Activity view lists it): only one waiting on you gets a pill.
+        let status: Vec<&Status> = ws
+            .status
+            .iter()
+            .filter(|_| sb.show_custom_metadata)
+            .filter(|s| !(s.owner.is_some() && matches!(s.color, Some(SUCCESS | RUNNING))))
+            .collect();
         let progress = ws.progress.as_ref().filter(|_| sb.show_progress);
         let log = ws.log.last().filter(|_| sb.show_log);
         if status.is_empty() && progress.is_none() && log.is_none() {

@@ -1,11 +1,11 @@
 //! Notifications from terminals (OSC 9/99/777, the bell) and `abromux
-//! notify`: the list behind ⌘I, the ring on panes that want attention,
+//! notify`: the Activity view's unread section (activity.rs), the ring on panes that want attention,
 //! the sidebar's latest-notification line, ⌘⇧U, banners and the dock badge.
 //!
 //! A notification is read once you look at its terminal: the window is
 //! active and it's the focused tab of the selected workspace.
 
-use crate::{AbroMux, TITLEBAR_H, notify_hook, settings::Alert, theme::*, workspace::Workspace};
+use crate::{AbroMux, notify_hook, settings::Alert, workspace::Workspace};
 use abromux_platform::{notify, tray};
 use gpui::{prelude::*, *};
 use std::time::{Duration, SystemTime};
@@ -337,8 +337,9 @@ impl AbroMux {
         }
         match pick {
             Pick::ShowApp => {}
-            Pick::ShowNotifications => {
-                self.notifications_open = true;
+            Pick::ShowActivity => {
+                self.activity_open = true;
+                self.sidebar = true;
                 cx.notify();
             }
             Pick::JumpToUnread => {
@@ -481,7 +482,7 @@ impl AbroMux {
     }
 
     /// Select `surface`'s workspace and tab, and mark it read.
-    fn open_surface(
+    pub(crate) fn open_surface(
         &mut self,
         surface: EntityId,
         window: &mut Window,
@@ -493,7 +494,6 @@ impl AbroMux {
             return false;
         };
         self.mark_surface_read(surface);
-        self.notifications_open = false;
         self.focus_surface(surface, cx);
         self.select_workspace(wi, window, cx);
         true
@@ -545,7 +545,6 @@ impl AbroMux {
         let Some(wi) = self.workspaces.iter().position(|w| w.owns(surface)) else {
             return false;
         };
-        self.notifications_open = false;
         self.focus_surface(surface, cx);
         self.select_workspace(wi, window, cx);
         true
@@ -565,170 +564,6 @@ impl AbroMux {
         self.notifications.clear();
         self.manual_unread.clear();
         cx.notify();
-    }
-
-    /// The ⌘I list, newest first, under the titlebar.
-    pub(crate) fn render_notifications(&self, cx: &mut Context<Self>) -> AnyElement {
-        let now = SystemTime::now();
-        let rows: Vec<AnyElement> = self
-            .notifications
-            .iter()
-            .rev()
-            .map(|n| {
-                let id = n.id;
-                let place = self
-                    .workspaces
-                    .iter()
-                    .find(|w| w.owns(n.surface))
-                    .map(|w| w.name(cx))
-                    .unwrap_or_default();
-                let age = ago(now.duration_since(n.at).unwrap_or_default());
-                div()
-                    .id(("notification", id))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .flex()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .border_b_1()
-                    .border_color(rgb(pal().border))
-                    .hover(|s| s.bg(rgba(pal().hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_notification(id, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .mt(px(5.))
-                            .size(px(7.))
-                            .flex_none()
-                            .rounded_full()
-                            .when(!n.read, |d| d.bg(rgb(pal().accent_bright))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .when(!n.title.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(n.title.clone()),
-                                )
-                            })
-                            .when(!n.body.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(pal().text))
-                                        .line_clamp(3)
-                                        .child(n.body.clone()),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(pal().muted))
-                                    .child(format!("{place} · {age}")),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        let empty = rows.is_empty();
-        div()
-            .absolute()
-            .inset_0()
-            // Clicking outside closes it.
-            .child(
-                div()
-                    .id("notifications-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.notifications_open = false;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("notifications")
-                    .absolute()
-                    .top(px(TITLEBAR_H))
-                    .left(px(8.))
-                    .w(px(360.))
-                    .max_h(px(520.))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(10.))
-                    .bg(rgb(pal().tabbar_bg))
-                    .border_1()
-                    .border_color(rgb(pal().border))
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .occlude()
-                    .child(
-                        div()
-                            .flex_none()
-                            .h(px(36.))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .border_b_1()
-                            .border_color(rgb(pal().border))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Notifications"),
-                            )
-                            .when(!empty, |d| {
-                                d.child(
-                                    div()
-                                        .id("notifications-clear")
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(4.))
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(pal().muted))
-                                        .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(rgba(pal().hover)).text_color(rgb(pal().text))
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_notifications(cx)
-                                        }))
-                                        .child("Clear all"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("notifications-list")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .when(empty, |d| {
-                                d.child(
-                                    div()
-                                        .p(px(16.))
-                                        .text_size(px(12.))
-                                        .text_color(rgb(pal().muted))
-                                        .child("No notifications"),
-                                )
-                            })
-                            .children(rows),
-                    ),
-            )
-            .into_any_element()
     }
 }
 
@@ -754,11 +589,6 @@ fn banner_title(title: &str) -> &str {
     }
 }
 
-/// "now", "5m", "3h", "2d".
-fn ago(d: Duration) -> String {
-    abromux_core::text::ago_short(d.as_secs() as i64)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -768,15 +598,5 @@ mod tests {
         let long = "x".repeat(80);
         assert_eq!(menu_line(&long).chars().count(), 60);
         assert!(menu_line(&long).ends_with('…'));
-    }
-
-    #[test]
-    fn ages() {
-        use std::time::Duration;
-        let ago = |s| super::ago(Duration::from_secs(s));
-        assert_eq!(
-            [ago(5), ago(120), ago(7200), ago(200000)],
-            ["now", "2m", "2h", "2d"]
-        );
     }
 }

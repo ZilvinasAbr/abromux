@@ -1,5 +1,6 @@
 mod about;
 mod actions;
+mod activity;
 mod alert;
 mod api;
 mod appearance;
@@ -147,7 +148,7 @@ actions!(
         ResizeDown,
         FlashPane,
         ToggleZoom,
-        ToggleNotifications,
+        ToggleActivity,
         JumpToUnread,
         ToggleUnread,
         ToggleWorkspaceUnread,
@@ -243,6 +244,7 @@ impl AssetSource for Assets {
             "rotate-cw",
             "panel-left",
             "bell",
+            "eye",
             "git-branch",
             "corner-down-right",
             "git-pull-request",
@@ -386,8 +388,11 @@ struct AbroMux {
     /// Oldest first (notification.rs).
     notifications: Vec<notification::Notification>,
     next_notification: usize,
-    /// The ⌘I list is showing.
-    notifications_open: bool,
+    /// Per terminal: the state its agent or program reports, for the
+    /// Activity view (activity.rs).
+    activity: HashMap<EntityId, activity::Entry>,
+    /// The sidebar shows the Activity view (⌘.) instead of the workspaces.
+    activity_open: bool,
     /// Surfaces marked unread with no unread notification (⌥⌘U, ⌃⌘U,
     /// `mark-unread`), until you next look at them.
     manual_unread: HashSet<EntityId>,
@@ -469,7 +474,8 @@ impl AbroMux {
             frames: Default::default(),
             notifications: vec![],
             next_notification: 0,
-            notifications_open: false,
+            activity: HashMap::new(),
+            activity_open: false,
             manual_unread: HashSet::new(),
             agent_pending: HashMap::new(),
             last_viewed: None,
@@ -566,10 +572,7 @@ impl AbroMux {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 Timer::after(Duration::from_secs(1)).await;
-                if this
-                    .update(cx, |this, cx| this.sync_terminals(cx))
-                    .is_err()
-                {
+                if this.update(cx, |this, cx| this.sync_terminals(cx)).is_err() {
                     break;
                 }
             }
@@ -2688,8 +2691,15 @@ impl AbroMux {
     /// While Claude works in any terminal, redraw once per frame of the star
     /// animation in its tab and sidebar row. A timer rather than `with_animation`, which would
     /// redraw the whole window at the display's rate.
+    /// Some Claude spinner is on screen: a workspace's, a tab's, or a
+    /// working agent's row in the Activity view.
+    fn spinner_shown(&self, cx: &App) -> bool {
+        self.workspaces.iter().any(|w| w.claude_running(cx))
+            || self.sidebar && self.activity_spinning()
+    }
+
     fn tick_spinner(&mut self, cx: &mut Context<Self>) {
-        if self.spinning || !self.workspaces.iter().any(|w| w.claude_running(cx)) {
+        if self.spinning || !self.spinner_shown(cx) {
             return;
         }
         self.spinning = true;
@@ -2698,7 +2708,7 @@ impl AbroMux {
                 Timer::after(Duration::from_millis(CLAUDE_FRAME_MS)).await;
                 let more = this.update(cx, |this, cx| {
                     cx.notify();
-                    this.spinning = this.workspaces.iter().any(|w| w.claude_running(cx));
+                    this.spinning = this.spinner_shown(cx);
                     this.spinning
                 });
                 if !matches!(more, Ok(true)) {
@@ -2754,7 +2764,6 @@ impl AbroMux {
     /// of itself that the popover can draw over.
     fn sync_webviews(&self, cx: &mut App) {
         let covered = self.renaming.is_some()
-            || self.notifications_open
             || self.palette.is_some()
             || update::popover_open(cx)
             || browser::menus_open()
@@ -2852,36 +2861,52 @@ impl AbroMux {
                     cx.notify();
                 }))
                 .into_any_element(),
-            button("notifications-button", "bell", "showNotifications")
+            // Unread notifications count on the eye, as they did on the bell
+            // it replaced; with none, a dot while something is blocked.
+            button("activity-button", "eye", "showActivity")
                 .relative()
+                .when(self.activity_open && self.sidebar, |d| {
+                    d.bg(tint(0x1a)).text_color(rgb(pal().text))
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.notifications_open = !this.notifications_open;
-                    cx.notify();
-                }))
-                .when(unread > 0 && !hinted("showNotifications"), |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(-2.))
-                            .right(px(-3.))
-                            .min_w(px(13.))
-                            .h(px(13.))
-                            .px(px(3.))
-                            .rounded_full()
-                            .bg(rgb(pal().accent_bright))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(8.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff))
-                            .child(if unread > 99 {
-                                "99+".to_string()
-                            } else {
-                                unread.to_string()
-                            }),
-                    )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_activity(cx)))
+                .when(!hinted("showActivity"), |d| {
+                    if unread > 0 {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-2.))
+                                .right(px(-3.))
+                                .min_w(px(13.))
+                                .h(px(13.))
+                                .px(px(3.))
+                                .rounded_full()
+                                .bg(rgb(pal().accent_bright))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xffffff))
+                                .child(if unread > 99 {
+                                    "99+".to_string()
+                                } else {
+                                    unread.to_string()
+                                }),
+                        )
+                    } else if self.activity_blocked() {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(1.))
+                                .right(px(1.))
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(status::WARNING)),
+                        )
+                    } else {
+                        d
+                    }
                 })
                 .into_any_element(),
             button("new-ws", "plus", "newWorkspace")
@@ -3355,9 +3380,6 @@ impl Render for AbroMux {
         self.sync_terminals(cx);
         self.sync_mr_views(window, cx);
         self.tick_spinner(cx);
-        let notifications = self
-            .notifications_open
-            .then(|| self.render_notifications(cx));
         let palette = self.render_palette(cx);
         let updates = update_view::popover(
             if self.sidebar {
@@ -3621,11 +3643,7 @@ impl Render for AbroMux {
                     this.start_tab_rename(id, window, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleNotifications, window, cx| {
-                this.close_palette(window, cx);
-                this.notifications_open = !this.notifications_open;
-                cx.notify()
-            }))
+            .on_action(cx.listener(|this, _: &ToggleActivity, _, cx| this.toggle_activity(cx)))
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| {
                 this.toggle_palette(palette::Mode::Commands, window, cx)
             }))
@@ -3714,15 +3732,6 @@ impl Render for AbroMux {
             .on_action(cx.listener(|this, _: &PersistenceAbromux, window, cx| {
                 this.set_persistence(settings::Persistence::Abromux, window, cx)
             }))
-            .when(self.notifications_open, |d| {
-                d.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        this.notifications_open = false;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-            })
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, w, cx| {
                 this.modifiers_changed(&ev.modifiers, w, cx)
             }))
@@ -3838,7 +3847,6 @@ impl Render for AbroMux {
                     }),
             )
             .relative()
-            .children(notifications)
             .children(updates)
             .children(palette)
             .children(toasts)

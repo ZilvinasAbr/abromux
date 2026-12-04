@@ -1,0 +1,686 @@
+//! The Activity view (⌘., the eye in the titlebar): the sidebar lists every
+//! agent and program that reports its state, across workspaces, grouped as
+//! Blocked, Working and Done, instead of the workspaces. Clicking one goes
+//! to its terminal.
+//!
+//! It follows what the sidebar pills follow: agent hooks and Claude tabs
+//! (`set_agent_status`) and programs' own OSC 7501 / 9;4 reports
+//! (`program_status_changed`).
+
+use crate::{AbroMux, notification::Notification, theme::*};
+use abromux_core::program_status::State as ProgramState;
+use gpui::{prelude::*, *};
+use std::time::SystemTime;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Blocked,
+    Working,
+    Done,
+}
+
+impl State {
+    const ALL: [State; 3] = [State::Blocked, State::Working, State::Done];
+
+    fn heading(self) -> &'static str {
+        match self {
+            State::Blocked => "Blocked",
+            State::Working => "Working",
+            State::Done => "Done",
+        }
+    }
+
+    /// From an agent pill's colour (`set_agent_status`'s callers pass one of
+    /// the status colours).
+    pub fn of_color(color: u32) -> State {
+        match color {
+            crate::status::WARNING => State::Blocked,
+            crate::status::RUNNING => State::Working,
+            _ => State::Done,
+        }
+    }
+
+    pub fn of_program(state: ProgramState) -> State {
+        match state {
+            ProgramState::Blocked => State::Blocked,
+            ProgramState::Working => State::Working,
+            _ => State::Done,
+        }
+    }
+}
+
+pub struct Entry {
+    /// "Claude", "Codex", or the program's name.
+    pub who: String,
+    pub state: State,
+    /// When it last changed state.
+    pub since: SystemTime,
+    /// What it's doing while working: the tool it last ran, or a
+    /// program's own message.
+    pub doing: Option<String>,
+    /// Reported by the program itself, not an agent's hooks.
+    pub program: bool,
+    /// Failed rather than finished (a program's error state).
+    pub failed: bool,
+}
+
+impl AbroMux {
+    /// Terminal `surface` is now in `state` (None: nothing to show any more).
+    pub(crate) fn set_activity(
+        &mut self,
+        surface: EntityId,
+        who: &str,
+        state: Option<State>,
+        program: bool,
+    ) {
+        let Some(state) = state else {
+            if self
+                .activity
+                .get(&surface)
+                .is_some_and(|e| e.program == program)
+            {
+                self.activity.remove(&surface);
+            }
+            return;
+        };
+        let e = self.activity.entry(surface).or_insert_with(|| Entry {
+            who: who.into(),
+            state,
+            since: SystemTime::now(),
+            doing: None,
+            program,
+            failed: false,
+        });
+        if e.state != state {
+            e.state = state;
+            e.since = SystemTime::now();
+            e.failed = false;
+            if state != State::Working {
+                e.doing = None;
+            }
+        }
+        e.who = who.into();
+        e.program = program;
+    }
+
+    pub(crate) fn set_activity_doing(&mut self, surface: EntityId, doing: Option<String>) {
+        if let Some(e) = self.activity.get_mut(&surface) {
+            e.doing = doing.map(|d| crate::one_line(&d));
+        }
+    }
+
+    pub(crate) fn set_activity_failed(&mut self, surface: EntityId) {
+        if let Some(e) = self.activity.get_mut(&surface) {
+            e.failed = true;
+        }
+    }
+
+    pub(crate) fn toggle_activity(&mut self, cx: &mut Context<Self>) {
+        if self.activity_open && self.sidebar {
+            self.activity_open = false;
+        } else {
+            self.activity_open = true;
+            self.sidebar = true;
+        }
+        cx.notify();
+    }
+
+    /// Something is working, so its dots need redrawing.
+    pub(crate) fn activity_spinning(&self) -> bool {
+        self.activity.values().any(|e| e.state == State::Working)
+    }
+
+    /// An agent or program in workspace `ws` is working: its row gets dots.
+    pub(crate) fn ws_working(&self, ws: &crate::workspace::Workspace) -> bool {
+        self.activity
+            .iter()
+            .any(|(s, e)| e.state == State::Working && ws.owns(*s))
+    }
+
+    /// Something is waiting for you: the eye gets a dot.
+    pub(crate) fn activity_blocked(&self) -> bool {
+        self.activity
+            .iter()
+            .any(|(s, e)| e.state == State::Blocked && self.workspaces.iter().any(|w| w.owns(*s)))
+    }
+
+    /// The list that replaces the workspaces in the sidebar, in their look:
+    /// a row per terminal, the one on screen filled like the selected
+    /// workspace.
+    pub(crate) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
+        let now = SystemTime::now();
+        let look = Look::new(cx);
+        let mut sections: Vec<AnyElement> = vec![];
+        for state in State::ALL {
+            let mut entries: Vec<(EntityId, &Entry)> = self
+                .activity
+                .iter()
+                .filter(|(s, e)| e.state == state && self.workspaces.iter().any(|w| w.owns(**s)))
+                .map(|(s, e)| (*s, e))
+                .collect();
+            entries.sort_by_key(|e| std::cmp::Reverse(e.1.since));
+            let rows: Vec<AnyElement> = entries
+                .into_iter()
+                .map(|(s, e)| self.render_activity_row(s, e, now, &look, cx))
+                .collect();
+            sections.extend(section(
+                state.heading(),
+                state == State::Blocked,
+                None,
+                rows,
+                look.z,
+            ));
+            // Right after what's blocked: what other terminals told you.
+            if state == State::Blocked {
+                let rows = self.render_unread_rows(now, &look, cx);
+                let mark_read = div()
+                    .id("activity-mark-read")
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .font_weight(FontWeight::NORMAL)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(pal().hover)).text_color(rgb(pal().text)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        for n in this.notifications.iter_mut() {
+                            n.read = true;
+                        }
+                        this.manual_unread.clear();
+                        this.refresh_unread(cx);
+                        cx.notify();
+                    }))
+                    .child("Mark all read")
+                    .into_any_element();
+                sections.extend(section("Unread", false, Some(mark_read), rows, look.z));
+            }
+        }
+        let empty = sections.is_empty();
+        div()
+            .id("activity")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .pb_2()
+            .when(empty, |d| {
+                d.child(
+                    div()
+                        .px(px(18.))
+                        .py(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .text_size(px(12.5 * look.z))
+                        .text_color(rgb(pal().muted))
+                        .child("No activity")
+                        .child(
+                            div()
+                                .text_size(px(11. * look.z))
+                                .child("Agents, programs and notifications show up here."),
+                        ),
+                )
+            })
+            .children(sections)
+            .into_any_element()
+    }
+
+    /// Whether `surface` is what's on screen: the selected workspace's
+    /// focused tab.
+    fn on_screen(&self, surface: EntityId) -> bool {
+        self.ws()
+            .focused_surface()
+            .is_some_and(|s| s.entity_id() == surface)
+    }
+
+    fn render_activity_row(
+        &self,
+        surface: EntityId,
+        e: &Entry,
+        now: SystemTime,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let z = look.z;
+        let ws = self.workspaces.iter().find(|w| w.owns(surface));
+        let place = ws.map(|w| w.name(cx)).unwrap_or_default();
+        let title = self
+            .find_tab(surface)
+            .map(|s| s.title(cx))
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| e.who.clone());
+        let age = ago(now, e.since);
+        let selected = self.on_screen(surface);
+        let c = look.colors(selected);
+        // What it asked: its newest notification since it got blocked.
+        let asked: Option<&Notification> = (e.state == State::Blocked)
+            .then(|| {
+                self.notifications
+                    .iter()
+                    .rev()
+                    .find(|n| n.surface == surface && !n.bell && n.at >= e.since)
+            })
+            .flatten();
+        let lead = match e.who.as_str() {
+            "Claude" => badge("claude", 0xd97757, z),
+            "Codex" => badge("codex", 0x3a3a3a, z),
+            _ => badge("bot", 0x55534e, z),
+        }
+        .into_any_element();
+        let detail = match e.state {
+            State::Blocked => Some(
+                div()
+                    .mt(px(4.))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .bg(if selected {
+                        rgba(0x0000002e)
+                    } else {
+                        rgba(crate::status::WARNING << 8 | 0x22)
+                    })
+                    .text_size(px(10.5 * z))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_color(if selected {
+                                c.fg
+                            } else {
+                                rgb(crate::status::WARNING)
+                            })
+                            .child("Needs input"),
+                    )
+                    .children(asked.map(|n| {
+                        div()
+                            .text_color(c.fg)
+                            .line_clamp(2)
+                            .child(crate::one_line(&n.body))
+                    }))
+                    .into_any_element(),
+            ),
+            State::Working => e.doing.clone().map(|doing| {
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .child(
+                        div()
+                            .max_w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(if selected {
+                                rgba(0x0000002e)
+                            } else {
+                                tint(0x0d)
+                            })
+                            .text_size(px(10.5 * z))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(rgb(crate::status::RUNNING)),
+                            )
+                            .child(div().min_w_0().truncate().text_color(c.fg).child(doing)),
+                    )
+                    .into_any_element()
+            }),
+            State::Done => None,
+        };
+        let failed = e.failed.then(|| {
+            div()
+                .flex_none()
+                .text_color(if selected {
+                    c.fg
+                } else {
+                    rgb(crate::status::ERROR)
+                })
+                .child("Failed")
+                .into_any_element()
+        });
+        look.row(
+            ("activity", surface.as_u64()).into(),
+            selected,
+            ws.and_then(|w| w.color),
+            lead,
+            title,
+            place,
+            age,
+            failed,
+            detail,
+            e.state == State::Working,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_surface(surface, window, cx);
+        }))
+        .into_any_element()
+    }
+
+    /// Unread notifications from terminals with no agent or program state
+    /// here (a build's OSC 9, `abromux notify`, the bell): the newest per
+    /// terminal. An agent's go on its own row.
+    fn render_unread_rows(
+        &self,
+        now: SystemTime,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let z = look.z;
+        let mut seen = std::collections::HashSet::new();
+        self.notifications
+            .iter()
+            .rev()
+            .filter(|n| !n.read && !self.activity.contains_key(&n.surface))
+            .filter(|n| seen.insert(n.surface))
+            .filter_map(|n| {
+                let ws = self.workspaces.iter().find(|w| w.owns(n.surface))?;
+                let id = n.id;
+                let title = if n.title.is_empty() {
+                    self.find_tab(n.surface)
+                        .map(|s| s.title(cx))
+                        .unwrap_or_default()
+                } else {
+                    n.title.clone()
+                };
+                let selected = self.on_screen(n.surface);
+                let c = look.colors(selected);
+                let body = (!n.body.is_empty()).then(|| {
+                    div()
+                        .mt(px(2.))
+                        .text_size(px(11. * z))
+                        .text_color(c.sub)
+                        .line_clamp(2)
+                        .child(crate::one_line(&n.body))
+                        .into_any_element()
+                });
+                Some(
+                    look.row(
+                        ("activity-note", id).into(),
+                        selected,
+                        ws.color,
+                        badge("bell", 0x55534e, z).into_any_element(),
+                        title,
+                        ws.name(cx),
+                        ago(now, n.at),
+                        None,
+                        body,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_notification(id, window, cx);
+                    }))
+                    .into_any_element(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The sidebar settings the workspace rows draw with.
+struct Look {
+    /// Font scale, `sidebar.fontSize` over the default.
+    z: f32,
+    /// The selected row's fill.
+    selection: Rgba,
+}
+
+struct Colors {
+    fg: Rgba,
+    sub: Rgba,
+}
+
+impl Look {
+    fn new(cx: &App) -> Look {
+        let s = cx.global::<crate::settings::Settings>();
+        Look {
+            z: s.sidebar.font_size / 12.5,
+            selection: s
+                .sidebar
+                .selection_color
+                .or(s.workspace_colors.selection_color)
+                .unwrap_or(rgb(pal().accent)),
+        }
+    }
+
+    /// The row's background, opaque, for the title's fade to end in.
+    fn row_bg(&self, selected: bool, hovered: bool) -> Rgba {
+        if selected {
+            return self.selection;
+        }
+        let base = rgba(pal().sidebar_bg);
+        if !hovered {
+            return base;
+        }
+        let h = rgba(pal().hover);
+        let mix = |b: f32, o: f32| b * (1. - h.a) + o * h.a;
+        Rgba {
+            r: mix(base.r, h.r),
+            g: mix(base.g, h.g),
+            b: mix(base.b, h.b),
+            a: 1.,
+        }
+    }
+
+    fn colors(&self, selected: bool) -> Colors {
+        if selected {
+            Colors {
+                fg: rgb(0xffffff),
+                sub: rgba(0xffffffc0),
+            }
+        } else {
+            Colors {
+                fg: rgb(pal().text),
+                sub: rgb(pal().muted),
+            }
+        }
+    }
+
+    /// A row as a workspace's: its colour as a rail on the left, the
+    /// selected one filled, then `lead` and the title, with
+    /// the workspace and age under them and `detail` below. A `busy` one
+    /// has dots running after its title.
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &self,
+        id: ElementId,
+        selected: bool,
+        rail: Option<u32>,
+        lead: AnyElement,
+        title: String,
+        place: String,
+        age: String,
+        flag: Option<AnyElement>,
+        detail: Option<AnyElement>,
+        busy: bool,
+    ) -> Stateful<Div> {
+        let z = self.z;
+        let c = self.colors(selected);
+        let group: SharedString = format!("activity-{id:?}").into();
+        div()
+            .id(id)
+            .group(group.clone())
+            .relative()
+            .mx(px(8.))
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(self.selection))
+            .when(!selected, |d| d.hover(|s| s.bg(rgba(pal().hover))))
+            .when_some(rail.filter(|_| !selected), |d, color| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(2.))
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(rgb(color)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(lead)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .relative()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5 * z))
+                            .line_height(px(20. * z))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.fg)
+                            .child(title)
+                            // A long title fades out into the row rather
+                            // than ending in "…".
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w(px(28. * z))
+                                    .bg(fade(self.row_bg(selected, false)))
+                                    .group_hover(group.clone(), |s| {
+                                        s.bg(fade(self.row_bg(selected, true)))
+                                    }),
+                            ),
+                    )
+                    .when(busy, |d| d.child(working_dots(z, c.sub))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11. * z))
+                    .text_color(c.sub)
+                    .child(div().flex_1().min_w_0().truncate().child(place))
+                    .children(flag)
+                    .child(div().flex_none().child(age)),
+            )
+            .children(detail)
+    }
+}
+
+/// From clear to `bg`, left to right.
+fn fade(bg: Rgba) -> Background {
+    linear_gradient(
+        90.,
+        linear_color_stop(Rgba { a: 0., ..bg }, 0.),
+        linear_color_stop(bg, 1.),
+    )
+}
+
+/// An agent's mark, white on its colour, as Rex shows it.
+fn badge(name: &str, bg: u32, z: f32) -> Div {
+    div()
+        .size(px(16. * z))
+        .flex_none()
+        .rounded(px(4. * z))
+        .bg(rgb(bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(name).size(px(11. * z)).text_color(rgb(0xffffff)))
+}
+
+/// Three dots, a brighter one stepping across them, while it works.
+/// Redrawn with Claude's spinner (`AbroMux::tick_spinner`).
+pub(crate) fn working_dots(z: f32, color: Rgba) -> Div {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let step = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+        / 300;
+    let lit = (step % 3) as usize;
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.5 * z))
+        .children((0..3).map(|i| {
+            div().size(px(4. * z)).rounded_full().bg(Rgba {
+                a: color.a * if i == lit { 1. } else { 0.4 },
+                ..color
+            })
+        }))
+}
+
+/// "now", "5m", … since `at`.
+fn ago(now: SystemTime, at: SystemTime) -> String {
+    abromux_core::text::ago_short(now.duration_since(at).unwrap_or_default().as_secs() as i64)
+}
+
+/// A heading like a sidebar group's and its rows; nothing when there are
+/// none. `dot` marks it as waiting on you; `action` goes on its right.
+fn section(
+    heading: &'static str,
+    dot: bool,
+    action: Option<AnyElement>,
+    rows: Vec<AnyElement>,
+    z: f32,
+) -> Option<AnyElement> {
+    if rows.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .mx(px(8.))
+                    .mt(px(6.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(11. * z))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal().muted))
+                    .child(heading.to_uppercase())
+                    .when(dot, |d| {
+                        d.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(crate::status::WARNING)),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .children(action),
+            )
+            .children(rows)
+            .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::State;
+
+    #[test]
+    fn pill_colors_map_to_states() {
+        use crate::status::*;
+        assert_eq!(State::of_color(WARNING), State::Blocked);
+        assert_eq!(State::of_color(RUNNING), State::Working);
+        assert_eq!(State::of_color(SUCCESS), State::Done);
+        assert_eq!(State::of_color(ERROR), State::Done);
+    }
+}
