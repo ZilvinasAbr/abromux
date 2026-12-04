@@ -3583,32 +3583,31 @@ impl Render for AbroMux {
         };
         let sliding = self.anim.sidebar;
         let sidebar = (self.sidebar || sliding.is_some()).then(|| self.render_sidebar(cx));
-        // Sliding: it keeps its full width (so the terminals beside it
-        // resize once, not every frame) and moves in or out of it.
+        // Sliding: its width grows or shrinks, and the pane area beside it
+        // moves along at the width it has without the sidebar (clipped at
+        // the window's edge), so the terminals resize once, not every frame.
         let sidebar = match (sidebar, sliding) {
             (Some(s), Some((showing, n, m))) => {
                 let w = self.sidebar_width;
+                let shown = move |t: f32| if showing { t } else { 1. - t };
                 Some(
                     div()
                         .flex_none()
                         .h_full()
-                        .w(px(w))
                         .overflow_hidden()
                         .relative()
-                        .bg(rgb(pal().pane_bg))
                         .child(
                             div()
                                 .absolute()
                                 .top_0()
+                                .right_0()
                                 .h_full()
                                 .w(px(w))
-                                .child(s)
-                                .with_animation(
-                                    ("sidebar-slide", n),
-                                    m.animation(),
-                                    move |d, t| d.left(px(-w * if showing { 1. - t } else { t })),
-                                ),
+                                .child(s),
                         )
+                        .with_animation(("sidebar-slide", n), m.animation(), move |d, t| {
+                            d.w(px(w * shown(t)))
+                        })
                         .into_any_element(),
                 )
             }
@@ -3992,11 +3991,14 @@ impl Render for AbroMux {
                     this.resizing_sidebar = false;
                 }),
             )
+            .when(sliding.is_some(), |d| d.overflow_hidden())
             .children(sidebar)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .when(sliding.is_none(), |d| d.flex_1().min_w_0())
+                    .when(sliding.is_some(), |d| {
+                        d.flex_none().w(window.viewport_size().width)
+                    })
                     .h_full()
                     .flex()
                     .flex_col()
