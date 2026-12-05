@@ -291,7 +291,11 @@ pub fn init(dir: std::path::PathBuf, cx: &mut App) {
     // What tabs load goes into the list too.
     cx.observe_global::<cache::Shared>(|cx| store(cx).update(cx, |s, cx| s.take_shared(cx)))
         .detach();
-    // Re-apply limits/polling and re-check host/token only when settings change.
+    // The limits and polling now, and again when settings change (with
+    // another look for the host and token).
+    let gs = settings(cx);
+    cache::set_limits(Some(limits(&gs)));
+    cache::set_poll_factor(gs.polling.factor());
     cx.observe_global::<abromux_plugin::setting::Sections>(|cx| {
         let gs = settings(cx);
         cache::set_limits(Some(limits(&gs)));
@@ -536,7 +540,9 @@ impl Store {
                     .mrs
                     .values()
                     .any(|m| !self.on_screen.contains(&m.key) && m.wants_review());
-                has_work.then_some(Duration::from_secs(5))
+                // Nothing to do: a slow look anyway, in case a change
+                // came without a wake.
+                Some(Duration::from_secs(if has_work { 5 } else { 60 }))
             }
             Lane::Front => {
                 if !polling_on {
@@ -554,13 +560,20 @@ impl Store {
                     soonest = soonest.min(rem);
                 }
                 let ranks = self.recent_ranks();
+                let pinned: HashSet<&MrKey> = self.pinned.values().flatten().collect();
                 for m in self.mrs.values() {
-                    let (_, secs) = self.cadence(m, ranks.get(&m.key).copied(), s);
+                    let (prio, secs) = self.cadence(m, ranks.get(&m.key).copied(), s);
+                    // The ones `front_job` passes over: held back by the
+                    // throttle (the Mine bound above covers them), or
+                    // checked with the lists.
+                    let listed = m.roles.any() || pinned.contains(&m.key);
+                    if !t.allows(prio, now) || (listed && prio >= Prio::Mine) {
+                        continue;
+                    }
                     let every = t.interval(secs);
-                    let rem = self
-                        .checked
-                        .get(&m.key)
-                        .map_or(Duration::ZERO, |c| every.saturating_sub(now.duration_since(*c)));
+                    let rem = self.checked.get(&m.key).map_or(Duration::ZERO, |c| {
+                        every.saturating_sub(now.duration_since(*c))
+                    });
                     soonest = soonest.min(rem);
                 }
                 Some(soonest.max(Duration::from_secs(1)))
@@ -831,6 +844,8 @@ impl Store {
         }
         self.evict(cx);
         self.mark_dirty(cx);
+        // What it found may give the other lane work (a changed MR to load).
+        self.wake();
         cx.notify();
     }
 
@@ -1063,7 +1078,10 @@ impl Store {
 
     /// True when no GitLab tabs are tracked, initial sync ran, and window activity matches.
     pub fn has_no_views(&self, active: bool) -> bool {
-        self.views_once && self.open.is_empty() && self.on_screen.is_empty() && self.app_active == active
+        self.views_once
+            && self.open.is_empty()
+            && self.on_screen.is_empty()
+            && self.app_active == active
     }
 
     /// The merge requests GitLab tabs show (`open`) and which of them are
@@ -1093,6 +1111,8 @@ impl Store {
         let back = active && !self.app_active;
         let new_on_screen = on_screen.iter().any(|k| !self.on_screen.contains(k));
         let closed = self.open.iter().any(|k| !open.contains(k));
+        // Ones no longer on screen may be loaded in the background now.
+        let left_screen = self.on_screen.iter().any(|k| !on_screen.contains(k));
         self.open = open;
         self.on_screen = on_screen;
         self.app_active = active;
@@ -1107,7 +1127,7 @@ impl Store {
             self.shared_seen = 0;
             self.take_shared(cx);
         }
-        if back || new_on_screen || !newly.is_empty() {
+        if back || new_on_screen || closed || !newly.is_empty() || left_screen {
             self.wake();
         }
         if !newly.is_empty() || closed || first {

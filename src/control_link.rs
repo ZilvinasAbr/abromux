@@ -142,7 +142,7 @@ impl Link {
         let mut m = self.model.lock().unwrap();
         for e in events {
             if m.apply(e).is_err() {
-                self.resync.store(true, Ordering::Relaxed);
+                needs_resync(self);
                 return;
             }
         }
@@ -175,6 +175,24 @@ static TX: OnceLock<mpsc::UnboundedSender<Request>> = OnceLock::new();
 static LOCAL: OnceLock<Link> = OnceLock::new();
 static REMOTES: Mutex<Option<HashMap<String, Link>>> = Mutex::new(None);
 
+/// Told when a link needs the app's state again (it came up, or the
+/// server asked): the app pushes it then, rather than on a timer.
+static RESYNC: OnceLock<mpsc::UnboundedSender<()>> = OnceLock::new();
+
+/// When a link needs the app's state again (`needs_resync`). Once, at launch.
+pub fn on_resync() -> mpsc::UnboundedReceiver<()> {
+    let (tx, rx) = mpsc::unbounded();
+    let _ = RESYNC.set(tx);
+    rx
+}
+
+fn needs_resync(link: &Link) {
+    link.resync.store(true, Ordering::Relaxed);
+    if let Some(tx) = RESYNC.get() {
+        let _ = tx.unbounded_send(());
+    }
+}
+
 /// Where requests from servers' control connections go. Once, at launch.
 pub fn init(tx: mpsc::UnboundedSender<Request>) {
     let _ = TX.set(tx);
@@ -194,7 +212,7 @@ pub fn attach_local(control: &Path) -> bool {
             let link = Link::default();
             *link.writer.lock().unwrap() = Some(writer);
             link.up.store(true, Ordering::Relaxed);
-            link.resync.store(true, Ordering::Relaxed);
+            needs_resync(&link);
             let l = link.clone();
             std::thread::spawn(move || run(reader, target, l));
             let _ = LOCAL.set(link);
@@ -238,7 +256,7 @@ pub fn sync_remotes(hosts: &[String]) {
                     Ok((r, w)) => {
                         *link.writer.lock().unwrap() = Some(w);
                         link.up.store(true, Ordering::Relaxed);
-                        link.resync.store(true, Ordering::Relaxed);
+                        needs_resync(&link);
                         reader = Some(r);
                     }
                     Err(_) => {
@@ -408,7 +426,7 @@ fn run(mut reader: BufReader<UnixStream>, target: Target, link: Link) {
                     );
                 }
                 if msg["resync"] == true {
-                    link.resync.store(true, Ordering::Relaxed);
+                    needs_resync(&link);
                 }
                 // A model method the server has the app carry out.
                 if !msg["exec"].is_null() {
@@ -443,7 +461,7 @@ fn run(mut reader: BufReader<UnixStream>, target: Target, link: Link) {
                 reader = r;
                 *link.writer.lock().unwrap() = Some(w);
                 link.up.store(true, Ordering::Relaxed);
-                link.resync.store(true, Ordering::Relaxed);
+                needs_resync(&link);
                 break;
             }
             delay = (delay * 2).min(Duration::from_secs(15));

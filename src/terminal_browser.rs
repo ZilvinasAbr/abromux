@@ -93,7 +93,8 @@ fn state_base() -> PathBuf {
         .unwrap_or_else(|| crate::paths::home().join(".local/state"))
 }
 
-fn instance_dirs() -> Vec<PathBuf> {
+/// The `terminal-browser-*` folders in the state folder.
+fn browser_dirs() -> Vec<PathBuf> {
     let base = state_base();
     let Ok(entries) = std::fs::read_dir(&base) else {
         return vec![];
@@ -105,14 +106,26 @@ fn instance_dirs() -> Vec<PathBuf> {
                 .to_string_lossy()
                 .starts_with("terminal-browser-")
         })
-        .map(|e| e.path().join("instances"))
+        .map(|e| e.path())
         .collect()
 }
 
-/// Directories whose changes could mean a new terminal-browser socket appeared.
+fn instance_dirs() -> Vec<PathBuf> {
+    browser_dirs()
+        .into_iter()
+        .map(|d| d.join("instances"))
+        .collect()
+}
+
+/// Folders whose changes could mean a new terminal-browser socket: the
+/// state folder, each `terminal-browser-*` folder (for its `instances`
+/// appearing) and each `instances` folder.
 pub fn watch_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![state_base()];
-    dirs.extend(instance_dirs());
+    for d in browser_dirs() {
+        dirs.push(d.join("instances"));
+        dirs.push(d);
+    }
     dirs
 }
 
@@ -177,13 +190,35 @@ pub fn attach(term: &Entity<TerminalView>, url: &str, cx: &mut gpui::App) {
 /// socket in `seen` is asked once. For terminal-browser run in a shell
 /// (`terminal-browser open ./report.html`), which [`adopt`] makes a
 /// browser tab while it runs.
-pub fn new_browsers(seen: &mut std::collections::HashSet<PathBuf>) -> Vec<(PathBuf, Page)> {
+///
+/// A socket counts as seen once it answers, or after `ASK_TRIES` tries: a
+/// new one may not be listening yet when its file appears. The bool is
+/// whether some socket is still to be tried again (soon).
+pub fn new_browsers(
+    seen: &mut std::collections::HashMap<PathBuf, u32>,
+) -> (Vec<(PathBuf, Page)>, bool) {
+    const ASK_TRIES: u32 = 10;
     let all = sockets();
-    seen.retain(|s| all.contains(s));
-    all.into_iter()
-        .filter(|s| seen.insert(s.clone()))
-        .filter_map(|s| ask(&s).map(|p| (s, p)))
-        .collect()
+    seen.retain(|s, _| all.contains(s));
+    let mut found = vec![];
+    let mut retry = false;
+    for s in all {
+        let tries = seen.entry(s.clone()).or_default();
+        if *tries >= ASK_TRIES {
+            continue;
+        }
+        match ask(&s) {
+            Some(p) => {
+                *tries = ASK_TRIES;
+                found.push((s, p));
+            }
+            None => {
+                *tries += 1;
+                retry |= *tries < ASK_TRIES;
+            }
+        }
+    }
+    (found, retry)
 }
 
 impl Page {

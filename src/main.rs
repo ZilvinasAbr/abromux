@@ -350,8 +350,8 @@ struct AbroMux {
     /// the last one went.
     proposing: bool,
     proposed_at: Instant,
-    /// Zero-allocation hash of structural/session state last seen in `render`,
-    /// so typing/scrolling never fires `propose_soon`, `persist`, or MR sync.
+    /// Hash of the workspaces' layout, folders and titles last seen in
+    /// `render`, so typing and scrolling don't re-run the MR sync.
     last_model_fp: u64,
     persist_tx: Option<futures::channel::mpsc::UnboundedSender<()>>,
     sync_tx: Option<futures::channel::mpsc::UnboundedSender<()>>,
@@ -554,19 +554,24 @@ impl AbroMux {
         })
         .detach();
         // terminal-browser run in a shell becomes a browser tab while it runs.
-        // Watched via kqueue on macOS (zero wakeups at idle), falling back to
-        // a slow poll on platforms without vnode dir watching.
+        // Its socket folders are watched (kqueue on macOS: no wakeups while
+        // idle), with a scan a minute besides; polled every 5 s where they
+        // can't be watched. A socket that doesn't answer yet is asked again
+        // shortly.
         let (tb_tx, mut tb_rx) = futures::channel::mpsc::unbounded();
         std::thread::Builder::new()
             .name("tb-watch".into())
             .spawn(move || {
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = HashMap::new();
+                let mut retry = false;
                 loop {
                     let dirs = terminal_browser::watch_dirs();
-                    if !abromux_platform::files::wait_dirs_changed(&dirs) {
+                    let wait = Duration::from_millis(if retry { 300 } else { 60_000 });
+                    if !abromux_platform::files::wait_dirs_changed(&dirs, Some(wait)) {
                         std::thread::sleep(Duration::from_secs(5));
                     }
-                    let found = terminal_browser::new_browsers(&mut seen);
+                    let found;
+                    (found, retry) = terminal_browser::new_browsers(&mut seen);
                     if !found.is_empty() && tb_tx.unbounded_send(found).is_err() {
                         return;
                     }
@@ -626,11 +631,21 @@ impl AbroMux {
         })
         .detach();
         // Which projects and branches the workspaces have, for their merge
-        // requests, and which GitLab tabs show which: event-driven when
-        // unsigned-in (zero idle wakeups), plus a 60 s branch re-check while
-        // signed into GitLab.
+        // requests, and which GitLab tabs show which: when the workspaces
+        // change or GitLab sign-in does, and while signed in every 10 s too,
+        // for branches checked out in a terminal.
         let (sync_tx, mut sync_rx) = futures::channel::mpsc::unbounded();
-        this.sync_tx = Some(sync_tx);
+        this.sync_tx = Some(sync_tx.clone());
+        // Signing in (found after launch, or later) starts the re-check.
+        let mut was_signed_in = None;
+        cx.observe(&gitlab::store(cx), move |_, store, cx| {
+            let now = store.read(cx).signed_in;
+            if now != was_signed_in {
+                was_signed_in = now;
+                let _ = sync_tx.unbounded_send(());
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 let signed_in = this.update_in(cx, |this, window, cx| {
@@ -642,7 +657,7 @@ impl AbroMux {
                     break;
                 };
                 if signed_in {
-                    let timer = Timer::after(Duration::from_secs(60));
+                    let timer = Timer::after(Duration::from_secs(10));
                     futures::select! {
                         _ = futures::FutureExt::fuse(timer) => {}
                         ev = sync_rx.next() => {
@@ -778,11 +793,15 @@ impl AbroMux {
         .detach();
     }
 
-    /// Zero-allocation hash of workspace/tab/pane/window state that affects
-    /// server model sync, session persistence, and MR workspace tracking.
+    /// Hash of the workspace/tab/pane state the MR sync looks at (projects,
+    /// branches by folder, GitLab tabs), to run it only when that changed.
     fn model_fingerprint(&self, cx: &App) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
-        fn hash_node(n: &workspace::Node, h: &mut std::collections::hash_map::DefaultHasher, cx: &App) {
+        fn hash_node(
+            n: &workspace::Node,
+            h: &mut std::collections::hash_map::DefaultHasher,
+            cx: &App,
+        ) {
             match n {
                 workspace::Node::Leaf(p) => {
                     0u8.hash(h);
@@ -801,7 +820,9 @@ impl AbroMux {
                                 t.agent.as_ref().map(|a| (&a.kind, a.alive())).hash(h);
                                 t.program
                                     .shown()
-                                    .map(|p| (std::mem::discriminant(&p.record.state), p.record.progress))
+                                    .map(|p| {
+                                        (std::mem::discriminant(&p.record.state), p.record.progress)
+                                    })
                                     .hash(h);
                             }
                             Surface::Browser(b) => {
@@ -903,21 +924,42 @@ impl AbroMux {
         .detach();
     }
 
-    /// Keep the session file current: debounced 5 s after any structural/state
-    /// change (zero wakeups while idle), and everything (scrollback too) when
-    /// the window closes or the app quits.
+    /// Keep the session file and the servers current: within 5 s of a
+    /// render, when a server link needs it again (it came up or asked), and
+    /// every minute besides, for what changes without a render (held
+    /// terminals); everything (scrollback too) when the window closes or the
+    /// app quits.
     fn persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if session::path().is_none() {
             return;
         }
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        // Run once shortly after startup so servers receive the initial state.
+        // Once shortly after startup, so the servers get the first state.
         let _ = tx.unbounded_send(());
-        self.persist_tx = Some(tx);
+        self.persist_tx = Some(tx.clone());
+        let mut resync = control_link::on_resync();
+        cx.spawn(async move |this, cx| {
+            while resync.next().await.is_some() {
+                let _ = tx.unbounded_send(());
+                if this.update(cx, |this, cx| this.propose_soon(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             let mut last = None;
-            while rx.next().await.is_some() {
-                Timer::after(Duration::from_secs(5)).await;
+            loop {
+                let timer = Timer::after(Duration::from_secs(60));
+                futures::select! {
+                    _ = futures::FutureExt::fuse(timer) => {}
+                    ev = rx.next() => {
+                        if ev.is_none() {
+                            break;
+                        }
+                        Timer::after(Duration::from_secs(5)).await;
+                    }
+                }
                 while rx.try_recv().is_ok() {}
                 let Ok((s, state, terms, model)) = this.update(cx, |this, cx| {
                     (
@@ -4076,13 +4118,14 @@ impl Render for AbroMux {
         }
         self.window_bounds = Some(window.window_bounds().get_bounds());
         self.mark_viewed(window, cx);
+        // Both batch a burst of renders; nothing renders while idle.
+        self.propose_soon(cx);
+        if let Some(tx) = &self.persist_tx {
+            let _ = tx.unbounded_send(());
+        }
         let fp = self.model_fingerprint(cx);
         if fp != self.last_model_fp {
             self.last_model_fp = fp;
-            self.propose_soon(cx);
-            if let Some(tx) = &self.persist_tx {
-                let _ = tx.unbounded_send(());
-            }
             if let Some(tx) = &self.sync_tx {
                 let _ = tx.unbounded_send(());
             }
@@ -4132,7 +4175,10 @@ impl Render for AbroMux {
             .anim
             .zoom
             .filter(|z| z.ws == ws.id && multi && ws.panes().any(|p| p.id == z.pane));
-        let main = match (zooming, ws.zoom.and_then(|z| ws.panes().find(|p| p.id == z))) {
+        let main = match (
+            zooming,
+            ws.zoom.and_then(|z| ws.panes().find(|p| p.id == z)),
+        ) {
             (None, Some(p)) => self.render_pane(p, multi, corners, cx),
             _ => self.render_node(&ws.root, multi, corners, cx),
         };

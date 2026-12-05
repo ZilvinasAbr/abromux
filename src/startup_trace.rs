@@ -19,6 +19,9 @@ pub fn begin() {
 /// `what` just finished.
 pub fn mark(what: &str) {
     if let Some(Some(t)) = START.get() {
-        eprintln!("startup {:7.1} ms  {what}", t.elapsed().as_secs_f64() * 1000.);
+        eprintln!(
+            "startup {:7.1} ms  {what}",
+            t.elapsed().as_secs_f64() * 1000.
+        );
     }
 }

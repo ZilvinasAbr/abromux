@@ -76,10 +76,10 @@ impl AbroMux {
     pub(crate) fn sync_mr_views(&self, window: &Window, cx: &mut App) {
         let active = window.is_window_active();
         let st = store(cx).read(cx);
-        let any_plugin = self
-            .workspaces
-            .iter()
-            .any(|ws| ws.panes().any(|p| p.tabs.iter().any(|t| matches!(t, Surface::Plugin(_)))));
+        let any_plugin = self.workspaces.iter().any(|ws| {
+            ws.panes()
+                .any(|p| p.tabs.iter().any(|t| matches!(t, Surface::Plugin(_))))
+        });
         if !any_plugin && st.has_no_views(active) {
             return;
         }

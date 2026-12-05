@@ -32,8 +32,11 @@ fn now_ms() -> u64 {
 /// Note that a terminal produced output. Lock-free on the hot path; safe from
 /// any thread.
 pub fn output() {
-    LAST_MS.store(now_ms(), Ordering::Relaxed);
-    if ACTIVE.load(Ordering::Acquire) {
+    // SeqCst with the ender's ACTIVE store and LAST_MS re-check: either this
+    // sees ACTIVE false (and starts a new activity once the ender is done),
+    // or the ender sees this output and keeps the activity.
+    LAST_MS.store(now_ms(), Ordering::SeqCst);
+    if ACTIVE.load(Ordering::SeqCst) {
         return;
     }
     let mut token = TOKEN.lock().unwrap();
@@ -41,27 +44,29 @@ pub fn output() {
         return;
     }
     *token = begin();
-    ACTIVE.store(true, Ordering::Release);
+    ACTIVE.store(true, Ordering::SeqCst);
     drop(token);
     std::thread::spawn(|| {
+        let quiet = |last: u64| now_ms().saturating_sub(last) >= QUIET.as_millis() as u64;
         loop {
             std::thread::sleep(QUIET);
-            let elapsed_ms = now_ms().saturating_sub(LAST_MS.load(Ordering::Relaxed));
-            if elapsed_ms >= QUIET.as_millis() as u64 {
-                let mut token = TOKEN.lock().unwrap();
-                // Re-check under the lock in case output arrived just now.
-                if now_ms().saturating_sub(LAST_MS.load(Ordering::Relaxed))
-                    >= QUIET.as_millis() as u64
-                {
-                    let t = std::mem::take(&mut *token);
-                    ACTIVE.store(false, Ordering::Release);
-                    drop(token);
-                    if t != 0 {
-                        end(t);
-                    }
-                    return;
-                }
+            if !quiet(LAST_MS.load(Ordering::SeqCst)) {
+                continue;
             }
+            let mut token = TOKEN.lock().unwrap();
+            ACTIVE.store(false, Ordering::SeqCst);
+            // Output that came before `output()` could see ACTIVE false
+            // keeps the activity going.
+            if !quiet(LAST_MS.load(Ordering::SeqCst)) {
+                ACTIVE.store(true, Ordering::SeqCst);
+                continue;
+            }
+            let t = std::mem::take(&mut *token);
+            drop(token);
+            if t != 0 {
+                end(t);
+            }
+            return;
         }
     });
 }
