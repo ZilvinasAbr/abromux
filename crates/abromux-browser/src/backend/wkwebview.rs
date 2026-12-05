@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Size, Style, Window,
 };
-use gpui_component::wry::{self, WebViewExtMacOS, dpi};
+use gpui_component::wry::{self, WebViewExtMacOS};
 use objc::{msg_send, runtime::Object, sel, sel_impl};
 use std::{
     cell::Cell,
@@ -27,15 +27,18 @@ pub struct WkPage {
 /// The page's native view, which [`PageElement`] puts where gpui lays it out.
 struct Native {
     webview: wry::WebView,
+    /// The WKWebView, in a clip view of its own (`browser_native::clip_install`).
+    wk: *mut Object,
     /// On screen ([`PageBackend::set_shown`]); a hidden page isn't moved.
     shown: Cell<bool>,
-    /// Where it was last put, and the window's size then (the origin of a
-    /// view in an unflipped parent counts from the bottom). gpui lays out
-    /// every frame, but WebKit answers every `setFrame:`, an unchanged one
-    /// too, by sending the page's process the view's frame (after asking
-    /// AppKit for its accessibility position, while accessibility is on).
-    /// So only a move or resize is passed on.
-    placed: Cell<Option<(Bounds<gpui::Pixels>, Size<gpui::Pixels>)>>,
+    /// Where it was last put, the part of it shown then, and the window's
+    /// size then (the origin of a view in an unflipped parent counts from
+    /// the bottom). gpui lays out every frame, but WebKit answers every
+    /// `setFrame:`, an unchanged one too, by sending the page's process the
+    /// view's frame (after asking AppKit for its accessibility position,
+    /// while accessibility is on). So only a move or resize is passed on.
+    #[allow(clippy::type_complexity)]
+    placed: Cell<Option<(Bounds<gpui::Pixels>, Bounds<gpui::Pixels>, Size<gpui::Pixels>)>>,
 }
 
 impl Native {
@@ -51,6 +54,7 @@ impl Native {
 impl Drop for Native {
     fn drop(&mut self) {
         self.show(false);
+        browser_native::clip_remove(self.wk);
     }
 }
 
@@ -152,13 +156,16 @@ impl WkPage {
         // NSViews don't clip by default since macOS 14; keep the page from
         // drawing past its frame over the focused pane's border just outside.
         let _: () = unsafe { msg_send![wk, setClipsToBounds: true] };
+        // And keep it to the part of its pane shown, while a split animates.
+        browser_native::clip_install(wk);
         cursor::install();
         if !o.url.is_empty() {
             let _ = raw.load_url(&o.url);
         }
-        let _ = raw.set_bounds(wry::Rect::default());
+        browser_native::place(wk, [0.; 4], [0.; 4]);
         let native = Rc::new(Native {
             webview: raw,
+            wk,
             shown: Cell::new(true),
             placed: Cell::new(None),
         });
@@ -416,19 +423,14 @@ impl Element for PageElement {
         if !native.shown.get() {
             return None;
         }
-        let at = (bounds, window.viewport_size());
+        // Drawn at its laid-out size but clipped (a pane while its split
+        // animates is drawn at its final size): the page is too, rather
+        // than cover what's beside it.
+        let shown = bounds.intersect(&window.content_mask().bounds);
+        let at = (bounds, shown, window.viewport_size());
         if native.placed.get() != Some(at) {
             native.placed.set(Some(at));
-            let _ = native.webview.set_bounds(wry::Rect {
-                size: dpi::Size::Logical(dpi::LogicalSize::new(
-                    f64::from(bounds.size.width),
-                    f64::from(bounds.size.height),
-                )),
-                position: dpi::Position::Logical(dpi::LogicalPosition::new(
-                    f64::from(bounds.origin.x),
-                    f64::from(bounds.origin.y),
-                )),
-            });
+            browser_native::place(native.wk, points(bounds), points(shown));
         }
         Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
     }
@@ -451,6 +453,14 @@ impl Element for PageElement {
             }
         });
     }
+}
+
+/// `b` in whole points (its edges rounded), as wry put pages.
+fn points(b: Bounds<gpui::Pixels>) -> browser_native::Rect {
+    let (l, t) = (f64::from(b.origin.x).round(), f64::from(b.origin.y).round());
+    let r = f64::from(b.origin.x + b.size.width).round();
+    let bt = f64::from(b.origin.y + b.size.height).round();
+    [l, t, (r - l).max(0.), (bt - t).max(0.)]
 }
 
 /// Yields after each left click in the app.

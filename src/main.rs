@@ -2789,6 +2789,36 @@ impl AbroMux {
                 });
             }
         }
+
+        let zoom = (self.ws().id, self.ws().zoom);
+        if let Some(prev) = self.anim.last_zoom.replace(zoom)
+            && prev != zoom
+        {
+            self.anim.zoom = None;
+            let pane = zoom.1.or(prev.1);
+            let animates = prev.0 == zoom.0
+                && self.ws().panes().count() > 1
+                && pane.is_some_and(|id| self.ws().panes().any(|p| p.id == id));
+            if let Some((pane, m)) = pane
+                .zip(motion::current(motion::Kind::Split, cx))
+                .filter(|_| animates)
+            {
+                let n = self.anim.next();
+                self.anim.zoom = Some(ZoomAnim {
+                    ws: zoom.0,
+                    pane,
+                    in_: zoom.1.is_some(),
+                    n,
+                    started: Instant::now(),
+                    motion: m,
+                });
+                self.expire(m.duration, cx, move |a| {
+                    if a.zoom.is_some_and(|z| z.n == n) {
+                        a.zoom = None;
+                    }
+                });
+            }
+        }
     }
 
     /// A split that just opened (one side a new pane) has its divider glide
@@ -2982,10 +3012,12 @@ impl AbroMux {
             // get the mouse.
             || cx.has_active_drag();
         for (wi, ws) in self.workspaces.iter().enumerate() {
+            let zooming = self.anim.zoom.is_some_and(|z| z.ws == ws.id);
             for p in ws.panes() {
                 for (ti, s) in p.tabs.iter().enumerate() {
                     if let Surface::Browser(b) = s {
-                        let shown = wi == self.active && ti == p.active && ws.shows(p.id);
+                        let shown =
+                            wi == self.active && ti == p.active && (ws.shows(p.id) || zooming);
                         b.update(cx, |b, cx| b.set_visibility(shown, covered, cx));
                     }
                 }
@@ -3001,8 +3033,9 @@ impl AbroMux {
     /// would only load the main thread; see `crate::frame_skip`.
     fn sync_terminals(&self, cx: &mut App) {
         for (wi, ws) in self.workspaces.iter().enumerate() {
+            let zooming = self.anim.zoom.is_some_and(|z| z.ws == ws.id);
             let in_panes = ws.panes().flat_map(|p| {
-                let pane_shown = wi == self.active && ws.shows(p.id);
+                let pane_shown = wi == self.active && (ws.shows(p.id) || zooming);
                 p.tabs
                     .iter()
                     .enumerate()
@@ -3277,7 +3310,31 @@ impl AbroMux {
                     let t = m.progress(started.elapsed());
                     (new_a, (from + (*ratio - from) * t).clamp(0.001, 0.999))
                 });
-                let shown = opening.map_or(*ratio, |o| o.1);
+                // Zooming or unzooming a pane: each split on its path glides
+                // between its ratio and the edge, keeping every side drawn at
+                // its final (or disappearing) size and clipped meanwhile.
+                let zooming = opening
+                    .is_none()
+                    .then(|| self.anim.zoom.filter(|z| z.ws == self.ws().id))
+                    .flatten()
+                    .and_then(|z| {
+                        let in_a = contains_pane(&children[0], z.pane);
+                        let in_b = !in_a && contains_pane(&children[1], z.pane);
+                        if !in_a && !in_b {
+                            return None;
+                        }
+                        let edge = if in_a { 1. } else { 0. };
+                        let (from, to) = if z.in_ { (*ratio, edge) } else { (edge, *ratio) };
+                        let t = z.motion.progress(z.started.elapsed());
+                        let shown = (from + (to - from) * t).clamp(0.001, 0.999);
+                        let full_a = if in_a { 1. } else { *ratio };
+                        let full_b = if in_b { 1. } else { 1. - *ratio };
+                        Some((!in_a, shown, full_a, full_b))
+                    });
+                let shown = opening
+                    .map(|o| o.1)
+                    .or_else(|| zooming.map(|z| z.1))
+                    .unwrap_or(*ratio);
                 let along = move |d: Div, f: f32| {
                     if horizontal {
                         d.w(relative(f)).h_full()
@@ -3285,29 +3342,31 @@ impl AbroMux {
                         d.h(relative(f)).w_full()
                     }
                 };
+                let align_end = opening.map(|o| o.0).or_else(|| zooming.map(|z| z.0));
                 let side = |d: Div, i: usize, full: f32, part: f32, cx: &mut Context<Self>| {
                     let corners = if i == 0 { ca } else { cb };
                     let tree = self.render_node(&children[i], multi, corners, cx);
-                    match opening {
-                        Some((new_a, _)) => d
+                    match align_end {
+                        Some(end) => d
                             .flex()
                             .when(!horizontal, |d| d.flex_col())
-                            .when(new_a, |d| d.justify_end())
+                            .when(end, |d| d.justify_end())
                             .child(along(div().flex_none(), full / part).child(tree)),
                         None => d.child(tree),
                     }
                 };
+                let (full_a, full_b) = zooming.map_or((*ratio, 1. - *ratio), |z| (z.2, z.3));
                 let a = side(
                     along(div().flex_none().overflow_hidden(), shown),
                     0,
-                    *ratio,
+                    full_a,
                     shown,
                     cx,
                 );
                 let b = side(
                     div().flex_1().min_w_0().min_h_0().overflow_hidden(),
                     1,
-                    1. - *ratio,
+                    full_b,
                     1. - shown,
                     cx,
                 );
@@ -3731,6 +3790,10 @@ struct Animations {
     opening: HashMap<usize, (bool, usize, Instant, motion::Motion)>,
     /// Nodes whose sibling pane just closed, growing into its space.
     closing: HashMap<Ident, Closing>,
+    /// Active workspace's id and zoomed pane at the last render.
+    last_zoom: Option<(usize, Option<usize>)>,
+    /// Pane zooming to full workspace or unzooming back to its split.
+    zoom: Option<ZoomAnim>,
     /// Each sidebar group's collapsed state at the last render.
     group_folds: Option<HashMap<usize, bool>>,
     /// Groups folding (true) or unfolding, by id.
@@ -3804,6 +3867,26 @@ struct Closing {
     motion: motion::Motion,
 }
 
+/// A pane zooming to fill the workspace (`in_`) or unzooming back.
+#[derive(Clone, Copy)]
+struct ZoomAnim {
+    ws: usize,
+    pane: usize,
+    in_: bool,
+    n: usize,
+    started: Instant,
+    motion: motion::Motion,
+}
+
+fn contains_pane(node: &Node, pane: usize) -> bool {
+    match node {
+        Node::Leaf(p) => p.id == pane,
+        Node::Split { children, .. } => {
+            contains_pane(&children[0], pane) || contains_pane(&children[1], pane)
+        }
+    }
+}
+
 impl Animations {
     fn next(&mut self) -> usize {
         self.n += 1;
@@ -3835,6 +3918,7 @@ impl Render for AbroMux {
             self.tab_drop = None;
             self.ws_drop = None;
         }
+        self.track_animations(cx);
         self.sync_webviews(cx);
         self.sync_terminals(cx);
         self.sync_mr_views(window, cx);
@@ -3850,8 +3934,10 @@ impl Render for AbroMux {
             cx,
         );
         let toasts = Root::render_notification_layer(window, cx);
-        self.track_animations(cx);
-        if !self.anim.opening.is_empty() || !self.anim.closing.is_empty() {
+        if !self.anim.opening.is_empty()
+            || !self.anim.closing.is_empty()
+            || self.anim.zoom.is_some()
+        {
             window.request_animation_frame();
         }
         let ws = self.ws();
@@ -3866,9 +3952,13 @@ impl Render for AbroMux {
             bottom_right: rounded,
             bottom_left: rounded && !self.sidebar,
         };
-        let main = match ws.zoom.and_then(|z| ws.panes().find(|p| p.id == z)) {
-            Some(p) => self.render_pane(p, multi, corners, cx),
-            None => self.render_node(&ws.root, multi, corners, cx),
+        let zooming = self
+            .anim
+            .zoom
+            .filter(|z| z.ws == ws.id && multi && ws.panes().any(|p| p.id == z.pane));
+        let main = match (zooming, ws.zoom.and_then(|z| ws.panes().find(|p| p.id == z))) {
+            (None, Some(p)) => self.render_pane(p, multi, corners, cx),
+            _ => self.render_node(&ws.root, multi, corners, cx),
         };
         let sliding = self.anim.sidebar;
         let sidebar = (self.sidebar || sliding.is_some()).then(|| self.render_sidebar(cx));

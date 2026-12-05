@@ -288,6 +288,76 @@ void abx_hover(void *webview, const char *url) {
     page.hoverBox.hidden = NO;
 }
 
+// ---- where the page goes ---------------------------------------------------
+
+/// The view a page sits in, which shows only the part of it the pane's
+/// layout shows: while a split animates, a pane is drawn at its final size
+/// and clipped, and the page has to be clipped along with it rather than
+/// cover the panes beside it. Flipped, so the page's frame in it counts
+/// from the top as gpui's do. The mouse goes through it to what's below
+/// wherever the page isn't.
+@interface ABXClipView : NSView
+@end
+@implementation ABXClipView
+- (BOOL)isFlipped {
+    return YES;
+}
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *hit = [super hitTest:point];
+    return hit == self ? nil : hit;
+}
+@end
+
+/// Move `webview` (just made, in its parent view) into a clip view in that
+/// parent; `abx_place` puts both.
+void abx_clip_install(void *webview) {
+    WKWebView *wv = (__bridge WKWebView *)webview;
+    NSView *parent = wv.superview;
+    if (!parent || [parent isKindOfClass:ABXClipView.class]) return;
+    ABXClipView *clip = [[ABXClipView alloc] initWithFrame:NSZeroRect];
+    clip.clipsToBounds = YES;
+    [parent addSubview:clip positioned:NSWindowAbove relativeTo:wv];
+    [clip addSubview:wv];
+}
+
+/// Take the clip view away when the page goes (wry then takes the page out
+/// of it).
+void abx_clip_remove(void *webview) {
+    NSView *clip = ((__bridge WKWebView *)webview).superview;
+    if ([clip isKindOfClass:ABXClipView.class]) [clip removeFromSuperview];
+}
+
+/// Put the page at `x, y, w, h` and show only the part of it inside
+/// `vx, vy, vw, vh` (both from the top-left of its window's content, in
+/// points). An empty `vw`/`vh` shows none of it.
+void abx_place(void *webview, double x, double y, double w, double h, double vx, double vy,
+               double vw, double vh) {
+    WKWebView *wv = (__bridge WKWebView *)webview;
+    NSView *clip = wv.superview;
+    if (![clip isKindOfClass:ABXClipView.class]) {
+        // Not clipped: the page itself goes there.
+        clip = nil;
+        vx = x, vy = y, vw = w, vh = h;
+    }
+    NSView *parent = clip ? clip.superview : wv.superview;
+    if (!parent) return;
+    vw = MAX(vw, 0), vh = MAX(vh, 0);
+    CGFloat top = parent.isFlipped ? vy : parent.bounds.size.height - vy - vh;
+    NSRect outer = NSMakeRect(vx, top, vw, vh);
+    if (!clip) {
+        if (!NSEqualRects(wv.frame, outer)) wv.frame = outer;
+        return;
+    }
+    if (!NSEqualRects(clip.frame, outer)) clip.frame = outer;
+    // The page stays at the clip view's origin and the clip view scrolls
+    // to the part shown, so a page clipped differently keeps its frame:
+    // WebKit tells the page's process about every setFrame:.
+    NSPoint shown = NSMakePoint(vx - x, vy - y);
+    if (!NSEqualPoints(clip.bounds.origin, shown)) [clip setBoundsOrigin:shown];
+    NSRect inner = NSMakeRect(0, 0, w, h);
+    if (!NSEqualRects(wv.frame, inner)) wv.frame = inner;
+}
+
 // ---- a bitmap of the page --------------------------------------------------
 
 /// The page as shown, as premultiplied BGRA pixels at the screen's scale.
