@@ -46,6 +46,19 @@ unsafe extern "C" {
     fn abx_download_cancel(url: *const c_char) -> bool;
     fn abx_download_forget(url: *const c_char);
     fn abx_open_url_hook_install(hook: extern "C" fn(*const c_char) -> bool);
+    fn abx_clip_install(webview: *mut c_void);
+    fn abx_clip_remove(webview: *mut c_void);
+    fn abx_place(
+        webview: *mut c_void,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        vx: f64,
+        vy: f64,
+        vw: f64,
+        vh: f64,
+    );
 }
 
 /// A script's JSON result, or why it didn't run.
@@ -150,6 +163,27 @@ pub fn snapshot(wk: *mut Object) -> oneshot::Receiver<Option<Pixels>> {
     let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
     unsafe { abx_snapshot(wk as _, ctx, on_image) };
     rx
+}
+
+/// Put `wk` (just made, in its parent view) in a view that clips it to
+/// the part [`place`] shows.
+pub fn clip_install(wk: *mut Object) {
+    unsafe { abx_clip_install(wk as _) };
+}
+
+/// Take away [`clip_install`]'s view, before the page goes.
+pub fn clip_remove(wk: *mut Object) {
+    unsafe { abx_clip_remove(wk as _) };
+}
+
+/// A rectangle from the top-left of the window's content, in points:
+/// x, y, width, height.
+pub type Rect = [f64; 4];
+
+/// Put the page at `page`, showing only the part of it inside `shown`.
+pub fn place(wk: *mut Object, page: Rect, shown: Rect) {
+    let ([x, y, w, h], [vx, vy, vw, vh]) = (page, shown);
+    unsafe { abx_place(wk as _, x, y, w, h, vx, vy, vw, vh) };
 }
 
 /// Hook wry's navigation delegate for download progress and
