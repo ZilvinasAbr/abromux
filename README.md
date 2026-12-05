@@ -60,7 +60,7 @@ Each one shows its git branch, folder, what its agent is doing, the latest notif
 <td width="50%" valign="top">
 
 ### 🤖 Knows your agents
-Claude Code, Codex, Gemini CLI, Droid, Cursor, OpenCode and Pi show **Running** or **Needs input** in the sidebar, notify you when they ask or finish, and resume after a restart.
+Claude Code, Codex, Gemini CLI, Antigravity CLI, Droid, Cursor, OpenCode and Pi show **Running** or **Needs input** in the sidebar, notify you when they ask or finish, and resume after a restart.
 
 </td>
 </tr>

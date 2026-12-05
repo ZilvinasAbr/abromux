@@ -1,8 +1,9 @@
 //! Coding agents running in a terminal, so session restore can resume them.
 //!
 //! `abromux hooks install` hooks into each agent it finds set up (see
-//! `Kind::ALL`): JSON hook settings for Claude Code, Codex, Gemini CLI, Droid
-//! and Cursor, and a small plugin file for OpenCode and Pi. Each hook runs
+//! `Kind::ALL`): JSON hook settings for Claude Code, Codex, Gemini CLI,
+//! Antigravity CLI (`agy`), Droid and Cursor, and a small plugin file for
+//! OpenCode and Pi. Each hook runs
 //! `abromux hooks <kind>-event` with the agent's payload on stdin, which
 //! turns it into Claude Code's shape (`normalize`) and forwards it to the app
 //! as `agent.report` for the terminal it runs in (`$ABROMUX_SURFACE_ID`).
@@ -14,9 +15,10 @@
 //! sidebar ("Running", "Needs input") and notifies when the agent asks for
 //! something or finishes a turn (with the start of its last reply).
 //!
-//! Codex has no SessionEnd hook, so its hooks also pass the Codex process id
-//! (`$PPID` of the hook's shell), and the OpenCode and Pi plugins pass their
-//! own: an agent whose process is gone isn't saved. Newer Codex runs hooks in
+//! Codex and Antigravity have no SessionEnd hook, so their hooks also pass
+//! the agent process id (`$PPID` of the hook's shell), and the OpenCode and Pi
+//! plugins pass their own: an agent whose process is gone isn't saved. Newer
+//! Codex runs hooks in
 //! a shared background server instead, with the environment of whichever
 //! terminal started it; the zsh integration runs `codex` with `--no-daemon`
 //! so they run here (`src/shell/zsh/abromux.zsh`).
@@ -52,6 +54,7 @@ pub enum Kind {
     Claude,
     Codex,
     Gemini,
+    Agy,
     Droid,
     Cursor,
     OpenCode,
@@ -67,15 +70,19 @@ enum Setup {
     Groups,
     /// Cursor's `{"version": 1, "hooks": {event: [{command}]}}`.
     Flat,
+    /// Antigravity's `{"<name>": {Event: [...]}}`, where tool events are
+    /// grouped with `matcher` and `hooks` and other events are flat lists.
+    Named,
     /// A JavaScript file the agent loads at startup.
     Plugin,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Claude,
         Kind::Codex,
         Kind::Gemini,
+        Kind::Agy,
         Kind::Droid,
         Kind::Cursor,
         Kind::OpenCode,
@@ -91,6 +98,7 @@ impl Kind {
     pub fn from_app(app: &str) -> Option<Self> {
         match app {
             "claude-code" => Some(Kind::Claude),
+            "antigravity" | "antigravity-cli" => Some(Kind::Agy),
             _ => Kind::parse(app),
         }
     }
@@ -100,6 +108,7 @@ impl Kind {
             Kind::Claude => "claude",
             Kind::Codex => "codex",
             Kind::Gemini => "gemini",
+            Kind::Agy => "agy",
             Kind::Droid => "droid",
             Kind::Cursor => "cursor",
             Kind::OpenCode => "opencode",
@@ -113,6 +122,7 @@ impl Kind {
             Kind::Claude => "Claude",
             Kind::Codex => "Codex",
             Kind::Gemini => "Gemini",
+            Kind::Agy => "Agy",
             Kind::Droid => "Droid",
             Kind::Cursor => "Cursor",
             Kind::OpenCode => "OpenCode",
@@ -125,6 +135,7 @@ impl Kind {
         match self {
             Kind::Claude => "Claude Code",
             Kind::Gemini => "Gemini CLI",
+            Kind::Agy => "Antigravity",
             k => k.label(),
         }
     }
@@ -132,6 +143,7 @@ impl Kind {
     fn setup(self) -> Setup {
         match self {
             Kind::Cursor => Setup::Flat,
+            Kind::Agy => Setup::Named,
             Kind::OpenCode | Kind::Pi => Setup::Plugin,
             _ => Setup::Groups,
         }
@@ -166,6 +178,7 @@ impl Kind {
                 "AfterAgent",
                 "SessionEnd",
             ],
+            Kind::Agy => &["SessionStart", "PreInvocation", "PostToolUse", "Stop"],
             // Its permission hooks must answer allow or deny, so none here.
             Kind::Cursor => &[
                 "sessionStart",
@@ -195,6 +208,11 @@ impl Kind {
             }
             Kind::Codex => env("CODEX_HOME").unwrap_or(home.join(".codex")),
             Kind::Gemini => env("GEMINI_CLI_HOME").unwrap_or(home).join(".gemini"),
+            Kind::Agy => {
+                let cli = home.join(".gemini/antigravity-cli");
+                let cfg = home.join(".gemini/config");
+                return Ok((cli.is_dir() || cfg.is_dir()).then_some(cfg));
+            }
             Kind::Droid => home.join(".factory"),
             Kind::Cursor => home.join(".cursor"),
             Kind::OpenCode => env("OPENCODE_CONFIG_DIR")
@@ -209,7 +227,7 @@ impl Kind {
     fn settings_path(self, dir: &Path) -> (PathBuf, bool) {
         match self {
             Kind::Claude | Kind::Gemini => (dir.join("settings.json"), false),
-            Kind::Codex | Kind::Cursor => (dir.join("hooks.json"), false),
+            Kind::Codex | Kind::Agy | Kind::Cursor => (dir.join("hooks.json"), false),
             // Droid reads settings.json's hooks only without a hooks.json, so
             // creating one would hide hooks already there.
             Kind::Droid => match dir.join("hooks.json") {
@@ -221,15 +239,15 @@ impl Kind {
         }
     }
 
-    /// The hook's shell command. Codex and Gemini read a hook's stdout as
-    /// JSON, so theirs always prints `{}` (and decides nothing); Claude and
-    /// Droid show what it prints.
+    /// The hook's shell command. Codex, Gemini and Antigravity read a hook's
+    /// stdout as JSON, so theirs always prints `{}` (and decides nothing);
+    /// Claude and Droid show what it prints.
     fn command(self, exe: &str) -> String {
         let exe = quote(exe);
         let sub = self.subcommand();
         let guard = format!("[ -n \"$ABROMUX_SURFACE_ID\" ] && [ -x {exe} ]");
         match self {
-            Kind::Codex => format!(
+            Kind::Codex | Kind::Agy => format!(
                 "{guard} && ABROMUX_AGENT_PID=$PPID {exe} hooks {sub} >/dev/null 2>&1; echo '{{}}'"
             ),
             Kind::Gemini => format!("{guard} && {exe} hooks {sub} >/dev/null 2>&1; echo '{{}}'"),
@@ -262,6 +280,7 @@ impl Kind {
             Kind::Claude => ("claude", "--resume"),
             Kind::Codex => ("codex", "resume"),
             Kind::Gemini => ("gemini", "--resume"),
+            Kind::Agy => ("agy", "--resume"),
             Kind::Droid => ("droid", "--resume"),
             Kind::Cursor => ("cursor-agent", "--resume"),
             Kind::OpenCode => ("opencode", "--session"),
@@ -521,8 +540,23 @@ pub fn hook_event(kind: Kind, socket: impl FnOnce() -> PathBuf) -> i32 {
 /// `session_id`, `cwd`, `message` and `last_assistant_message`. None for an
 /// event that means nothing here.
 fn normalize(kind: Kind, payload: &Value) -> Option<Value> {
+    if kind == Kind::Agy {
+        // Subagent sessions have a different conversationId than rootConversationId;
+        // their events mustn't take over the terminal.
+        let conv = payload["conversationId"].as_str();
+        if let Some(root) = payload["rootConversationId"]
+            .as_str()
+            .filter(|r| !r.is_empty())
+            && conv != Some(root)
+        {
+            return None;
+        }
+    }
     let mut p = payload.clone();
-    let event = payload["hook_event_name"].as_str().unwrap_or_default();
+    let event = payload["hook_event_name"]
+        .as_str()
+        .or_else(|| payload["hookEventName"].as_str())
+        .unwrap_or_default();
     let renamed = match (kind, event) {
         (Kind::Gemini, "BeforeAgent") | (Kind::Cursor, "beforeSubmitPrompt") => "UserPromptSubmit",
         (Kind::Gemini, "AfterTool") | (Kind::Cursor, "postToolUse") => "PostToolUse",
@@ -530,6 +564,35 @@ fn normalize(kind: Kind, payload: &Value) -> Option<Value> {
             p["last_assistant_message"] = payload["prompt_response"].clone();
             "Stop"
         }
+        (Kind::Agy, "SessionStart") => "SessionStart",
+        (Kind::Agy, "PreInvocation") => {
+            if payload["invocationNum"].as_u64().unwrap_or(0) == 0 {
+                p["prompt"] = payload["lastUserInput"].clone();
+            }
+            "UserPromptSubmit"
+        }
+        (Kind::Agy, "PostToolUse") => {
+            if let Some(tc) = payload.get("toolCall") {
+                p["tool_name"] = tc["name"].clone();
+                p["tool_input"] = tc["args"].clone();
+            }
+            "PostToolUse"
+        }
+        (Kind::Agy, "Stop") => {
+            match payload["terminationReason"].as_str() {
+                Some("USER_CANCELED") => p["last_assistant_message"] = json!("Stopped"),
+                Some("ERROR") => {
+                    let msg = payload["error"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Stopped with an error");
+                    p["last_assistant_message"] = json!(msg);
+                }
+                _ => {}
+            }
+            "Stop"
+        }
+        (Kind::Agy, _) => return None,
         (Kind::Cursor, "sessionStart") => "SessionStart",
         (Kind::Cursor, "sessionEnd") => "SessionEnd",
         (Kind::Cursor, "stop") => {
@@ -544,6 +607,13 @@ fn normalize(kind: Kind, payload: &Value) -> Option<Value> {
         (_, e) => e,
     };
     p["hook_event_name"] = json!(renamed);
+    if kind == Kind::Agy {
+        p["session_id"] = payload["conversationId"].clone();
+        if p["cwd"].is_null() {
+            p["cwd"] = payload["workspacePaths"][0].clone();
+        }
+        p["transcript_path"] = payload["transcriptPath"].clone();
+    }
     if kind == Kind::Cursor {
         // The chat id, which `--resume` takes; sessionStart has it too.
         p["session_id"] = payload["conversation_id"].clone();
@@ -665,22 +735,27 @@ fn doing(payload: &Value) -> Option<String> {
         s("file_path")
             .or(s("path"))
             .or(s("notebook_path"))
+            .or(s("Path"))
+            .or(s("AbsolutePath"))
             .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
     };
-    let text = if let Some(d) = s("description") {
+    let text = if let Some(d) = s("description").or(s("toolSummary")) {
         d.to_string()
     } else {
         match tool {
-            "Bash" | "shell" | "exec_command" | "local_shell" => {
-                format!("Ran {}", s("command").or(s("cmd"))?)
+            "Bash" | "shell" | "exec_command" | "local_shell" | "run_command" => {
+                format!("Ran {}", s("command").or(s("cmd")).or(s("CommandLine"))?)
             }
-            "Read" => format!("Read {}", file()?),
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "apply_patch" => match file() {
+            "Read" | "read_file" | "view_file" => format!("Read {}", file()?),
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "apply_patch" | "edit_file"
+            | "write_file" | "write_to_file" | "replace_file_content" => match file() {
                 Some(f) => format!("Edited {f}"),
                 None => "Edited files".into(),
             },
-            "Grep" | "Glob" => format!("Searched for {}", s("pattern")?),
-            "WebSearch" => format!("Searched the web for {}", s("query")?),
+            "Grep" | "Glob" | "grep_search" | "find_by_name" => {
+                format!("Searched for {}", s("pattern").or(s("Pattern")).or(s("Query"))?)
+            }
+            "WebSearch" | "search_web" => format!("Searched the web for {}", s("query")?),
             "WebFetch" => format!("Read {}", s("url")?),
             t => format!("Used {t}"),
         }
@@ -711,7 +786,11 @@ fn summary(jsonl: &str) -> Option<String> {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find_map(|v| {
             let msg = &v["message"];
-            if v["type"] != "assistant" && msg["role"] != "assistant" && v["role"] != "assistant" {
+            if v["type"] != "assistant"
+                && v["type"] != "PLANNER_RESPONSE"
+                && msg["role"] != "assistant"
+                && v["role"] != "assistant"
+            {
                 return None;
             }
             let content = msg.get("content").unwrap_or(&v["content"]);
@@ -877,11 +956,8 @@ fn events_mut(settings: &mut Map<String, Value>, top: bool) -> Option<&mut Map<S
     }
 }
 
-/// Drop our hooks from `settings`, and any event list left empty.
-fn strip(settings: &mut Map<String, Value>, top: bool) {
-    let Some(hooks) = events_mut(settings, top) else {
-        return;
-    };
+/// Drop our hooks from an event map, and any event list left empty.
+fn strip_events(hooks: &mut Map<String, Value>) {
     for list in hooks.values_mut() {
         let Value::Array(list) = list else {
             continue;
@@ -891,11 +967,28 @@ fn strip(settings: &mut Map<String, Value>, top: bool) {
                 inner.retain(|h| !is_ours(h));
                 !inner.is_empty()
             }
-            // Cursor's lists hold the hooks themselves.
+            // Cursor's and Antigravity's flat lists hold the hooks themselves.
             _ => !is_ours(g),
         });
     }
     hooks.retain(|_, g| g.as_array().is_none_or(|a| !a.is_empty()));
+}
+
+/// Drop our hooks from `settings`, and any event list left empty.
+fn strip(settings: &mut Map<String, Value>, kind: Kind, top: bool) {
+    if kind.setup() == Setup::Named {
+        for entry in settings.values_mut() {
+            if let Value::Object(events) = entry {
+                strip_events(events);
+            }
+        }
+        settings.retain(|_, v| v.as_object().is_none_or(|o| !o.is_empty()));
+        return;
+    }
+    let Some(hooks) = events_mut(settings, top) else {
+        return;
+    };
+    strip_events(hooks);
     if !top && hooks.is_empty() {
         settings.remove("hooks");
     }
@@ -905,6 +998,25 @@ fn strip(settings: &mut Map<String, Value>, top: bool) {
 /// hooks already there keep theirs.
 fn add(settings: &mut Map<String, Value>, kind: Kind, exe: &str, top: bool) -> anyhow::Result<()> {
     let hook = kind.hook(exe);
+    if kind.setup() == Setup::Named {
+        let hooks = match settings.entry("abromux").or_insert_with(|| json!({})) {
+            Value::Object(hooks) => hooks,
+            _ => bail!("\"abromux\" in the {} settings isn't an object", kind.title()),
+        };
+        for event in kind.events() {
+            let Value::Array(list) = hooks.entry(*event).or_insert_with(|| json!([])) else {
+                bail!(
+                    "abromux.{event} in the {} settings isn't a list",
+                    kind.title()
+                )
+            };
+            list.push(match *event {
+                "PreToolUse" | "PostToolUse" => json!({ "matcher": "*", "hooks": [hook] }),
+                _ => hook.clone(),
+            });
+        }
+        return Ok(());
+    }
     if kind.setup() == Setup::Flat {
         settings.entry("version").or_insert(json!(1));
     }
@@ -985,7 +1097,7 @@ fn edit(kind: Kind, path: &Path, top: bool, install: bool, exe: &str) -> anyhow:
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(e) => return Err(e).with_context(|| format!("can't read {}", path.display())),
     };
-    strip(&mut settings, top);
+    strip(&mut settings, kind, top);
     if install {
         add(&mut settings, kind, exe, top)?;
     }
@@ -1258,6 +1370,80 @@ mod tests {
             )
             .is_none()
         );
+        // Antigravity CLI (`agy`): camelCase payloads, subagent filtering, tool calls.
+        let a = r(
+            Kind::Agy,
+            json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "c1-a2",
+                "rootConversationId": "c1-a2",
+                "cwd": "/p",
+                "invocationNum": 0,
+                "lastUserInput": "fix bug"
+            }),
+        );
+        assert_eq!(
+            (
+                a["event"].as_str(),
+                a["session_id"].as_str(),
+                a["cwd"].as_str(),
+                a["prompt"].as_str()
+            ),
+            (Some("UserPromptSubmit"), Some("c1-a2"), Some("/p"), Some("fix bug"))
+        );
+        // Subsequent model calls in the same turn don't re-send the prompt for naming.
+        let a_next = r(
+            Kind::Agy,
+            json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "c1-a2",
+                "rootConversationId": "c1-a2",
+                "invocationNum": 1,
+                "lastUserInput": "fix bug"
+            }),
+        );
+        assert_eq!(a_next["event"], "UserPromptSubmit");
+        assert!(a_next["prompt"].is_null());
+        // Subagent events (different conversationId vs rootConversationId) are ignored.
+        assert!(
+            report(
+                Kind::Agy,
+                &json!({
+                    "hookEventName": "Stop",
+                    "conversationId": "sub-1",
+                    "rootConversationId": "c1-a2",
+                    "terminationReason": "NO_TOOL_CALL"
+                }),
+                "s",
+                None
+            )
+            .is_none()
+        );
+        let a_tool = r(
+            Kind::Agy,
+            json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "c1-a2",
+                "workspacePaths": ["/w"],
+                "toolCall": { "name": "run_command", "args": { "CommandLine": "cargo test", "toolSummary": "Run tests" } }
+            }),
+        );
+        assert_eq!(
+            (a_tool["event"].as_str(), a_tool["cwd"].as_str(), a_tool["doing"].as_str()),
+            (Some("PostToolUse"), Some("/w"), Some("Run tests"))
+        );
+        let a_stop = r(
+            Kind::Agy,
+            json!({
+                "hookEventName": "Stop",
+                "conversationId": "c1-a2",
+                "terminationReason": "USER_CANCELED"
+            }),
+        );
+        assert_eq!(
+            (a_stop["event"].as_str(), a_stop["summary"].as_str()),
+            (Some("Stop"), Some("Stopped"))
+        );
         // The plugins send Claude's names and their own pid.
         let o = r(
             Kind::OpenCode,
@@ -1338,6 +1524,15 @@ mod tests {
             ..c
         };
         assert_eq!(o.resume_command("/p").unwrap(), "opencode --session ses_9");
+        let agy = Agent {
+            kind: "agy".into(),
+            session_id: "1e1b7d02-c3b4".into(),
+            ..o
+        };
+        assert_eq!(
+            agy.resume_command("/p").unwrap(),
+            "agy --resume 1e1b7d02-c3b4"
+        );
     }
 
     #[test]
@@ -1362,6 +1557,16 @@ mod tests {
         // Droid's transcripts.
         let droid = json!({ "type": "message", "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] } }).to_string();
         assert_eq!(summary(&droid).as_deref(), Some("ok"));
+        // Antigravity's transcripts.
+        let agy = [
+            json!({ "type": "PLANNER_RESPONSE", "content": "Done!" }),
+            json!({ "type": "PLANNER_RESPONSE", "tool_calls": [{ "name": "run_command" }] }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert_eq!(summary(&agy).as_deref(), Some("Done!"));
     }
 
     #[test]
@@ -1371,7 +1576,7 @@ mod tests {
             serde_json::from_value(json!({ "model": "opus", "hooks": { "Stop": [theirs] } }))
                 .unwrap();
         for _ in 0..2 {
-            strip(&mut s, false);
+            strip(&mut s, Kind::Claude, false);
             add(
                 &mut s,
                 Kind::Claude,
@@ -1382,7 +1587,7 @@ mod tests {
         }
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(s["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
-        strip(&mut s, false);
+        strip(&mut s, Kind::Claude, false);
         assert_eq!(
             Value::Object(s),
             json!({ "model": "opus", "hooks": { "Stop": [theirs] } })
@@ -1408,7 +1613,7 @@ mod tests {
         assert!(
             s["hooks"].get("PermissionRequest").is_some() && s["hooks"].get("SessionEnd").is_none()
         );
-        strip(&mut s, false);
+        strip(&mut s, Kind::Codex, false);
         assert_eq!(
             Value::Object(s),
             json!({ "hooks": { "PostToolUse": [theirs] } })
@@ -1428,7 +1633,7 @@ mod tests {
                 .unwrap()
                 .contains("hooks cursor-event")
         );
-        strip(&mut s, false);
+        strip(&mut s, Kind::Cursor, false);
         assert_eq!(
             Value::Object(s),
             json!({ "version": 1, "hooks": { "stop": [theirs] } })
@@ -1442,12 +1647,36 @@ mod tests {
                 .unwrap()
                 .contains("hooks droid-event")
         );
-        strip(&mut d, true);
+        strip(&mut d, Kind::Droid, true);
         assert!(d.is_empty());
         // Gemini counts milliseconds.
         let mut g = Map::new();
         add(&mut g, Kind::Gemini, "/x/abromux", false).unwrap();
         assert_eq!(g["hooks"]["AfterAgent"][0]["hooks"][0]["timeout"], 5000);
+        // Antigravity's hooks.json: named top-level hooks, PostToolUse grouped with matcher.
+        let orca = json!({ "Stop": [{ "type": "command", "command": "orca.sh" }] });
+        let mut a: Map<String, Value> =
+            serde_json::from_value(json!({ "orca-status": orca })).unwrap();
+        for _ in 0..2 {
+            strip(&mut a, Kind::Agy, false);
+            add(&mut a, Kind::Agy, "/x/abromux", false).unwrap();
+        }
+        assert_eq!(a["abromux"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(
+            a["abromux"]["Stop"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("ABROMUX_AGENT_PID=$PPID '/x/abromux' hooks agy-event")
+        );
+        assert_eq!(a["abromux"]["PostToolUse"][0]["matcher"], "*");
+        assert!(
+            a["abromux"]["PostToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("hooks agy-event")
+        );
+        strip(&mut a, Kind::Agy, false);
+        assert_eq!(Value::Object(a), json!({ "orca-status": orca }));
     }
 
     #[test]
