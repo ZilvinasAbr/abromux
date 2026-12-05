@@ -324,9 +324,9 @@ button, .tab, .ws, .group-head { -webkit-user-select: none; user-select: none; -
 /* ---- terminal ------------------------------------------------------------ */
 
 #term-view { display: flex; flex-direction: column; background: var(--pane); }
-#term-wrap { position: relative; flex: 1; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; background: #101114; padding: 4px 3px; }
+#term-wrap { position: relative; flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; background: #101114; padding: 4px 3px; }
 #term { min-width: max-content; }
-#term .xterm-viewport { overscroll-behavior: contain; }
+#term .xterm-viewport { overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 #term-note { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: var(--muted); font-size: 15px; background: inherit; }
 .zoom { position: absolute; right: 10px; bottom: 10px; display: flex; border-radius: 16px; background: rgba(40, 40, 38, 0.75); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); overflow: hidden; z-index: 3; opacity: 0.8; }
 .zoom button { width: 38px; height: 32px; color: #eee; font-weight: 600; }

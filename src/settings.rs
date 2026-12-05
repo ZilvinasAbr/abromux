@@ -219,6 +219,8 @@ pub struct BrowserSettings {
     /// Engines for some sites, the first that matches a page's host winning
     /// over `engine` ([`engine_for`]).
     pub rules: Vec<BrowserRule>,
+    /// Vimium-style keyboard navigation and link hints (`f`) in the built-in browser.
+    pub vimium: bool,
 }
 
 /// `{ "match": "*.atlassian.net", "engine": "terminalBrowser" }`: pages on
@@ -2068,6 +2070,9 @@ pub(crate) mod tests {
         assert!(!Settings::default().browser.terminal_browser_panes);
         let s = parse(r#"{"browser": {"terminalBrowserPanes": true}}"#).unwrap();
         assert!(s.browser.terminal_browser_panes);
+        assert!(!Settings::default().browser.vimium);
+        let s = parse(r#"{"browser": {"vimium": true}}"#).unwrap();
+        assert!(s.browser.vimium);
         let e = parse(r#"{"browser": {"engine": "chrome"}}"#)
             .unwrap_err()
             .to_string();

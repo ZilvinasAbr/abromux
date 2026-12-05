@@ -9,6 +9,7 @@ use crate::{
     downloads::{self, Downloads},
     find_bar::{FindBar, Step},
     markdown,
+    settings::Settings,
     theme::*,
 };
 pub use abromux_browser::backend::watch_clicks;
@@ -89,6 +90,14 @@ pub enum BrowserEvent {
     },
     /// A Claude tab's state or something to notify about.
     Chat(claude_chat::Notice),
+    /// Open a new browser tab beside this one, optionally focusing its address bar.
+    NewTab {
+        focus_address: bool,
+    },
+    /// Close this browser tab.
+    CloseTab,
+    /// Cycle to the next (`1`) or previous (`-1`) tab in the pane.
+    CycleTab(isize),
 }
 
 enum WebMsg {
@@ -124,11 +133,46 @@ enum WebMsg {
     },
     /// A Markdown tab's `mailto:` link: the system's.
     External(String),
+    /// A Vimium command from the page script (`browser_vimium.js`).
+    Vimium(VimiumAction),
 }
 
-/// A `{openTab, focus}` message from the links script: ⌘-click or
-/// middle-click on a web link.
-fn open_tab_request(body: &str) -> Option<WebMsg> {
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+enum VimiumAction {
+    Back,
+    Forward,
+    Reload,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    DuplicateTab,
+    FocusAddress,
+    NewTabFocusAddress,
+    Find,
+    FindNext,
+    FindPrev,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Copy {
+        text: String,
+    },
+    OpenClipboard {
+        #[serde(default, rename = "newTab")]
+        new_tab: bool,
+    },
+}
+
+/// A `{openTab, focus}` or `{vimium: ...}` message from the page scripts.
+fn ipc_request(body: &str) -> Option<WebMsg> {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(vim) = v.get("vimium")
+        && let Ok(action) = serde_json::from_value::<VimiumAction>(vim.clone())
+    {
+        return Some(WebMsg::Vimium(action));
+    }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Msg {
@@ -186,6 +230,8 @@ enum Cover {
 
 /// Page script for ⌘-click / middle-click on links.
 const LINKS_SCRIPT: &str = include_str!("browser_links.js");
+/// Vimium keyboard navigation & link hints script.
+const VIMIUM_SCRIPT: &str = include_str!("browser_vimium.js");
 /// The page script in every frame (`PageOptions::frame_script`).
 const PAGE_SCRIPT: &str = include_str!("browser_page.js");
 /// The page side of the passkey bridge (`PageOptions::webauthn_script`).
@@ -301,12 +347,18 @@ impl BrowserView {
             (None, None)
         };
         let is_chat = chat_at.is_some();
+        let vimium = !is_chat && cx.try_global::<Settings>().is_some_and(|s| s.browser.vimium);
+        let init_scripts = if vimium {
+            vec![LINKS_SCRIPT, VIMIUM_SCRIPT]
+        } else {
+            vec![LINKS_SCRIPT]
+        };
         let (page_tx, mut page_rx) = mpsc::unbounded::<PageEvent>();
         let page: Rc<dyn PageBackend> = backend::new_page(
             PageOptions {
                 url: url.to_string(),
                 blank_bg: pal().pane_bg,
-                init_scripts: vec![LINKS_SCRIPT],
+                init_scripts,
                 frame_script: PAGE_SCRIPT,
                 webauthn_script: WEBAUTHN_SCRIPT,
                 protocol,
@@ -333,7 +385,7 @@ impl BrowserView {
                     PageEvent::Ipc(body) if is_chat => WebMsg::ChatIpc(body),
                     PageEvent::FilesDropped(paths) => WebMsg::ChatDrop(paths),
                     PageEvent::NewTab(url) => WebMsg::OpenTab { url, focus: true },
-                    PageEvent::Ipc(body) => match open_tab_request(&body) {
+                    PageEvent::Ipc(body) => match ipc_request(&body) {
                         Some(msg) => msg,
                         None => continue,
                     },
@@ -480,6 +532,10 @@ impl BrowserView {
                         }
                         WebMsg::External(url) => {
                             cx.open_url(&url);
+                            return;
+                        }
+                        WebMsg::Vimium(action) => {
+                            this.handle_vimium(action, window, cx);
                             return;
                         }
                     }
@@ -760,6 +816,68 @@ impl BrowserView {
         }
     }
 
+    fn handle_vimium(
+        &mut self,
+        action: VimiumAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            VimiumAction::Back => self.nav(Nav::Back, cx),
+            VimiumAction::Forward => self.nav(Nav::Forward, cx),
+            VimiumAction::Reload => self.nav(Nav::Reload, cx),
+            VimiumAction::NewTab => cx.emit(BrowserEvent::NewTab {
+                focus_address: false,
+            }),
+            VimiumAction::NewTabFocusAddress => cx.emit(BrowserEvent::NewTab {
+                focus_address: true,
+            }),
+            VimiumAction::CloseTab => cx.emit(BrowserEvent::CloseTab),
+            VimiumAction::NextTab => cx.emit(BrowserEvent::CycleTab(1)),
+            VimiumAction::PrevTab => cx.emit(BrowserEvent::CycleTab(-1)),
+            VimiumAction::DuplicateTab => {
+                if !self.url.is_empty() && !self.markdown && self.chat.is_none() {
+                    cx.emit(BrowserEvent::OpenTab {
+                        url: self.url.clone(),
+                        focus: true,
+                    });
+                }
+            }
+            VimiumAction::FocusAddress => {
+                if !self.markdown && self.chat.is_none() {
+                    self.page.unfocus(cx);
+                    let address = self.address.clone();
+                    address.update(cx, |a, cx| a.focus(window, cx));
+                }
+            }
+            VimiumAction::Find => self.open_find(window, cx),
+            VimiumAction::FindNext => self.find_step(Step::Down, cx),
+            VimiumAction::FindPrev => self.find_step(Step::Up, cx),
+            VimiumAction::ZoomIn => self.set_zoom(zoom_step(self.zoom, true), cx),
+            VimiumAction::ZoomOut => self.set_zoom(zoom_step(self.zoom, false), cx),
+            VimiumAction::ZoomReset => self.set_zoom(1.0, cx),
+            VimiumAction::Copy { text } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            VimiumAction::OpenClipboard { new_tab } => {
+                let Some(text) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                else {
+                    return;
+                };
+                let url = normalize_url(&text);
+                if new_tab {
+                    cx.emit(BrowserEvent::OpenTab { url, focus: true });
+                } else {
+                    self.navigate(&url, cx);
+                }
+            }
+        }
+    }
+
     pub fn navigate(&mut self, url: &str, cx: &mut Context<Self>) {
         self.url = url.into();
         self.page.load_url(url, cx);
@@ -948,7 +1066,7 @@ impl BrowserView {
     }
 
     /// Esc in the address bar closes the suggestions, or else puts back
-    /// the page's URL.
+    /// the page's URL and returns focus to the page.
     fn dismiss_suggestions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.suggestions.is_empty() {
             self.set_suggestions(vec![], cx);
@@ -956,6 +1074,7 @@ impl BrowserView {
             let url = self.url.clone();
             self.address
                 .update(cx, |a, cx| a.set_value(url, window, cx));
+            self.focus_page(window, cx);
         }
     }
 
@@ -1847,7 +1966,7 @@ pub fn normalize_url(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::zoom_step;
+    use super::{VimiumAction, WebMsg, ipc_request, zoom_step};
 
     #[test]
     fn zoom_steps_through_levels_and_stops_at_the_ends() {
@@ -1858,5 +1977,26 @@ mod tests {
         // A zoom between steps (restored from elsewhere) goes to the next one.
         assert_eq!(zoom_step(1.1, true), 1.15);
         assert_eq!(zoom_step(1.1, false), 1.0);
+    }
+
+    #[test]
+    fn ipc_request_parses_open_tab_and_vimium_actions() {
+        assert!(matches!(
+            ipc_request(r#"{"openTab":"https://example.com","focus":true}"#),
+            Some(WebMsg::OpenTab { url, focus: true }) if url == "https://example.com"
+        ));
+        assert!(matches!(
+            ipc_request(r#"{"vimium":{"action":"back"}}"#),
+            Some(WebMsg::Vimium(VimiumAction::Back))
+        ));
+        assert!(matches!(
+            ipc_request(r#"{"vimium":{"action":"copy","text":"https://a.test"}}"#),
+            Some(WebMsg::Vimium(VimiumAction::Copy { text })) if text == "https://a.test"
+        ));
+        assert!(matches!(
+            ipc_request(r#"{"vimium":{"action":"openClipboard","newTab":true}}"#),
+            Some(WebMsg::Vimium(VimiumAction::OpenClipboard { new_tab: true }))
+        ));
+        assert!(ipc_request(r#"{"vimium":{"action":"unknown"}}"#).is_none());
     }
 }

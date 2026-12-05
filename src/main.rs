@@ -1383,6 +1383,22 @@ impl AbroMux {
                 this.open_tab_beside(b.entity_id(), url, *focus, window, cx)
             }
             BrowserEvent::Chat(n) => this.chat_notice(b.entity_id(), n, window, cx),
+            BrowserEvent::NewTab { focus_address } => {
+                let focus_address = *focus_address;
+                this.open_tab_beside(b.entity_id(), DEFAULT_URL, true, window, cx);
+                if focus_address
+                    && let Some(Surface::Browser(new_b)) = this.ws().focused_surface().cloned()
+                {
+                    BrowserView::focus_address(&new_b, window, cx);
+                }
+            }
+            BrowserEvent::CloseTab => {
+                this.request_close_surface(b.entity_id(), window, cx);
+            }
+            BrowserEvent::CycleTab(delta) => {
+                this.focus_surface(b.entity_id(), cx);
+                this.cycle_tab(*delta, window, cx);
+            }
         })
         .detach();
         Surface::Browser(browser)

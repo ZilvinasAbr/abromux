@@ -987,6 +987,7 @@ function openTerm(surface) {
       xterm.resize(r.cols, r.rows);
       fit();
       xterm.write(r.vt);
+      if (r.mouse) xterm.write("\x1b[?1000h\x1b[?1006h");
       if (take) claimSize(t, true);
     },
     onData(d) {
@@ -1125,6 +1126,88 @@ for (const b of $("keys").querySelectorAll("button[data-key]")) {
   b.onclick = () => term && key(term.surface, b.dataset.key);
 }
 for (const b of document.querySelectorAll(".zoom button")) b.addEventListener("mousedown", (e) => e.preventDefault());
+
+// Touch-scroll on mobile for TUIs (alternate screen / mouse reporting):
+// translate vertical swipes into SGR mouse wheel reports or Up/Down arrows.
+{
+  const wrap = $("term-wrap");
+  let active = false;
+  let locked = false;
+  let startX = 0;
+  let startY = 0;
+  let lastY = 0;
+  let accum = 0;
+  let col = 1;
+  let row = 1;
+
+  const cellSize = (t) => {
+    const c = t.xterm._core?._renderService?.dimensions?.css?.cell;
+    if (c && c.width > 0 && c.height > 0) return [c.width, c.height];
+    const font = t.xterm.options.fontSize || 11;
+    return [font * PER, Math.ceil(font * 1.2)];
+  };
+
+  const tInteractive = () => {
+    const t = term;
+    if (!t) return false;
+    return t.xterm.modes.mouseTrackingMode !== "none" || t.xterm.buffer.active.type === "alternate";
+  };
+
+  wrap.addEventListener("touchstart", (e) => {
+    active = false;
+    if (!term || e.touches.length !== 1) return;
+    if (e.target.closest(".zoom, .view-switch, .chat-ask")) return;
+    const touch = e.touches[0];
+    if (touch.clientX > window.innerWidth - 20) return;
+    if (!tInteractive()) return;
+    active = true;
+    locked = false;
+    startX = touch.clientX;
+    startY = touch.clientY;
+    lastY = touch.clientY;
+    accum = 0;
+    const rect = $("term").getBoundingClientRect();
+    const [cw, ch] = cellSize(term);
+    col = Math.max(1, Math.min(term.cols, Math.floor((touch.clientX - rect.left) / cw) + 1));
+    row = Math.max(1, Math.min(term.rows, Math.floor((touch.clientY - rect.top) / ch) + 1));
+  }, { passive: true });
+
+  wrap.addEventListener("touchmove", (e) => {
+    if (!active || !term || e.touches.length !== 1) return;
+    if (!tInteractive()) { active = false; return; }
+    const touch = e.touches[0];
+    const dxTotal = Math.abs(touch.clientX - startX);
+    const dyTotal = Math.abs(touch.clientY - startY);
+    if (!locked) {
+      if (dxTotal < 6 && dyTotal < 6) return;
+      if (dxTotal > dyTotal) { active = false; return; }
+      locked = true;
+    }
+    e.preventDefault();
+    const dy = touch.clientY - lastY;
+    lastY = touch.clientY;
+    const [, ch] = cellSize(term);
+    accum += dy / Math.max(10, ch);
+    const lines = Math.trunc(accum);
+    if (lines === 0) return;
+    accum -= lines;
+    const up = lines > 0;
+    const count = Math.min(20, Math.abs(lines));
+    if (term.xterm.modes.mouseTrackingMode !== "none") {
+      const btn = up ? 64 : 65;
+      typeIn(term.surface, `\x1b[<${btn};${col};${row}M`.repeat(count));
+    } else {
+      const seq = term.xterm.modes.applicationCursorKeysMode
+        ? (up ? "\x1bOA" : "\x1bOB")
+        : (up ? "\x1b[A" : "\x1b[B");
+      typeIn(term.surface, seq.repeat(count));
+    }
+  }, { passive: false });
+
+  const stop = () => { active = false; locked = false; };
+  wrap.addEventListener("touchend", stop, { passive: true });
+  wrap.addEventListener("touchcancel", stop, { passive: true });
+}
 
 const input = $("input");
 function autosize() {

@@ -1121,6 +1121,13 @@ fn general_page() -> Page {
                         |s| engine(s.browser.engine),
                     ),
                     switch(
+                        "Vimium keyboard navigation",
+                        "Navigate pages in the built-in browser with Vim keys (j/k/h/l, d/u, \
+                         gg/G, H/L, f/F link hints, / find, ? help). Applies to new browser tabs.",
+                        &["browser", "vimium"],
+                        |s| s.browser.vimium,
+                    ),
+                    switch(
                         "terminal-browser new tabs as panes",
                         "Links that would open a terminal-browser tab open a split beside \
                          it instead. abromux edits terminal-browser's main.js for this, and \
