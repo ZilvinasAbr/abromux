@@ -114,6 +114,12 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- Let browser panes load plain http:// pages (e.g. services on a tailnet), as
+       other browsers do. Only web content: the app's own requests keep ATS. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+  </dict>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSAppleEventsUsageDescription</key><string>A program running in $name wants to control other apps.</string>
   <key>NSCameraUsageDescription</key><string>A program running in $name wants to use the camera.</string>
