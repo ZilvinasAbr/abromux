@@ -5,7 +5,7 @@
 
 use crate::{
     About, CloseTab, CloseWorkspace, CommandPalette, EditDescription, FlashPane, FocusAddressBar,
-    FocusDown, FocusLeft, FocusRight, FocusUp, GroupByFolder, ImportCmuxSession, JumpToUnread,
+    FocusDown, FocusLeft, FocusRight, FocusUp, GroupByFolder, JumpToUnread,
     LastPane, MarkOldestUnreadAndJumpNext, MoveWorkspaceDown, MoveWorkspaceUp, NewBrowser,
     NewClaudeChat, NewFolderWorkspace, NewGroup, NewTerminal, NewWorkspace, NextTab, NextWorkspace,
     OpenConfig, OpenInitLua, OpenSettings, PrevTab, PrevWorkspace, Quit, ReloadConfig, RenameTab,
@@ -154,7 +154,6 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Open Workspace in Editor", crate::OpenInEditor),
                 MenuItem::separator(),
                 MenuItem::action("Reopen Previous Session", ReopenSession),
-                MenuItem::action("Import cmux Session", ImportCmuxSession),
             ],
         },
         Menu {

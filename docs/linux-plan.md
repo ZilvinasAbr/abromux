@@ -45,9 +45,8 @@ already:
 crates/
   abromux-core/       Pure Rust: no gpui, no OS calls. Unit-tested on both OSes.
                       ipc protocol, settings model + parsing, session model,
-                      layout (cmux.json), agent-hook normalising, notify hooks,
-                      osc99, status, links, naming, link detection, keymap
-                      tables (per OS), cmux session parsing.
+                      agent-hook normalising, notify hooks, osc99, status,
+                      links, naming, link detection, keymap tables (per OS).
   abromux-term/       libghostty-vt wrapper, pty, hold. POSIX: mac + linux.
   abromux-platform/   Every OS service, behind one API:
     src/lib.rs          Notifier, Tray, Prefs, Power, Appearance, Opener,
@@ -365,7 +364,7 @@ Wayland. Nothing in the core changes for it.
 
 The built-in browser (WKWebView) and everything that needs it: page
 automation, cookies, find in page, the inspector, downloads, passkeys
-(WebAuthn). Also cmux session import, and the dock (only a best-effort badge).
+(WebAuthn). Also the dock (only a best-effort badge).
 
 ## Risks
 

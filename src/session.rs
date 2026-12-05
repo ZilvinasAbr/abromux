@@ -81,15 +81,9 @@ fn server_session() -> Option<(Session, u64)> {
     (s.version == VERSION && !s.workspaces.is_empty()).then_some((s, at))
 }
 
-/// A session file, or why it couldn't be read. cmux's session files are
-/// read too, converted (`crate::cmux`).
+/// A session file, or why it couldn't be read.
 pub fn read(path: &std::path::Path) -> Result<Session, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-        && crate::cmux::is_cmux(&v)
-    {
-        return crate::cmux::convert(&v).map_err(|e| format!("{}: {e}", path.display()));
-    }
     match serde_json::from_str::<Session>(&text) {
         Ok(s) if s.version == VERSION => Ok(s),
         Ok(s) => Err(format!(
@@ -102,7 +96,7 @@ pub fn read(path: &std::path::Path) -> Result<Session, String> {
 }
 
 /// Where `restore-session --from` reads: a channel's session (`stable`,
-/// `nightly`, `nightly-<name>`), cmux's (`cmux`), or a file.
+/// `nightly`, `nightly-<name>`) or a file.
 pub fn source(from: &str) -> PathBuf {
     if let Some(p) = named_source(from) {
         return p;
@@ -112,9 +106,6 @@ pub fn source(from: &str) -> PathBuf {
 
 /// The session a `--from` name stands for, None for a file path.
 pub fn named_source(from: &str) -> Option<PathBuf> {
-    if from == "cmux" {
-        return Some(crate::cmux::session_path());
-    }
     crate::channel::support_dir_named(from).map(|dir| dir.join("session.json"))
 }
 
@@ -356,17 +347,6 @@ impl AbroMux {
         }
         cx.notify();
         added
-    }
-
-    /// File › Import cmux Session: add cmux's workspaces (see `crate::cmux`)
-    /// that aren't open here already.
-    pub(crate) fn import_cmux(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match read(&crate::cmux::session_path()) {
-            Ok(session) => {
-                self.reopen_session(Some(session), window, cx);
-            }
-            Err(e) => window.push_notification(format!("Couldn't import cmux's session: {e}"), cx),
-        }
     }
 
     /// An id for each saved group: `reuse`'s, or a new group.

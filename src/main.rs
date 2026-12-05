@@ -26,7 +26,6 @@ mod icon;
 mod ipc;
 mod keymap;
 mod keys;
-mod layout;
 mod link;
 mod lua;
 mod markdown;
@@ -65,7 +64,7 @@ mod workspace;
 use abromux_browser::{
     auto as browser_auto, downloads, find as browser_find, history as browser_history,
 };
-use abromux_core::{agent, cmux, notify_hook, osc99, paths, program_resume, program_status};
+use abromux_core::{agent, notify_hook, osc99, paths, program_resume, program_status};
 use abromux_term::{ghostty, hold, pty};
 use browser::{BrowserEvent, BrowserView};
 use futures::StreamExt;
@@ -179,7 +178,6 @@ actions!(
         Ungroup,
         ToggleGroup,
         ReopenSession,
-        ImportCmuxSession,
         GoToMergeRequest,
         RefreshMergeRequests,
         ReviewChanges,
@@ -2682,8 +2680,8 @@ impl AbroMux {
         .detach();
     }
 
-    /// Run `c`; `base` is its project's directory, which a workspace's
-    /// `cwd` is relative to (else the focused terminal's).
+    /// Run `c`; `base` is its project's directory, which a script's path is
+    /// relative to.
     fn execute_command(
         &mut self,
         c: settings::Command,
@@ -2698,57 +2696,6 @@ impl AbroMux {
             }
             let s = self.make_browser(&url, window, cx);
             return self.add_tab(s, window, cx);
-        }
-        if let Some(spec) = &c.workspace {
-            let name = c.workspace_name().unwrap_or_default().to_string();
-            let open = self
-                .workspaces
-                .iter()
-                .position(|w| w.custom_name.as_deref() == Some(name.as_str()));
-            let base = base
-                .or_else(|| self.focused_cwd(cx).map(Into::into))
-                .unwrap_or_else(crate::paths::home);
-            let Some(i) = open else {
-                self.open_layout(spec, Some(name), &base, window, cx);
-                return;
-            };
-            match c.restart {
-                settings::Restart::New => {
-                    self.open_layout(spec, Some(name), &base, window, cx);
-                }
-                settings::Restart::Ignore => self.select_workspace(i, window, cx),
-                settings::Restart::Recreate => {
-                    self.replace_workspace(i, spec, name, &base, window, cx)
-                }
-                settings::Restart::Confirm => {
-                    let answer = window.prompt(
-                        PromptLevel::Info,
-                        &format!("Replace the open “{name}” workspace?"),
-                        Some("Its terminals are closed and the layout is built again."),
-                        &["Replace", "Cancel"],
-                        cx,
-                    );
-                    let (id, spec) = (self.workspaces[i].id, spec.clone());
-                    cx.spawn_in(window, async move |this, cx| {
-                        if answer.await != Ok(0) {
-                            return;
-                        }
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            // It may have moved or closed meanwhile.
-                            match this.workspaces.iter().position(|w| w.id == id) {
-                                Some(i) => {
-                                    this.replace_workspace(i, &spec, name, &base, window, cx)
-                                }
-                                None => {
-                                    this.open_layout(&spec, Some(name), &base, window, cx);
-                                }
-                            }
-                        });
-                    })
-                    .detach();
-                }
-            }
-            return;
         }
         if c.script.is_some() {
             return self.run_script(&c, base, window, cx);
@@ -2771,27 +2718,6 @@ impl AbroMux {
             t.send(format!("{run}\r").as_bytes());
             cx.notify();
         });
-    }
-
-    /// Close workspace `i` and build `spec` in its place.
-    fn replace_workspace(
-        &mut self,
-        i: usize,
-        spec: &layout::WorkspaceSpec,
-        name: String,
-        base: &std::path::Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let new = self.open_layout(spec, Some(name), base, window, cx);
-        let id = self.workspaces[new].id;
-        self.close_workspace(i, window, cx);
-        let new = self.workspaces.len() - 1;
-        let moved = self.workspaces.remove(new);
-        debug_assert_eq!(moved.id, id);
-        // Where the old one was, so the sidebar order stays.
-        self.workspaces.insert(i, moved);
-        self.select_workspace(i, window, cx);
     }
 
     fn focus_dir(&mut self, dir: Dir, window: &mut Window, cx: &mut Context<Self>) {
@@ -4275,9 +4201,6 @@ impl Render for AbroMux {
             .on_action(cx.listener(|this, _: &ReopenSession, window, cx| {
                 this.reopen_session(None, window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &ImportCmuxSession, window, cx| this.import_cmux(window, cx)),
-            )
             .on_action(cx.listener(|this, _: &CloseWorkspace, window, cx| {
                 this.request_close_workspace(this.active, window, cx)
             }))
