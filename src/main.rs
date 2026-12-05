@@ -2,9 +2,9 @@ mod about;
 mod actions;
 mod activity;
 mod alert;
-mod attention;
 mod api;
 mod appearance;
+mod attention;
 mod bench;
 mod browser;
 mod channel;
@@ -18,6 +18,7 @@ mod debug;
 mod editor;
 mod events;
 mod find_bar;
+mod float_tab;
 mod folder;
 mod forward;
 mod frame_skip;
@@ -52,6 +53,7 @@ mod startup_trace;
 mod status;
 mod stream;
 mod tabs;
+mod task_launcher;
 mod terminal;
 mod terminal_browser;
 mod terminal_browser_panes;
@@ -97,6 +99,7 @@ actions!(
         NewWorkspace,
         NewFolderWorkspace,
         CleanUpWorkspaceFolder,
+        StartTask,
         CloseWorkspace,
         RenameWorkspace,
         NextWorkspace,
@@ -165,6 +168,8 @@ actions!(
         PersistenceCmuxLike,
         PersistenceAbromux,
         LastPane,
+        NavigateBack,
+        NavigateForward,
         SwapLeft,
         SwapRight,
         SwapUp,
@@ -396,6 +401,8 @@ struct AbroMux {
     /// The pane area, for drops on its outer edges.
     main_bounds: Rc<Cell<Bounds<Pixels>>>,
     branches: RefCell<HashMap<String, (Instant, Option<String>)>>,
+    /// When each workspace status pill last changed state, for elapsed badges.
+    status_since: HashMap<(usize, String), Instant>,
     hints: Option<Hints>,
     /// Bumped on every modifier change so a stale delayed show does nothing.
     hint_gen: usize,
@@ -417,6 +424,12 @@ struct AbroMux {
     /// The sidebar's "Needs attention" tray shows every row, not just the
     /// first few (attention.rs).
     attention_expanded: bool,
+    /// A blocked agent's terminal floated over this workspace (float_tab.rs).
+    float: Option<float_tab::FloatTab>,
+    /// Cross-workspace & tab navigation history (`NavigateBack` / `NavigateForward`).
+    nav_back: Vec<(usize, EntityId)>,
+    nav_forward: Vec<(usize, EntityId)>,
+    navigating: bool,
     /// Surfaces marked unread with no unread notification (⌥⌘U, ⌃⌘U,
     /// `mark-unread`), until you next look at them.
     manual_unread: HashSet<EntityId>,
@@ -495,6 +508,7 @@ impl AbroMux {
             tab_drop: None,
             main_bounds: Default::default(),
             branches: Default::default(),
+            status_since: HashMap::new(),
             hints: None,
             hint_gen: 0,
             flash: None,
@@ -506,6 +520,10 @@ impl AbroMux {
             activity: HashMap::new(),
             activity_open: false,
             attention_expanded: false,
+            float: None,
+            nav_back: vec![],
+            nav_forward: vec![],
+            navigating: false,
             manual_unread: HashSet::new(),
             agent_pending: HashMap::new(),
             last_viewed: None,
@@ -2211,8 +2229,76 @@ impl AbroMux {
         cx.notify();
     }
 
+    fn current_location(&self) -> Option<(usize, EntityId)> {
+        let ws = self.workspaces.get(self.active)?;
+        let sid = ws.focused_surface()?.entity_id();
+        Some((ws.id, sid))
+    }
+
+    /// Record the current `(workspace_id, surface_id)` before jumping elsewhere
+    /// so `NavigateBack` / `NavigateForward` can return right here.
+    pub(crate) fn record_nav(&mut self) {
+        if self.navigating {
+            return;
+        }
+        let Some(loc) = self.current_location() else {
+            return;
+        };
+        if self.nav_back.last() != Some(&loc) {
+            self.nav_back.push(loc);
+            if self.nav_back.len() > 50 {
+                self.nav_back.remove(0);
+            }
+        }
+        self.nav_forward.clear();
+    }
+
+    fn navigate_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.current_location();
+        let target = loop {
+            let pop = if forward {
+                self.nav_forward.pop()
+            } else {
+                self.nav_back.pop()
+            };
+            let Some((ws_id, sid)) = pop else {
+                return;
+            };
+            if Some((ws_id, sid)) == cur {
+                continue;
+            }
+            let alive = self.workspaces.iter().any(|w| w.id == ws_id && w.owns(sid));
+            if alive {
+                break (ws_id, sid);
+            }
+        };
+        if let Some(cur) = cur {
+            let dest = if forward {
+                &mut self.nav_back
+            } else {
+                &mut self.nav_forward
+            };
+            if dest.last() != Some(&cur) {
+                dest.push(cur);
+                if dest.len() > 50 {
+                    dest.remove(0);
+                }
+            }
+        }
+        self.navigating = true;
+        self.show_hidden(target.1, false, window, cx);
+        if let Some(wi) = self.ws_index(target.0) {
+            self.focus_surface(target.1, cx);
+            self.select_workspace(wi, window, cx);
+        }
+        self.navigating = false;
+    }
+
     fn select_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.workspaces.len() {
+            if index != self.active {
+                self.record_nav();
+            }
             self.active = index;
             self.reveal_active.set(true);
             self.focus_active(window, cx);
@@ -3146,6 +3232,7 @@ impl AbroMux {
             || update::popover_open(cx)
             || browser::menus_open()
             || alert::is_open(cx)
+            || self.float.is_some()
             // Also while dragging a tab, so drop targets show over pages and
             // get the mouse.
             || cx.has_active_drag();
@@ -3182,6 +3269,7 @@ impl AbroMux {
             let tabs = in_panes.chain(ws.hidden.iter().map(|h| (&h.surface, false)));
             for (s, shown) in tabs {
                 let Surface::Terminal(t) = s else { continue };
+                let shown = shown || self.float_surface() == Some(t.entity_id());
                 let v = t.read(cx);
                 let skip = !shown && v.app_ref::<terminal_browser::Tab>().is_some();
                 if v.skips_frames() != skip {
@@ -3462,7 +3550,11 @@ impl AbroMux {
                             return None;
                         }
                         let edge = if in_a { 1. } else { 0. };
-                        let (from, to) = if z.in_ { (*ratio, edge) } else { (edge, *ratio) };
+                        let (from, to) = if z.in_ {
+                            (*ratio, edge)
+                        } else {
+                            (edge, *ratio)
+                        };
                         let t = z.motion.progress(z.started.elapsed());
                         let shown = (from + (to - from) * t).clamp(0.001, 0.999);
                         let full_a = if in_a { 1. } else { *ratio };
@@ -3588,6 +3680,14 @@ impl AbroMux {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        let switched = {
+                            let ws = &this.workspaces[this.active];
+                            ws.focused_pane != pane_id
+                                || ws.pane(pane_id).is_some_and(|p| p.active != ti)
+                        };
+                        if switched {
+                            this.record_nav();
+                        }
                         let ws = &mut this.workspaces[this.active];
                         ws.focused_pane = pane_id;
                         if let Some(p) = ws.pane_mut(pane_id) {
@@ -3704,6 +3804,15 @@ impl AbroMux {
                 })
         });
 
+        let claude_mode: Option<bool> = if abromux_platform::MACOS {
+            match pane.active_surface() {
+                Some(Surface::Browser(b)) if b.read(cx).chat.is_some() => Some(true),
+                Some(Surface::Terminal(t)) if t.read(cx).has_claude() => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let focus_pane = move |this: &mut Self, cx: &mut Context<Self>| {
             this.workspaces[this.active].focused_pane = pane_id;
             cx.notify();
@@ -3749,8 +3858,51 @@ impl AbroMux {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(px(4.))
                     .px(px(6.))
+                    // Visible Chat | Term switcher (⌥⌘Y) whenever the active tab runs Claude Code.
+                    .when_some(claude_mode, |d, is_chat| {
+                        let seg = |label: &'static str, on: bool| {
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .text_size(px(10.5))
+                                .font_weight(if on {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .bg(if on { tint(0x22) } else { rgba(0) })
+                                .text_color(if on {
+                                    rgb(pal().text)
+                                } else {
+                                    rgb(pal().muted)
+                                })
+                                .child(label)
+                        };
+                        d.child(
+                            div()
+                                .id(("claude-mode-switch", pane_id))
+                                .flex()
+                                .items_center()
+                                .gap(px(1.))
+                                .p(px(2.))
+                                .rounded(px(6.))
+                                .bg(tint(0x0e))
+                                .border_1()
+                                .border_color(rgb(pal().border))
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(rgb(pal().accent)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.workspaces[this.active].focused_pane = pane_id;
+                                    this.toggle_claude_view(window, cx);
+                                }))
+                                .child(seg("Chat", is_chat))
+                                .child(seg("Term", !is_chat)),
+                        )
+                    })
                     // Shown while this pane is zoomed (⌘⇧↩); a click unzooms.
                     .when(self.ws().zoom == Some(pane_id), |d| {
                         d.child(
@@ -4068,11 +4220,13 @@ impl Render for AbroMux {
             self.ws_drop = None;
         }
         self.track_animations(cx);
+        self.check_float(window, cx);
         self.sync_webviews(cx);
         self.sync_terminals(cx);
         self.sync_mr_views(window, cx);
         self.tick_spinner(cx);
         let palette = self.render_palette(cx);
+        let float = self.render_float(cx);
         let updates = update_view::popover(
             if self.sidebar {
                 update_view::Anchor::SidebarFoot
@@ -4170,6 +4324,9 @@ impl Render for AbroMux {
             .on_action(cx.listener(|this, _: &CleanUpWorkspaceFolder, window, cx| {
                 this.clean_up_selected_folder(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &StartTask, window, cx| {
+                this.toggle_palette(palette::Mode::NewTask, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &EditDescription, window, cx| {
                 this.start_describe(this.active, window, cx)
             }))
@@ -4245,6 +4402,9 @@ impl Render for AbroMux {
                 this.split(Axis::Vertical, false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if this.float.is_some() {
+                    return this.close_float(window, cx);
+                }
                 if let Some(id) = this.ws().focused_surface().map(|s| s.entity_id()) {
                     let keep = cx
                         .global::<settings::Settings>()
@@ -4402,6 +4562,12 @@ impl Render for AbroMux {
             )
             .on_action(cx.listener(|this, _: &LastPane, window, cx| {
                 this.last_pane(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
+                this.navigate_history(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateForward, window, cx| {
+                this.navigate_history(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SwapLeft, w, cx| this.swap_dir(Dir::Left, w, cx)))
             .on_action(cx.listener(|this, _: &SwapRight, w, cx| this.swap_dir(Dir::Right, w, cx)))
@@ -4585,6 +4751,7 @@ impl Render for AbroMux {
                     }),
             )
             .relative()
+            .children(float)
             .children(updates)
             .children(palette)
             .children(toasts)
