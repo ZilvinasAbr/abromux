@@ -549,6 +549,8 @@ pub struct SidebarSettings {
     pub show_log: bool,
     /// Status pills from `set-status` and agents.
     pub show_custom_metadata: bool,
+    /// The "Needs attention" panel at the bottom (`crate::attention`).
+    pub show_attention_tray: bool,
     /// The selected workspace's row; `workspaceColors.selectionColor` too.
     #[serde(deserialize_with = "opt_color")]
     pub selection_color: Option<Rgba>,
@@ -570,6 +572,7 @@ impl Default for SidebarSettings {
             show_progress: true,
             show_log: true,
             show_custom_metadata: true,
+            show_attention_tray: true,
             selection_color: None,
         }
     }

@@ -1360,6 +1360,12 @@ fn sidebar_page() -> Page {
                         &["sidebar", "showCustomMetadata"],
                         |s| s.sidebar.show_custom_metadata,
                     ),
+                    switch(
+                        "Needs attention",
+                        "A panel at the bottom listing agents waiting on you and unread notifications.",
+                        &["sidebar", "showAttentionTray"],
+                        |s| s.sidebar.show_attention_tray,
+                    ),
                 ],
             ),
             group(

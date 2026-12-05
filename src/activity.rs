@@ -483,6 +483,200 @@ impl AbroMux {
     }
 }
 
+impl AbroMux {
+    /// The "Needs attention" tray at the bottom of the sidebar
+    /// (attention.rs); None when there's nothing on it.
+    pub(crate) fn render_attention_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::attention::{FOLDED_ROWS, Why, items};
+        let in_ws = |s: EntityId| self.workspaces.iter().any(|w| w.owns(s));
+        let list = items(
+            self.activity.iter().map(|(s, e)| (*s, e)),
+            self.notifications
+                .iter()
+                .rev()
+                .filter(|n| !n.read)
+                .map(|n| (n.surface, n.text(), n.at)),
+            self.manual_unread.iter().copied(),
+            |s| in_ws(s) && !self.on_screen(s),
+        );
+        if list.is_empty() {
+            return None;
+        }
+        let z = Look::new(cx).z;
+        let now = SystemTime::now();
+        let total = list.len();
+        let shown = if self.attention_expanded {
+            total
+        } else {
+            total.min(FOLDED_ROWS)
+        };
+        let blocked = list.iter().any(|i| i.why == Why::Blocked);
+        let rows = list.into_iter().take(shown).map(|item| {
+            let surface = item.surface;
+            let ws = self.workspaces.iter().find(|w| w.owns(surface));
+            let place = ws.map(|w| w.name(cx)).unwrap_or_default();
+            let who = self.activity.get(&surface).map(|e| e.who.as_str());
+            let lead = match (item.why, who) {
+                (_, Some("Claude")) => badge("claude", 0xd97757, z),
+                (_, Some("Codex")) => badge("codex", 0x3a3a3a, z),
+                (Why::Unread, _) => badge("bell", 0x55534e, z),
+                _ => badge("bot", 0x55534e, z),
+            };
+            let reason_color = match item.why {
+                Why::Blocked => rgb(crate::status::WARNING),
+                Why::Failed => rgb(crate::status::ERROR),
+                Why::Unread => rgb(pal().muted),
+            };
+            let text = item
+                .text
+                .clone()
+                .unwrap_or_else(|| item.why.default_text().into());
+            let age = (item.since != SystemTime::UNIX_EPOCH).then(|| ago(now, item.since));
+            div()
+                .id(("attention", surface.as_u64()))
+                .relative()
+                .mx(px(8.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(pal().hover)))
+                .when_some(ws.and_then(|w| w.color), |d, c| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(1.))
+                            .top(px(5.))
+                            .bottom(px(5.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(rgb(c)),
+                    )
+                })
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .child(lead)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12. * z))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal().text))
+                                .child(div().flex_1().min_w_0().truncate().child(place))
+                                .children(age.map(|a| {
+                                    div()
+                                        .flex_none()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_size(px(10.5 * z))
+                                        .text_color(rgb(pal().muted))
+                                        .child(a)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11. * z))
+                                .text_color(reason_color)
+                                .child(text),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_surface(surface, window, cx);
+                }))
+                .into_any_element()
+        });
+        // At the bottom edge, which stays put as the tray grows upward, so
+        // a second click in the same place folds it again.
+        let more = (total > FOLDED_ROWS).then(|| {
+            div()
+                .id("attention-more")
+                .mx(px(8.))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .text_size(px(11. * z))
+                .text_color(rgb(pal().muted))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(pal().hover)).text_color(rgb(pal().text)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.attention_expanded = !this.attention_expanded;
+                    cx.notify();
+                }))
+                .child(if self.attention_expanded {
+                    "Show fewer".to_string()
+                } else {
+                    format!("Show {} more", total - FOLDED_ROWS)
+                })
+        });
+        let accent = if blocked {
+            crate::status::WARNING
+        } else {
+            pal().accent_bright
+        };
+        Some(
+            div()
+                .id("attention-tray")
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .pt(px(4.))
+                .pb(px(6.))
+                .border_t_1()
+                .border_color(rgb(pal().border))
+                // A thin bar in the tray's colour along its top edge, so it
+                // reads as more than the sidebar's footer.
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(rgba(accent << 8 | 0xb0)),
+                )
+                .child(
+                    div()
+                        .mx(px(8.))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(11. * z))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal().muted))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(accent)))
+                        .child("NEEDS ATTENTION")
+                        .child(div().text_color(rgb(pal().text)).child(total.to_string())),
+                )
+                .child(
+                    div()
+                        .id("attention-rows")
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        // Expanded, it scrolls rather than taking the sidebar.
+                        .max_h(px(260. * z))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .children(more)
+                .into_any_element(),
+        )
+    }
+}
+
 /// The sidebar settings the workspace rows draw with.
 struct Look {
     /// Font scale, `sidebar.fontSize` over the default.

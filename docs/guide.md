@@ -522,6 +522,7 @@ These use cmux's key names. Shown with their defaults:
     "showProgress": true,
     "showLog": true,
     "showCustomMetadata": true,
+    "showAttentionTray": true,
     "selectionColor": null
   },
   "sidebarAppearance": { "tintColor": null, "tintOpacity": 0.18 },
@@ -546,6 +547,7 @@ These use cmux's key names. Shown with their defaults:
 - `newWorkspacePlacement`: where a new workspace goes, `top`, `afterCurrent` (after the selected one, or after its group) or `end`. `workspaceGroups.newWorkspacePlacement` is the same inside a group, where `top` means right after the group's first workspace.
 - `fontSize` sizes the workspace names (8–24); the smaller lines scale with it. `hideAllDetails` shows names only. `wrapWorkspaceTitles` lets long names wrap.
 - `showWorkspaceDescription`, `showNotificationMessage`, `showBranchDirectory`, `showProgress`, `showLog` and `showCustomMetadata` (status pills) hide those lines when `false`. `stackBranchDirectory` puts the branch and the directory on lines of their own, and `pathLastSegmentOnly` shows `…/api` instead of `~/code/api`.
+- `showAttentionTray`: the "Needs attention" panel stuck to the bottom of the sidebar. It lists the terminals waiting on you, across workspaces: agents asking a question or for permission first, then failed programs, then unread notifications, newest first. Rows are copies, so the workspace list never reorders; click one to go there. It shows three rows and "N more", and hides when there's nothing, while the Activity view is open, and for the terminal on screen.
 - `selectionColor` (in `sidebar` or `workspaceColors`) is the selected row's fill; it's the accent color by default. `sidebarAppearance.tintColor` lays a tint of that opacity over the sidebar.
 - `workspaceColors.colors` replaces the palette the Color menu offers and `set-color` names (cmux's sixteen by default). `indicatorStyle` is `leftRail` or `solidFill`; with `solidFill`, rows other than the selected one show their color at `unselectedFillOpacity`.
 
