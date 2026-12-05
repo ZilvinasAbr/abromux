@@ -59,6 +59,17 @@ Commands:
   group rename|color|collapse|expand|ungroup [--group <ref>] [<title>|<color>]   (default: the workspace's group)
   group by-folder                                            (group ungrouped workspaces that share a repo/folder)
   group by-server                                            (group ungrouped workspaces on other machines, one per server)
+  folder [path]                                              (the workspace folder this shell is in; {key:newFolderWorkspace} makes one)
+  folder new [<name>] [--no-focus]                           (a new workspace folder and a workspace in it; no name: a made-up one)
+  folder add <path> [--branch <name>]                        (check a project out into it: a git worktree on ws/<folder>, else a copy)
+  folder list | all [--closed] | repos | root                (its checkouts; every workspace folder, or those no open
+                                                             workspace has; git repos found under ~/repos, ~/src,
+                                                             ~/code...; where the folders live)
+  folder resources                                           (what it made outside the folder: recorded in
+                                                             .abromux/resources.md, and its labelled Docker resources)
+  folder remove [<path>] [--force]                           (remove its worktrees, delete the folder, close the workspace;
+                                                             refuses while there are changes or Docker leftovers;
+                                                             {key:cleanUpWorkspaceFolder} has an agent clean up first)
   restore-session [--from <stable|nightly|nightly-<name>|cmux|path>]
                                                              (reopen the session this launch restored, or another one,
                                                              cmux's included; only workspaces not already open)
@@ -148,9 +159,7 @@ Commands:
                                                              runs code, - reads stdin)
   do <action> [key=value...] | do <file.lua> --action <name> (an action from init.lua beside config.json, or that file)
   do --list [<file.lua>]                                     (the actions init.lua defines; the palette lists them too)
-  <action> [<word>...] [key=value...] [--key value]          (an init.lua action as a command: words are args[1], args[2]...;
-                                                             with the workspace folders script, `folder add <path>`,
-                                                             `folder list|all|repos|resources|remove`)
+  <action> [<word>...] [key=value...] [--key value]          (an init.lua action as a command: words are args[1], args[2]...)
   wait-for [-S|--signal] <name> [--timeout <seconds>]        (wait until another script signals <name>; default 30s)
   forward <port> [--local <port>] [--workspace <ref>] [--host <server>]
                                                              (a port here that reaches <port> on the workspace's host)

@@ -490,10 +490,13 @@ pub fn allowed(method: &str, all: bool) -> bool {
         "group.list",
         "status.list",
         "log.list",
-        // init.lua's actions (New Workspace Folder…): a phone can already
-        // type into terminals, which is as much as an action can do.
+        // init.lua's actions: a phone can already type into terminals,
+        // which is as much as an action can do.
         "action.list",
         "action.run",
+        // New Workspace Folder, and its Clean Up.
+        "folder.create",
+        "folder.clean_up",
     ];
     PREFIXES.iter().any(|p| method.starts_with(p)) || METHODS.contains(&method)
 }
@@ -1039,6 +1042,8 @@ mod tests {
             "notification.list",
             "action.list",
             "action.run",
+            "folder.create",
+            "folder.clean_up",
         ] {
             assert!(allowed(m, false), "{m}");
         }

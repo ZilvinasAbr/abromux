@@ -36,8 +36,9 @@ impl abromux_cli::Host for App {
             "claude" | "claude-tab" => done(claude(pos, opts)),
             "do" => crate::lua::run_do(pos, &opts, as_json),
             "remote" => done(crate::remote::cli(&pos, &opts, as_json)),
-            // An action of init.lua: `abromux folder add ~/repos/x --branch y`
-            // runs action `folder` with args { "add", "~/repos/x", branch = "y" }.
+            "folder" => done(crate::folder::cli(pos, opts, as_json)),
+            // An action of init.lua: `abromux deploy staging --dry-run` runs
+            // action `deploy` with args { "staging", dry_run = true }.
             _ => {
                 let mut opts = opts;
                 opts.remove("caller");

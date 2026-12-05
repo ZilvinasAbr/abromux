@@ -15,7 +15,7 @@ use std::path::PathBuf;
 const USAGE: &str = "usage: abromux-server [serve] [--socket PATH] [--control PATH] [--no-idle-exit]
        abromux-server --stdio [--socket PATH]
        abromux-server install | uninstall            (a systemd user service)
-       abromux-server folder new <name> | add <path> [--branch B] | list | all | path | remove [--force]
+       abromux-server folder new <name> | add <path> [--branch B] | list | all | path | root | remove [--force]
        abromux-server <abromux command> ...           (the abromux CLI: abromux-server help)
 
 Keeps abromux terminals running on this machine, for the abromux app here

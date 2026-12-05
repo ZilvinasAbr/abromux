@@ -35,8 +35,9 @@ use std::{
 };
 
 const PRELUDE: &str = include_str!("lua_prelude.lua");
-/// Modules that come with abromux, for `require`: features written as Lua
-/// that init.lua turns on (`require("abromux.workspace_folders").setup{}`).
+/// Modules that come with abromux, for `require`. `abromux.workspace_folders`
+/// is only a stand-in now that workspace folders are built in: an init.lua
+/// that still turns it on keeps loading.
 const MODULES: &[(&str, &str)] = &[(
     "abromux.workspace_folders",
     include_str!("lua/workspace_folders.lua"),
@@ -70,9 +71,6 @@ pub fn ensure_init_file() -> PathBuf {
 const INIT_STARTER: &str = r#"-- AbroMux init.lua: your own commands, in the palette (⌘⇧P) and as
 -- `abromux <name>` on the command line. AbroMux reloads it on save.
 -- The guide's "Lua scripts" section has the whole API.
-
--- Workspace folders: ⇧⌘I makes one, ⇧⌘X cleans it up.
--- require("abromux.workspace_folders").setup{}
 
 -- abromux.action{
 --   name  = "hello",
@@ -1620,102 +1618,27 @@ mod tests {
     }
 
     #[test]
-    fn workspace_folders_module() {
-        let base = std::env::temp_dir()
-            .join(format!("abromux-wsf-{}", std::process::id()))
-            .canonicalize()
-            .unwrap_or_else(|_| {
-                let d = std::env::temp_dir().join(format!("abromux-wsf-{}", std::process::id()));
-                std::fs::create_dir_all(&d).unwrap();
-                d.canonicalize().unwrap()
-            });
-        let b = base.to_string_lossy();
-        // A repo with a commit, and a plain folder.
-        let sh = |cmd: &str| {
-            let ok = std::process::Command::new("sh")
-                .args(["-c", cmd])
-                .current_dir(&base)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{cmd}");
-        };
-        sh(
-            "mkdir -p repo plain && echo hi > plain/a.txt && cd repo && git init -q -b main \
-            && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init",
-        );
-        let r = eval(&format!(
+    fn the_old_workspace_folders_setup_still_loads_and_adds_nothing() {
+        let dir = std::env::temp_dir().join(format!("abromux-wsf-shim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = dir.join("init.lua");
+        std::fs::write(
+            &init,
+            "require('abromux.workspace_folders').setup{ key = 'cmd-shift-i' }",
+        )
+        .unwrap();
+        assert_eq!(collect(&init).unwrap(), []);
+        let r = eval(
             r#"local wf = require "abromux.workspace_folders"
-            local base = "{b}"
-            local out = {{ slug = wf.slug("Fix: the Login bug!"), empty = wf.slug("!!") }}
-            local ws = wf.create(base .. "/ws", "My Task")
-            local again = wf.create(base .. "/ws", "my task")
-            out.dirs = {{ ws:sub(#base + 2), again:sub(#base + 2) }}
-            out.meta = wf.read_meta(ws)
-            out.agents = io.open(ws .. "/AGENTS.md"):read("a") == wf.AGENTS_MD
-            out.copy = wf.add(ws, base .. "/plain")
-            out.tree = wf.add(ws, base .. "/repo")
-            out.listed = #wf.read_meta(ws).checkouts
-            out.json = io.open(again .. "/.abromux/workspace.json"):read("a")
-            -- A change in the worktree: remove refuses, unless forced.
-            io.open(ws .. "/repo/new.txt", "w"):write("x")
-            out.blockers = wf.blockers(ws)
-            out.refused = select(2, pcall(wf.remove, ws, false))
-            out.removed = wf.remove(ws, true)
-            out.gone = io.open(ws .. "/AGENTS.md") == nil
-            out.branch_kept = abromux.exec({{ "git", "-C", base .. "/repo", "branch", "--list", "ws/my-task" }}).stdout
-            out.listed_after = #wf.list(base .. "/ws")
-            return out"#
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(r["slug"], "fix-the-login-bug");
-        assert_eq!(r["empty"], "workspace");
-        assert_eq!(r["dirs"], json!(["ws/my-task", "ws/my-task-2"]));
-        assert_eq!(r["meta"]["name"], "My Task");
-        assert_eq!(r["agents"], true);
-        assert_eq!(
-            r["copy"],
-            json!({ "path": "plain", "source": format!("{b}/plain") })
+            return { same = wf.setup{} == wf, gone = select(2, pcall(function() return wf.create end)) }"#,
         );
-        assert_eq!(
-            r["tree"],
-            json!({ "path": "repo", "source": format!("{b}/repo"), "branch": "ws/my-task", "new_branch": true })
-        );
-        assert_eq!(r["listed"], 2);
+        assert_eq!(r["same"], true);
         assert!(
-            r["json"].as_str().unwrap().contains(r#""checkouts": []"#),
+            r["gone"].as_str().unwrap().contains("built in now"),
             "{}",
-            r["json"]
+            r["gone"]
         );
-        assert_eq!(
-            r["blockers"],
-            json!(["repo: 1 uncommitted or untracked file(s)"])
-        );
-        assert!(
-            r["refused"]
-                .as_str()
-                .unwrap()
-                .contains("work would be lost"),
-            "{}",
-            r["refused"]
-        );
-        assert_eq!(
-            r["removed"].as_array().unwrap().len(),
-            3,
-            "{}",
-            r["removed"]
-        );
-        assert!(
-            r["removed"][1]
-                .as_str()
-                .unwrap()
-                .contains("deleted branch ws/my-task (merged)"),
-            "{}",
-            r["removed"]
-        );
-        assert_eq!(r["gone"], true);
-        assert_eq!(r["branch_kept"], "");
-        assert_eq!(r["listed_after"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
