@@ -165,11 +165,10 @@ pub const METHODS: &[Method] = &[
     m(
         "workspace.create",
         "new-workspace",
-        "Open a workspace, with one terminal or a cmux-style layout.",
+        "Open a workspace with one terminal.",
         "name?:string Its name;description?:string A description under the name;cwd?:string Where its terminals start;\
          host?:string Run its terminals on another machine's abromux server (ssh://[user@]host[:port]);\
          command?:string Typed into its first terminal;focus?:boolean Select it (default true);group?:ref A sidebar group to put it in;\
-         layout?:string A layout as JSON: splits, panes and tabs;\
          folder?:string Its own folder (absolute): $ABROMUX_WORKSPACE_DIR in its terminals, and kept with it (default cwd);\
          env?:object Environment variables for its terminals, kept with it;\
          provisional?:boolean The name is a stand-in that agents' auto-naming may replace",
@@ -353,7 +352,7 @@ pub const METHODS: &[Method] = &[
         "session.restore",
         "restore-session",
         "Reopen the workspaces of a saved session that aren't open.",
-        "from?:string stable, nightly, nightly-<name>, cmux, or a session file (default: the one this launch restored)",
+        "from?:string stable, nightly, nightly-<name>, or a session file (default: the one this launch restored)",
     ),
     m(
         "session.export",

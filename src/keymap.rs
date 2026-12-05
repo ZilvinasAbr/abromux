@@ -84,7 +84,6 @@ pub const ACTIONS: &[Act] = {
         "toggleWorkspaceGroup", Some("Collapse or Expand Group"), ToggleGroup, [(None, [])];
         "reopenPreviousSession", Some("Reopen Previous Session"), ReopenSession,
             [(None, ["cmd-shift-o"])];
-        "importCmuxSession", Some("Import cmux Session"), ImportCmuxSession, [(None, [])];
         "checkForUpdates", Some("Check for Updates"), update::CheckForUpdates, [(None, [])];
         "applyUpdateIfAvailable", Some("Apply Update (If Available)"), update::ApplyUpdate,
             [(None, [])];

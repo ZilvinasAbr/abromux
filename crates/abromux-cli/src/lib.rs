@@ -43,7 +43,7 @@ Commands:
   new-workspace [--name <title>] [--description <text>] [--cwd <path>] [--command <text>] [--focus <true|false>]
                 [--host ssh://[user@]host[:port]]                (its terminals run on that machine's abromux-server)
                 [--host <server> --folder <name>]                (in a workspace folder made there)
-                [--group <ref>] [--layout <json>|@<file>]  (build a cmux-style layout: splits, panes, tabs)
+                [--group <ref>]
   select-workspace --workspace <id|ref|index>
   close-workspace --workspace <id|ref|index>
   rename-workspace [--workspace <id|ref|index>] <title>
@@ -70,9 +70,9 @@ Commands:
   folder remove [<path>] [--force]                           (remove its worktrees, delete the folder, close the workspace;
                                                              refuses while there are changes or Docker leftovers;
                                                              {key:cleanUpWorkspaceFolder} has an agent clean up first)
-  restore-session [--from <stable|nightly|nightly-<name>|cmux|path>]
-                                                             (reopen the session this launch restored, or another one,
-                                                             cmux's included; only workspaces not already open)
+  restore-session [--from <stable|nightly|nightly-<name>|path>]
+                                                             (reopen the session this launch restored, or another one;
+                                                             only workspaces not already open)
   restore-session --export <path> [--force]                  (write the current session to a file)
   tree [--all] [--workspace <id|ref|index>]
   list-panes [--workspace <id|ref|index>]
@@ -711,12 +711,6 @@ fn dispatch(
         "list-workspaces" => ("workspace.list", |v| lines(v, workspace_line)),
         "current-workspace" => ("workspace.current", workspace_line),
         "new-workspace" => {
-            // `--layout @file.json` reads it from a file.
-            if let Some(Value::String(l)) = opts.get_mut("layout")
-                && let Some(file) = l.strip_prefix('@')
-            {
-                *l = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            }
             // The app runs elsewhere: make the directory absolute here
             // (unless it's on another host, where it means that host's).
             if !opts.contains_key("host")

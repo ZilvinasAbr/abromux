@@ -31,7 +31,7 @@ It starts about twice as fast as cmux, uses about a third of the memory, and sit
 
 ## AbroMux and cmux
 
-AbroMux follows cmux closely: the same sidebar of workspaces, split panes of terminals and browsers, agent notifications, and a CLI with the same command names, so scripts and habits carry over. It can import your cmux session. Where it goes its own way:
+AbroMux follows cmux closely: the same sidebar of workspaces, split panes of terminals and browsers, agent notifications, and a CLI with the same command names, so scripts and habits carry over. Where it goes its own way:
 
 | | AbroMux | cmux |
 |---|---|---|
@@ -88,7 +88,7 @@ Pin the tabs a workspace is about: a ticket, a merge request, a server's termina
 <td valign="top">
 
 ### ♻️ Nothing lost on restart
-Shells keep running while AbroMux is closed and come back as they were. After a reboot the layout, scrollback and agent sessions come back. Your cmux session can be imported.
+Shells keep running while AbroMux is closed and come back as they were. After a reboot the layout, scrollback and agent sessions come back.
 
 </td>
 </tr>
@@ -178,7 +178,7 @@ AbroMux runs on Wayland; [Omarchy](https://omarchy.org) (Arch and Hyprland) is t
 - **Anywhere else:** the AppImage from the [latest release](https://github.com/ZilvinasAbr/abromux/releases/latest) (`chmod +x AbroMux-*.AppImage`, then run it; it updates itself), or the tarball, unpacked into a prefix: `tar -xzf abromux-<version>-x86_64-linux.tar.gz -C ~/.local --strip-components=1`.
 - **From source:** `scripts/build-libghostty.sh && scripts/package-linux.sh` installs into `~/.local` ([guide](docs/guide.md#linux)).
 
-It needs a Vulkan driver (Mesa's is fine). Shortcuts are Linux ones (Ctrl+Shift+P for the palette, nothing on Super, which Hyprland owns), notifications go to your notification daemon (the Omarchy shell's, Mako, dunst, ...), and the tray bell is in your bar's tray once you turn it on (on Omarchy, the drawer behind the bar's `<`). The built-in browser is macOS-only: on Linux, browser tabs run [terminal-browser](https://terminal-browser.sh) when it's installed (`curl -fsSL https://terminal-browser.sh/install | bash`) and otherwise open pages in your default browser, and the browser automation commands need macOS. cmux session import is macOS-only too.
+It needs a Vulkan driver (Mesa's is fine). Shortcuts are Linux ones (Ctrl+Shift+P for the palette, nothing on Super, which Hyprland owns), notifications go to your notification daemon (the Omarchy shell's, Mako, dunst, ...), and the tray bell is in your bar's tray once you turn it on (on Omarchy, the drawer behind the bar's `<`). The built-in browser is macOS-only: on Linux, browser tabs run [terminal-browser](https://terminal-browser.sh) when it's installed (`curl -fsSL https://terminal-browser.sh/install | bash`) and otherwise open pages in your default browser, and the browser automation commands need macOS.
 
 Then, optionally, put the CLI on your PATH, connect your coding agents, and teach them the CLI:
 
@@ -187,8 +187,6 @@ sudo ln -sf /Applications/AbroMux.app/Contents/MacOS/abromux /usr/local/bin/abro
 abromux hooks install     # agent status, notifications, resume after restart
 abromux skills install    # Claude Code and Codex skills for the abromux CLI
 ```
-
-Coming from cmux? **File › Import cmux Session** brings your workspaces over.
 
 ## Script it
 

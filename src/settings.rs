@@ -30,14 +30,7 @@
 //!   "commands": [
 //!     { "title": "Run Tests", "run": "cargo test", "shortcut": "cmd-alt-t" },
 //!     { "title": "Dev Server", "run": "npm run dev", "newTab": true },
-//!     { "title": "Open Docs", "url": "https://docs.rs" },
-//!     { "title": "Web Dev", "restart": "ignore", "workspace": {
-//!       "cwd": "~/code/web",
-//!       "layout": { "direction": "horizontal", "children": [
-//!         { "pane": { "surfaces": [{ "command": "npm run dev" }] } },
-//!         { "pane": { "surfaces": [{ "type": "browser", "url": "localhost:3000" }] } }
-//!       ] }
-//!     } }
+//!     { "title": "Open Docs", "url": "https://docs.rs" }
 //!   ]
 //! }
 //! ```
@@ -48,7 +41,7 @@
 //! run.
 
 use crate::theme::pal;
-use abromux_core::{layout::WorkspaceSpec, settings::Appearance};
+use abromux_core::settings::Appearance;
 use gpui::Keystroke;
 use gpui::{Global, Rgba, rgb, rgba};
 use gpui_component::notification::Notification;
@@ -796,12 +789,10 @@ pub struct Shortcut {
 
 /// A palette command from the config file or a project's. It types `run`
 /// into the focused terminal and presses return, opens `url` in a new
-/// browser tab, or builds `workspace` (`crate::layout`). cmux's `name` and
-/// `command` work for `title` and `run`, so a `cmux.json` reads as is.
+/// browser tab, or runs a Lua `script`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Command {
-    #[serde(alias = "name")]
     pub title: String,
     /// Shown under the title in the palette.
     #[serde(default)]
@@ -809,12 +800,10 @@ pub struct Command {
     /// More words the palette finds it by.
     #[serde(default)]
     pub keywords: Vec<String>,
-    #[serde(default, alias = "command")]
+    #[serde(default)]
     pub run: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
-    pub workspace: Option<WorkspaceSpec>,
     /// A Lua script to run with `abromux do` (`~/…`, absolute, or relative
     /// to the config file's folder, or the project's).
     #[serde(default)]
@@ -825,9 +814,6 @@ pub struct Command {
     /// With `script`: its arguments (`abromux.args`).
     #[serde(default)]
     pub args: Option<serde_json::Map<String, serde_json::Value>>,
-    /// What a workspace command does when a workspace of its name is open.
-    #[serde(default)]
-    pub restart: Restart,
     /// Ask before every run.
     #[serde(default)]
     pub confirm: bool,
@@ -838,28 +824,7 @@ pub struct Command {
     pub shortcut: Option<Shortcut>,
 }
 
-/// cmux's `restart`: what to do when the command's workspace is open.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Restart {
-    /// Open another one.
-    #[default]
-    New,
-    /// Switch to it.
-    Ignore,
-    /// Close it and build it again.
-    Recreate,
-    /// Ask, then recreate.
-    Confirm,
-}
-
 impl Command {
-    /// The workspace name a workspace command opens.
-    pub fn workspace_name(&self) -> Option<&str> {
-        let w = self.workspace.as_ref()?;
-        Some(w.name.as_deref().unwrap_or(&self.title))
-    }
-
     /// What running it does, for a confirmation.
     pub fn describe(&self) -> String {
         if let Some(run) = &self.run {
@@ -874,30 +839,18 @@ impl Command {
                 None => format!("Runs the Lua script {script}"),
             };
         }
-        let Some(w) = &self.workspace else {
-            return String::new();
-        };
-        let mut lines = vec![format!(
-            "Opens the workspace “{}”.",
-            self.workspace_name().unwrap_or_default()
-        )];
-        let runs = w.commands();
-        if !runs.is_empty() {
-            lines.push(format!("Runs:\n{}", runs.join("\n")));
-        }
-        lines.join("\n")
+        String::new()
     }
 
     fn check(&self) -> Result<(), String> {
         let kinds = [
             self.run.is_some(),
             self.url.is_some(),
-            self.workspace.is_some(),
             self.script.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(format!(
-                "command {:?} needs one of \"run\", \"url\", \"workspace\" or \"script\"",
+                "command {:?} needs one of \"run\", \"url\" or \"script\"",
                 self.title
             ));
         }
@@ -906,10 +859,6 @@ impl Command {
                 "command {:?}: \"action\" and \"args\" go with \"script\"",
                 self.title
             ));
-        }
-        if let Some(w) = &self.workspace {
-            w.check()
-                .map_err(|e| format!("command {:?}: {e}", self.title))?;
         }
         Ok(())
     }
@@ -1547,11 +1496,9 @@ fn parse(text: &str) -> Result<Settings, serde_json::Error> {
     Ok(s)
 }
 
-/// A project's own commands file, looked for from a directory upward:
-/// `.abromux/config.json`, or cmux's `.cmux/cmux.json` or `cmux.json`.
-/// Only `"commands"` is read from it; other keys (cmux's `actions`, `ui`)
-/// are ignored.
-pub const PROJECT_FILES: [&str; 3] = [".abromux/config.json", ".cmux/cmux.json", "cmux.json"];
+/// A project's own commands file, looked for from a directory upward.
+/// Only `"commands"` is read from it; other keys are ignored.
+pub const PROJECT_FILES: [&str; 1] = [".abromux/config.json"];
 
 #[derive(Deserialize)]
 struct ProjectFile {
@@ -1566,12 +1513,11 @@ pub fn find_project(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The directory a project file belongs to: the one holding `.abromux/`,
-/// `.cmux/` or `cmux.json`.
+/// The directory a project file belongs to: the one holding `.abromux/`.
 pub fn project_root(file: &Path) -> &Path {
     let dir = file.parent().unwrap_or(file);
     match dir.file_name().and_then(|n| n.to_str()) {
-        Some(".abromux" | ".cmux") => dir.parent().unwrap_or(dir),
+        Some(".abromux") => dir.parent().unwrap_or(dir),
         _ => dir,
     }
 }
@@ -1902,26 +1848,25 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("needs one of"), "{e}");
-        let e = parse(r#"{"commands": [{ "title": "x", "run": "a", "workspace": {} }]}"#)
+        let e = parse(r#"{"commands": [{ "title": "x", "run": "a", "url": "b" }]}"#)
             .unwrap_err()
             .to_string();
         assert!(e.contains("needs one of"), "{e}");
     }
 
     #[test]
-    fn cmux_commands_and_project_files() {
+    fn project_files() {
         let dir = std::env::temp_dir().join(format!("abromux-project-{}", std::process::id()));
         let sub = dir.join("app/src");
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::create_dir_all(dir.join(".cmux")).unwrap();
-        let file = dir.join(".cmux/cmux.json");
+        std::fs::create_dir_all(dir.join(".abromux")).unwrap();
+        let file = dir.join(".abromux/config.json");
         std::fs::write(
             &file,
             r#"{
-              "actions": {},
+              "ui": {},
               "commands": [
-                { "name": "Build", "command": "make", "keywords": ["compile"], "confirm": true },
-                { "name": "Web", "restart": "recreate", "workspace": { "layout": { "pane": { "surfaces": [{}] } } } }
+                { "title": "Build", "run": "make", "keywords": ["compile"], "confirm": true }
               ]
             }"#,
         )
@@ -1931,13 +1876,11 @@ pub(crate) mod tests {
         let cmds = read_project(&file).unwrap();
         assert_eq!(cmds[0].0.run.as_deref(), Some("make"));
         assert!(cmds[0].0.confirm && cmds[0].1.contains("\"make\""));
-        assert_eq!(cmds[1].0.restart, Restart::Recreate);
-        assert_eq!(cmds[1].0.workspace_name(), Some("Web"));
-        // `.abromux/config.json` is closer, so it wins.
+        // A closer `.abromux/config.json` wins.
         std::fs::create_dir_all(sub.join(".abromux")).unwrap();
         std::fs::write(
             sub.join(".abromux/config.json"),
-            r#"{"commands": [{"name": "x"}]}"#,
+            r#"{"commands": [{"title": "x"}]}"#,
         )
         .unwrap();
         assert!(
