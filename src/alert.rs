@@ -95,6 +95,7 @@ pub fn confirm(window: &mut Window, cx: &mut App, c: Confirm) -> oneshot::Receiv
     if target == here {
         let focus = cx.focus_handle();
         let restore = window.focused(cx);
+        abromux_platform::window::focus_gpui(window);
         window.focus(&focus);
         cx.global_mut::<Sheets>().open = Some(open(restore, focus));
         window.refresh();
@@ -103,6 +104,7 @@ pub fn confirm(window: &mut Window, cx: &mut App, c: Confirm) -> oneshot::Receiv
             window.activate_window();
             let focus = cx.focus_handle();
             let restore = window.focused(cx);
+            abromux_platform::window::focus_gpui(window);
             window.focus(&focus);
             cx.global_mut::<Sheets>().open = Some(open(restore, focus));
             window.refresh();

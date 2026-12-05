@@ -154,9 +154,15 @@ impl Surface {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match self {
-            Surface::Terminal(t) => window.focus(&t.focus_handle(cx)),
+            Surface::Terminal(t) => {
+                abromux_platform::window::focus_gpui(window);
+                window.focus(&t.focus_handle(cx));
+            }
             Surface::Browser(b) => BrowserView::focus_address(b, window, cx),
-            Surface::Plugin(p) => window.focus(&p.focus_handle(cx)),
+            Surface::Plugin(p) => {
+                abromux_platform::window::focus_gpui(window);
+                window.focus(&p.focus_handle(cx));
+            }
         }
     }
 }

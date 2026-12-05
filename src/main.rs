@@ -621,6 +621,7 @@ impl AbroMux {
         if !restored || cwd.is_some() {
             this.new_workspace(cwd, window, cx);
         }
+        this.sync_webviews(cx);
         this.persist(window, cx);
         if std::env::var("ABROMUX_DEMO").is_ok() {
             this.demo(window, cx);
@@ -2049,6 +2050,7 @@ impl AbroMux {
             },
         )
         .detach();
+        abromux_platform::window::focus_gpui(window);
         focus_selected(&input, window, cx);
         self.renaming = Some((id, input));
         cx.notify();
@@ -2085,6 +2087,7 @@ impl AbroMux {
             },
         )
         .detach();
+        abromux_platform::window::focus_gpui(window);
         focus_selected(&input, window, cx);
         self.renaming_tab = Some((id, input));
         cx.notify();
@@ -2099,6 +2102,7 @@ impl AbroMux {
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_webviews(cx);
         if let Some(s) = self
             .workspaces
             .get(self.active)

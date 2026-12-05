@@ -10,6 +10,8 @@ const UNSUPPORTED: Error = "not supported on Linux";
 
 pub fn begin_drag(_window: &impl HasWindowHandle) {}
 
+pub fn focus_gpui(_window: &impl HasWindowHandle) {}
+
 pub fn number(_window: &impl HasWindowHandle) -> Result<isize, Error> {
     Err(UNSUPPORTED)
 }

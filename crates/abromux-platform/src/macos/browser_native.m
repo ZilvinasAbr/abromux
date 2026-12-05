@@ -485,11 +485,44 @@ static NSView *GPUIView(NSView *v) {
     return nil;
 }
 
-static BOOL InWebView(NSResponder *r) {
+static WKWebView *WebViewOf(NSResponder *r) {
     for (NSView *v = [r isKindOfClass:NSView.class] ? (NSView *)r : nil; v; v = v.superview) {
-        if ([v isKindOfClass:WKWebView.class]) return YES;
+        if ([v isKindOfClass:WKWebView.class]) return (WKWebView *)v;
     }
-    return NO;
+    return nil;
+}
+
+static BOOL InWebView(NSResponder *r) {
+    return WebViewOf(r) != nil;
+}
+
+/// Set while `abx_webview_focus` explicitly hands keyboard focus to a page.
+static __weak WKWebView *gAllowFocusWebView = nil;
+
+static BOOL IsClickInWebView(NSWindow *w, WKWebView *wv) {
+    NSEvent *ev = NSApp.currentEvent;
+    if (!ev || ev.window != w) return NO;
+    switch (ev.type) {
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeRightMouseDown:
+        case NSEventTypeOtherMouseDown:
+            break;
+        default:
+            return NO;
+    }
+    NSPoint p = [wv convertPoint:ev.locationInWindow fromView:nil];
+    return NSPointInRect(p, wv.bounds);
+}
+
+/// Give `webview` native keyboard focus, if it is visible.
+void abx_webview_focus(void *webview) {
+    WKWebView *wv = (__bridge WKWebView *)webview;
+    if (!wv || wv.isHiddenOrHasHiddenAncestor) return;
+    NSWindow *w = wv.window;
+    if (!w) return;
+    gAllowFocusWebView = wv;
+    [w makeFirstResponder:wv];
+    gAllowFocusWebView = nil;
 }
 
 /// A key from the function-key block (arrows, F1…, Home, Page Up…).
@@ -505,9 +538,25 @@ static BOOL IsFunctionKey(NSEvent *e) {
 /// offer them to gpui's view first: one the app handles (⌘T, ⌘W, ⌘=, ⌘⇧P…)
 /// stops there, anything else (⌘C, a site's own shortcuts) goes on to the page.
 /// Function keys (arrows, Home…) go to the page only: see below.
+/// Also keep hidden or unfocused pages from stealing `NSWindow.firstResponder`
+/// behind gpui's back (e.g. `autofocus` or JS `.focus()` while restoring tabs
+/// or while another pane has focus).
 void abx_page_shortcuts_install(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+      Method mfr = class_getInstanceMethod(NSWindow.class, @selector(makeFirstResponder:));
+      if (mfr) {
+          BOOL (*orig)(id, SEL, NSResponder *) = (void *)method_getImplementation(mfr);
+          method_setImplementation(mfr, imp_implementationWithBlock(^BOOL(NSWindow *me, NSResponder *r) {
+            WKWebView *wv = WebViewOf(r);
+            if (wv && Bridge((__bridge void *)wv) != nil) {
+                if (wv.isHiddenOrHasHiddenAncestor) return NO;
+                WKWebView *cur = WebViewOf(me.firstResponder);
+                if (cur != wv && gAllowFocusWebView != wv && !IsClickInWebView(me, wv)) return NO;
+            }
+            return orig(me, @selector(makeFirstResponder:), r);
+          }));
+      }
       // A function key the page leaves alone (Home in a text field, say)
       // comes back up the responder chain to gpui's view, and its input
       // context then has WebKit type the key's raw code. The page had its
