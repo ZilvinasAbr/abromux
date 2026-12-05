@@ -20,6 +20,10 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
 };
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 /// How far a group's workspaces sit in from the sidebar's edge.
 const GROUP_INDENT: f32 = 18.;
@@ -28,6 +32,135 @@ const GROUP_INDENT: f32 = 18.;
 const TITLE_LINE: f32 = 20.;
 /// The most description lines a row shows.
 const DESCRIPTION_LINES: usize = 6;
+/// How long a row's hover look (its tint and its × or + button) takes to
+/// fade all the way in or out.
+const HOVER_FADE: Duration = Duration::from_millis(180);
+
+/// Moves at once, so it doesn't feel late, then settles: gentler than
+/// `ease_out_quint`, which is all but done in a few frames.
+fn ease_out_cubic(t: f32) -> f32 {
+    1. - (1. - t).powi(3)
+}
+
+/// A sidebar row that fades its hover look in and out.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverRow {
+    Workspace(usize),
+    Group(usize),
+}
+
+/// Rows the mouse is over or has just left.
+#[derive(Default)]
+pub struct HoverFades {
+    rows: HashMap<HoverRow, HoverFade>,
+    /// Counts changes, so each fade is a new animation.
+    changes: usize,
+}
+
+/// A row's hover look fading in (`on`) or out, from how far in it was
+/// when the mouse came or went, so turning back midway doesn't jump.
+#[derive(Clone, Copy)]
+struct HoverFade {
+    on: bool,
+    from: f32,
+    at: Instant,
+    n: usize,
+}
+
+impl HoverFade {
+    fn to(&self) -> f32 {
+        if self.on { 1. } else { 0. }
+    }
+
+    /// A partial fade takes its share of the full one's time.
+    fn duration(&self) -> Duration {
+        HOVER_FADE.mul_f32((self.to() - self.from).abs().max(0.01))
+    }
+
+    fn progress(&self) -> f32 {
+        (self.at.elapsed().as_secs_f32() / self.duration().as_secs_f32()).min(1.)
+    }
+
+    /// How far in the hover look is now, 0 to 1.
+    fn level(&self) -> f32 {
+        self.from + (self.to() - self.from) * ease_out_cubic(self.progress())
+    }
+}
+
+impl HoverFades {
+    fn set(&mut self, row: HoverRow, on: bool) -> bool {
+        let old = self.rows.get(&row);
+        if old.is_some_and(|f| f.on == on) || (old.is_none() && !on) {
+            return false;
+        }
+        let from = old.map_or(0., HoverFade::level);
+        self.changes += 1;
+        self.rows.insert(
+            row,
+            HoverFade {
+                on,
+                from,
+                at: Instant::now(),
+                n: self.changes,
+            },
+        );
+        true
+    }
+
+    /// `el` faded with `row`'s hover: hidden (not just transparent, so
+    /// it takes no clicks) once it has faded out.
+    fn apply<E: IntoElement + Styled + 'static>(
+        &self,
+        row: HoverRow,
+        part: &'static str,
+        el: E,
+    ) -> AnyElement {
+        self.fade(row, part, el, false)
+    }
+
+    /// `el` fading out as `row`'s hover look fades in, and back: what the
+    /// hover look takes the place of.
+    fn apply_inverse<E: IntoElement + Styled + 'static>(
+        &self,
+        row: HoverRow,
+        part: &'static str,
+        el: E,
+    ) -> AnyElement {
+        self.fade(row, part, el, true)
+    }
+
+    fn fade<E: IntoElement + Styled + 'static>(
+        &self,
+        row: HoverRow,
+        part: &'static str,
+        el: E,
+        inverse: bool,
+    ) -> AnyElement {
+        let flip = |x: f32| if inverse { 1. - x } else { x };
+        match self.rows.get(&row).copied() {
+            Some(f) if f.progress() < 1. => {
+                let (from, to) = (flip(f.from), flip(f.to()));
+                el.with_animation(
+                    (part, f.n),
+                    Animation::new(f.duration()).with_easing(ease_out_cubic),
+                    move |el, t| el.opacity(from + (to - from) * t),
+                )
+                .into_any_element()
+            }
+            Some(f) if f.on != inverse => el.into_any_element(),
+            None if inverse => el.into_any_element(),
+            _ => el.invisible().into_any_element(),
+        }
+    }
+}
+
+impl AbroMux {
+    fn set_hover(&mut self, row: HoverRow, on: bool, cx: &mut Context<Self>) {
+        if self.hover_fades.set(row, on) {
+            cx.notify();
+        }
+    }
+}
 
 /// A workspace row being dragged.
 #[derive(Clone)]
@@ -1317,7 +1450,13 @@ impl AbroMux {
             .text_size(px(11. * z))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(g.color.map_or(rgb(pal().muted), rgb))
-            .hover(|s| s.bg(rgba(pal().hover)))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                this.set_hover(HoverRow::Group(gid), *on, cx)
+            }))
+            .child(
+                self.hover_fades
+                    .apply(HoverRow::Group(gid), "group-hover-bg", hover_tint(6.)),
+            )
             // On release, not press, so dragging the header doesn't fold
             // or unfold it (a drag cancels the click).
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1406,19 +1545,21 @@ impl AbroMux {
                     .child(count.to_string()),
             )
             .child(
-                div()
-                    .id(("group-new", gid))
-                    .invisible()
-                    .group_hover(group, |s| s.visible())
-                    .flex_none()
-                    .rounded(px(4.))
-                    .p(px(2.))
-                    .hover(|s| s.bg(tint(0x22)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.new_workspace_in_group(gid, window, cx)
-                    }))
-                    .child(icon("plus").size(px(11. * z)).text_color(rgb(pal().muted))),
+                self.hover_fades.apply(
+                    HoverRow::Group(gid),
+                    "group-new-fade",
+                    div()
+                        .id(("group-new", gid))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .p(px(2.))
+                        .hover(|s| s.bg(tint(0x22)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.new_workspace_in_group(gid, window, cx)
+                        }))
+                        .child(icon("plus").size(px(11. * z)).text_color(rgb(pal().muted))),
+                ),
             )
             .context_menu(move |menu, window, cx| {
                 crate::browser::track_menu(window, cx);
@@ -1428,18 +1569,9 @@ impl AbroMux {
     }
 
     /// A workspace row's ✕, shown while the pointer is over the row.
-    fn close_button(
-        &self,
-        id: usize,
-        group: &SharedString,
-        z: f32,
-        color: Rgba,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        div()
+    fn close_button(&self, id: usize, z: f32, color: Rgba, cx: &mut Context<Self>) -> AnyElement {
+        let button = div()
             .id(("ws-close", id))
-            .invisible()
-            .group_hover(group.clone(), |s| s.visible())
             .flex_none()
             .rounded(px(4.))
             .p(px(2.))
@@ -1450,7 +1582,9 @@ impl AbroMux {
                     this.request_close_workspace(i, window, cx)
                 }
             }))
-            .child(icon("x").size(px(11. * z)).text_color(color))
+            .child(icon("x").size(px(11. * z)).text_color(color));
+        self.hover_fades
+            .apply(HoverRow::Workspace(id), "ws-close-fade", button)
     }
 
     fn render_workspace_row(&self, i: usize, ws: &Workspace, cx: &mut Context<Self>) -> AnyElement {
@@ -1591,7 +1725,17 @@ impl AbroMux {
             .rounded(px(7.))
             .cursor_pointer()
             .when_some(bg, |s, bg| s.bg(bg))
-            .when(!filled, |s| s.hover(|s| s.bg(rgba(pal().hover))))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                this.set_hover(HoverRow::Workspace(id), *on, cx)
+            }))
+            // A filled row keeps its fill under the mouse.
+            .when(!filled, |s| {
+                s.child(self.hover_fades.apply(
+                    HoverRow::Workspace(id),
+                    "ws-hover-bg",
+                    hover_tint(7.),
+                ))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -1751,18 +1895,21 @@ impl AbroMux {
                                 .flex_none()
                                 .flex()
                                 .items_center()
-                                .child(self.close_button(id, &group, z, sub, cx))
+                                .child(self.close_button(id, z, sub, cx))
                                 .when(working, |d| {
                                     d.child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .bottom_0()
-                                            .right_0()
-                                            .flex()
-                                            .items_center()
-                                            .group_hover(group.clone(), |s| s.invisible())
-                                            .child(crate::activity::working_dots(z, sub)),
+                                        self.hover_fades.apply_inverse(
+                                            HoverRow::Workspace(id),
+                                            "ws-dots-fade",
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .right_0()
+                                                .flex()
+                                                .items_center()
+                                                .child(crate::activity::working_dots(z, sub)),
+                                        ),
                                     )
                                 }),
                         )
@@ -2051,10 +2198,41 @@ impl AbroMux {
     }
 }
 
+/// A row's hover tint, under its content, so it can fade.
+fn hover_tint(radius: f32) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .rounded(px(radius))
+        .bg(rgba(pal().hover))
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in.
-    use super::short_path;
+    use super::{HoverFades, HoverRow, short_path};
+
+    #[test]
+    fn hover_fade_turns_back_from_where_it_was() {
+        let row = HoverRow::Workspace(1);
+        let mut fades = HoverFades::default();
+        // Leaving a row that never faded in starts nothing.
+        assert!(!fades.set(row, false));
+        assert!(fades.set(row, true));
+        // Still the same way: no new fade.
+        assert!(!fades.set(row, true));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let level = fades.rows[&row].level();
+        assert!(level > 0. && level < 1., "{level}");
+        // Leaving midway fades out from there, over a shorter time.
+        assert!(fades.set(row, false));
+        let out = fades.rows[&row];
+        assert!((out.from - level).abs() < 0.05);
+        assert!(out.duration() < super::HOVER_FADE);
+    }
 
     #[test]
     fn paths() {
