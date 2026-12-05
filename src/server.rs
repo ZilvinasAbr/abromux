@@ -4478,7 +4478,9 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_layout(&self.workspaces[wi].root, layout) {
+        if self.workspaces[wi].tab_count() == 1
+            && self.has_layout(&self.workspaces[wi].root, layout)
+        {
             return;
         }
         let number =
@@ -4539,7 +4541,11 @@ impl AbroMux {
             // A model with no tabs: the workspace stays as it is.
             return;
         };
-        self.workspaces[wi].root = root;
+        // Another client's layout has no window tabs: it all goes in one.
+        let w = &mut self.workspaces[wi];
+        w.root = root;
+        w.win_tabs = vec![None];
+        w.active_tab = 0;
         // What it no longer names is set aside: another workspace in the
         // same change may take it (follow_model closes the rest).
         let ws_id = self.workspaces[wi].id;
@@ -4733,7 +4739,18 @@ impl AbroMux {
                         .group
                         .and_then(|g| self.groups.iter().find(|x| x.id == g))
                         .map(|g| g.name.clone()),
-                    layout: node(&w.root, &tab),
+                    // The model has one tree per workspace: window tabs
+                    // past the first go in as splits, so their terminals
+                    // stay known to the server.
+                    layout: {
+                        let n = w.tab_count();
+                        let at = |i| node(w.tab_root(i).unwrap(), &tab);
+                        (0..n - 1).rev().fold(at(n - 1), |rest, i| m::Node::Split {
+                            vertical: false,
+                            ratio: 0.5,
+                            children: Box::new([at(i), rest]),
+                        })
+                    },
                     status: w
                         .status
                         .iter()

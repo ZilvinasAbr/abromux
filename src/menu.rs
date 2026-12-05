@@ -10,7 +10,8 @@ use crate::{
     NewClaudeChat, NewFolderWorkspace, NewGroup, NewTerminal, NewWorkspace, NextTab, NextWorkspace,
     OpenConfig, OpenInitLua, OpenSettings, PrevTab, PrevWorkspace, Quit, ReloadConfig, RenameTab,
     RenameWorkspace, ReopenSession, SplitDown, SplitRight, ToggleActivity, ToggleClaudeView,
-    ToggleGroup, ToggleSidebar, ToggleUnread, ToggleWorkspaceUnread, ToggleZoom, Ungroup,
+    ToggleGroup, TogglePaneLayout, ToggleSidebar, ToggleUnread, ToggleWorkspaceUnread, ToggleZoom,
+    Ungroup,
     WorkspaceSwitcher, browser, channel, terminal,
 };
 use gpui::*;
@@ -191,6 +192,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Show Activity", ToggleActivity),
                 MenuItem::action("Toggle Pane Zoom", ToggleZoom),
+                MenuItem::action("Toggle Layout: Tabs in Panes ↔ Panes in Tabs", TogglePaneLayout),
                 MenuItem::action("Flash Focused Pane", FlashPane),
                 MenuItem::separator(),
                 MenuItem::action("Increase Font Size", terminal::IncreaseFontSize),

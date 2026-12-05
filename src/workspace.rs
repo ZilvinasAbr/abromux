@@ -213,6 +213,11 @@ impl Node {
         Panes(vec![self])
     }
 
+    /// Whether pane `id` is in this tree.
+    pub fn has_pane(&self, id: usize) -> bool {
+        self.panes().any(|p| p.id == id)
+    }
+
     pub fn pane_mut(&mut self, id: usize) -> Option<&mut Pane> {
         match self {
             Node::Leaf(p) => (p.id == id).then_some(p),
@@ -450,11 +455,17 @@ pub struct Workspace {
     /// The server on another machine its new terminals start on
     /// (`ssh://host`, `abromux new-workspace --host`); None for this one.
     pub host: Option<String>,
+    /// The shown window tab's split tree. Each workspace has window tabs
+    /// (as Ghostty's): one is shown, in `root`/`focused_pane`/`zoom`; the
+    /// others wait in `win_tabs`, whose slot `active_tab` is None.
     pub root: Node,
     pub focused_pane: usize,
     /// The pane filling the workspace (⌘⇧↩), hiding the others. Only holds
     /// while that pane keeps focus; see [`zoomed`](Self::zoomed).
     pub zoom: Option<usize>,
+    /// Every window tab in order; the shown one's slot is None.
+    pub win_tabs: Vec<Option<WinTab>>,
+    pub active_tab: usize,
     /// Sidebar pills from `set-status` and agent hooks, in the order first set.
     pub status: Vec<Status>,
     pub progress: Option<Progress>,
@@ -469,6 +480,13 @@ pub struct Workspace {
     /// `track_focus` last saw.
     prev_pane: Option<usize>,
     seen_pane: usize,
+}
+
+/// A window tab not shown: its split tree, kept as it was.
+pub struct WinTab {
+    pub root: Node,
+    pub focused_pane: usize,
+    pub zoom: Option<usize>,
 }
 
 /// A pinned tab taken out of the layout. Its terminal, page or plugin
@@ -489,8 +507,137 @@ pub use abromux_core::color::parse_rgb as parse_color;
 impl Workspace {
     /// Its panes, in layout order. Callers go through these rather than
     /// walking `root`, which is for code that changes the layout itself.
+    /// Every window tab's, shown one or not.
     pub fn panes(&self) -> Panes<'_> {
+        let mut stack: Vec<&Node> = Vec::new();
+        for (i, t) in self.win_tabs.iter().enumerate().rev() {
+            match t {
+                Some(t) => stack.push(&t.root),
+                None if i == self.active_tab => stack.push(&self.root),
+                None => {}
+            }
+        }
+        if stack.is_empty() {
+            stack.push(&self.root);
+        }
+        Panes(stack)
+    }
+
+    /// The shown window tab's panes.
+    pub fn shown_panes(&self) -> Panes<'_> {
         self.root.panes()
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.win_tabs.len().max(1)
+    }
+
+    /// The window tab holding pane `id`.
+    pub fn tab_of_pane(&self, id: usize) -> Option<usize> {
+        if self.root.has_pane(id) {
+            return Some(self.active_tab);
+        }
+        self.win_tabs
+            .iter()
+            .position(|t| t.as_ref().is_some_and(|t| t.root.has_pane(id)))
+    }
+
+    /// Show window tab `i`.
+    pub fn activate_tab(&mut self, i: usize) -> bool {
+        if i == self.active_tab || i >= self.win_tabs.len() {
+            return false;
+        }
+        let t = self.win_tabs[i].take().expect("inactive tab is stored");
+        let old = WinTab {
+            root: std::mem::replace(&mut self.root, t.root),
+            focused_pane: std::mem::replace(&mut self.focused_pane, t.focused_pane),
+            zoom: std::mem::replace(&mut self.zoom, t.zoom),
+        };
+        self.win_tabs[self.active_tab] = Some(old);
+        self.active_tab = i;
+        true
+    }
+
+    /// Add a window tab after the shown one, holding `pane`, and show it.
+    pub fn new_tab(&mut self, pane: Pane) {
+        let focused = pane.id;
+        if self.win_tabs.is_empty() {
+            self.win_tabs.push(None);
+            self.active_tab = 0;
+        }
+        let at = self.active_tab + 1;
+        self.win_tabs.insert(
+            at,
+            Some(WinTab {
+                root: Node::Leaf(pane),
+                focused_pane: focused,
+                zoom: None,
+            }),
+        );
+        self.activate_tab(at);
+    }
+
+    /// Move the shown window tab by `delta` places.
+    pub fn move_active_tab(&mut self, delta: isize) -> bool {
+        let n = self.win_tabs.len() as isize;
+        let to = self.active_tab as isize + delta;
+        if n < 2 || to < 0 || to >= n {
+            return false;
+        }
+        self.win_tabs.swap(self.active_tab, to as usize);
+        self.active_tab = to as usize;
+        true
+    }
+
+    /// The panes of window tab `i`.
+    pub fn tab_root(&self, i: usize) -> Option<&Node> {
+        if i == self.active_tab {
+            return Some(&self.root);
+        }
+        self.win_tabs.get(i)?.as_ref().map(|t| &t.root)
+    }
+
+    /// The focused pane of window tab `i`.
+    pub fn tab_focused_pane(&self, i: usize) -> Option<usize> {
+        if i == self.active_tab {
+            return Some(self.focused_pane);
+        }
+        self.win_tabs.get(i)?.as_ref().map(|t| t.focused_pane)
+    }
+
+    /// Drop window tab `i`, which has to be empty or about to be: shows its
+    /// neighbor if it was shown. False if it's the only one.
+    fn drop_tab(&mut self, i: usize) -> bool {
+        if self.win_tabs.len() < 2 {
+            return false;
+        }
+        if i == self.active_tab {
+            let next = if i + 1 < self.win_tabs.len() { i + 1 } else { i - 1 };
+            self.activate_tab(next);
+        }
+        self.win_tabs.remove(i);
+        if self.active_tab > i {
+            self.active_tab -= 1;
+        }
+        true
+    }
+
+    /// Show the window tab of the focused pane, if focus moved to another.
+    pub fn reveal_focus(&mut self) {
+        if self.root.has_pane(self.focused_pane) {
+            return;
+        }
+        let want = self.focused_pane;
+        if let Some(i) = self.tab_of_pane(want) {
+            // The tab left keeps the pane it had focused.
+            self.focused_pane = if self.root.has_pane(self.seen_pane) {
+                self.seen_pane
+            } else {
+                self.root.panes().next().map_or(0, |p| p.id)
+            };
+            self.activate_tab(i);
+            self.focused_pane = want;
+        }
     }
 
     /// Every tab of every pane.
@@ -503,7 +650,13 @@ impl Workspace {
     }
 
     pub fn pane_mut(&mut self, id: usize) -> Option<&mut Pane> {
-        self.root.pane_mut(id)
+        if self.root.has_pane(id) {
+            return self.root.pane_mut(id);
+        }
+        self.win_tabs
+            .iter_mut()
+            .flatten()
+            .find_map(|t| t.root.pane_mut(id))
     }
 
     pub fn new(id: usize, custom_name: Option<String>, root: Node, focused_pane: usize) -> Self {
@@ -521,6 +674,8 @@ impl Workspace {
             root,
             focused_pane,
             zoom: None,
+            win_tabs: vec![None],
+            active_tab: 0,
             status: vec![],
             progress: None,
             log: vec![],
@@ -534,6 +689,7 @@ impl Workspace {
     /// Notice a change of `focused_pane` since the last call. Focus moves in
     /// many places; this runs on every render, which follows each of them.
     pub fn track_focus(&mut self) {
+        self.reveal_focus();
         if self.seen_pane != self.focused_pane {
             self.prev_pane = Some(std::mem::replace(&mut self.seen_pane, self.focused_pane));
         }
@@ -598,7 +754,7 @@ impl Workspace {
 
     /// Whether pane `id` is on screen: every pane is, unless another is zoomed.
     pub fn shows(&self, id: usize) -> bool {
-        self.zoom.is_none_or(|z| z == id)
+        self.root.has_pane(id) && self.zoom.is_none_or(|z| z == id)
     }
 
     pub fn focused_surface(&self) -> Option<&Surface> {
@@ -674,11 +830,12 @@ impl Workspace {
         let has = |pane| self.panes().any(|p| p.id == pane);
         match to {
             // A pane's only tab can't be split off it or reordered within it.
-            TabDrop::Tabs { pane, .. } | TabDrop::Split { pane, .. } => {
-                has(pane) && !(pane == from && alone)
-            }
+            TabDrop::Tabs { pane, .. } => has(pane) && !(pane == from && alone),
+            TabDrop::Split { pane, .. } => self.root.has_pane(pane) && !(pane == from && alone),
             // Nor can a one-pane workspace's only tab move to an edge.
-            TabDrop::Edge(_) => !(alone && matches!(self.root, Node::Leaf(_))),
+            TabDrop::Edge(_) => {
+                !(alone && matches!(self.root, Node::Leaf(_)) && self.root.has_pane(from))
+            }
         }
     }
 
@@ -699,14 +856,14 @@ impl Workspace {
         let (from, idx, count) = self.find_tab(id).unwrap();
         let alone = count == 1;
 
-        let src = self.root.pane_mut(from).unwrap();
+        let src = self.pane_mut(from).unwrap();
         let surface = src.tabs.remove(idx);
         if src.active > idx || src.active >= src.tabs.len() {
             src.active = src.active.saturating_sub(1);
         }
         let dest = match to {
             TabDrop::Tabs { pane, index } => {
-                let p = self.root.pane_mut(pane).unwrap();
+                let p = self.pane_mut(pane).unwrap();
                 // The tab's own removal shifts later slots in its pane.
                 let at = if pane == from && index > idx {
                     index - 1
@@ -747,8 +904,13 @@ impl Workspace {
             }
         };
         if alone {
-            // Not the root leaf: the drop always leaves another pane.
-            self.root.remove(from);
+            if self.root.has_pane(from) {
+                // Not the root leaf: the drop always leaves another pane.
+                self.root.remove(from);
+            } else {
+                // From another window tab, which closes if that emptied it.
+                self.remove_pane(from);
+            }
         }
         self.focused_pane = dest;
         true
@@ -758,15 +920,34 @@ impl Workspace {
     /// before it (in order) takes focus, or the new first pane if it was
     /// first. False, and no change, if it's the root leaf.
     pub fn remove_pane(&mut self, pane: usize) -> bool {
-        let order: Vec<usize> = self.panes().map(|p| p.id).collect();
+        // In a window tab not shown: close that tab if it was its last pane.
+        if !self.root.has_pane(pane) {
+            let Some(i) = self.tab_of_pane(pane) else {
+                return false;
+            };
+            let t = self.win_tabs[i].as_mut().unwrap();
+            if !t.root.remove(pane) {
+                return self.drop_tab(i);
+            }
+            if t.focused_pane == pane {
+                t.focused_pane = t.root.panes().next().unwrap().id;
+            }
+            return true;
+        }
+        let order: Vec<usize> = self.root.panes().map(|p| p.id).collect();
         if !self.root.remove(pane) {
+            // The shown tab's last pane: close the tab, if there's another.
+            if self.drop_tab(self.active_tab) {
+                self.zoom = None;
+                return true;
+            }
             return false;
         }
         if self.focused_pane == pane {
             let at = order.iter().position(|&id| id == pane).unwrap_or(0);
             self.focused_pane = match at.checked_sub(1) {
                 Some(prev) => order[prev],
-                None => self.panes().next().unwrap().id,
+                None => self.root.panes().next().unwrap().id,
             };
         }
         true
@@ -782,7 +963,7 @@ impl Workspace {
     /// empty, and the second value is true: the caller closes the workspace.
     pub fn detach_tab(&mut self, id: EntityId) -> Option<(Surface, bool)> {
         let (from, idx, count) = self.find_tab(id)?;
-        let src = self.root.pane_mut(from)?;
+        let src = self.pane_mut(from)?;
         let surface = src.tabs.remove(idx);
         if src.active > idx || src.active >= src.tabs.len() {
             src.active = src.active.saturating_sub(1);
@@ -805,7 +986,7 @@ impl Workspace {
         index: usize,
         surface: Surface,
     ) -> Result<(), Surface> {
-        let Some(p) = self.root.pane_mut(pane) else {
+        let Some(p) = self.pane_mut(pane) else {
             return Err(surface);
         };
         let at = index.min(p.tabs.len());
@@ -1103,6 +1284,44 @@ mod tests {
     }
     fn ids(n: &Node) -> Vec<usize> {
         n.panes().map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn window_tabs_hold_their_own_trees() {
+        let mut ws = Workspace::new(1, None, Node::Leaf(pane(1)), 1);
+        assert_eq!(ws.tab_count(), 1);
+        ws.new_tab(pane(2));
+        assert_eq!((ws.tab_count(), ws.active_tab, ws.focused_pane), (2, 1, 2));
+        assert!(ws.root.split(2, Axis::Horizontal, false, pane(3), 100).is_ok());
+        // Every tab's panes, in tab order; only the shown tab's are shown.
+        assert_eq!(ws.panes().map(|p| p.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(ws.shown_panes().map(|p| p.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(ws.shows(3) && !ws.shows(1));
+        assert!(ws.pane_mut(1).is_some());
+        assert_eq!(ws.tab_of_pane(3), Some(1));
+
+        // Focusing a pane of another tab shows that tab.
+        ws.focused_pane = 1;
+        ws.reveal_focus();
+        assert_eq!((ws.active_tab, ws.focused_pane), (0, 1));
+        assert_eq!(ws.tab_focused_pane(1), Some(2));
+
+        // Closing a tab's last pane closes the tab, not the workspace.
+        assert!(ws.remove_pane(1));
+        assert_eq!((ws.tab_count(), ws.active_tab), (1, 0));
+        assert_eq!(ws.shown_panes().map(|p| p.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(ws.remove_pane(3));
+        assert!(!ws.remove_pane(2), "the last pane of the last tab stays");
+    }
+
+    #[test]
+    fn closing_a_hidden_tabs_last_pane_keeps_the_shown_one() {
+        let mut ws = Workspace::new(1, None, Node::Leaf(pane(1)), 1);
+        ws.new_tab(pane(2));
+        ws.new_tab(pane(3));
+        assert_eq!(ws.active_tab, 2);
+        assert!(ws.remove_pane(1));
+        assert_eq!((ws.tab_count(), ws.active_tab, ws.focused_pane), (2, 1, 3));
     }
 
     #[test]

@@ -116,6 +116,8 @@ fn workspace(ws: &Value) -> Option<WorkspaceState> {
         pinned: vec![],
         focused: focused.unwrap_or(0),
         root,
+        tabs: vec![],
+        active_tab: 0,
     })
 }
 

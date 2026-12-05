@@ -192,11 +192,20 @@ impl AbroMux {
                 group: ws
                     .group
                     .and_then(|g| self.groups.iter().position(|x| x.id == g)),
-                focused: ws
-                    .panes()
-                    .position(|p| p.id == ws.focused_pane)
-                    .unwrap_or(0),
-                root: node_state(&ws.root, scrollback, &self.surface_refs, cx),
+                focused: tab_focus(ws, 0),
+                root: node_state(ws.tab_root(0).unwrap(), scrollback, &self.surface_refs, cx),
+                tabs: (1..ws.tab_count())
+                    .map(|i| abromux_core::session::WinTabState {
+                        focused: tab_focus(ws, i),
+                        root: node_state(
+                            ws.tab_root(i).unwrap(),
+                            scrollback,
+                            &self.surface_refs,
+                            cx,
+                        ),
+                    })
+                    .collect(),
+                active_tab: ws.active_tab,
             })
             .collect();
         Session {
@@ -234,6 +243,9 @@ impl AbroMux {
         let mut kept = session.clone();
         for w in &mut kept.workspaces {
             drop_scrollback(&mut w.root);
+            for t in &mut w.tabs {
+                drop_scrollback(&mut t.root);
+            }
         }
         let group_ids = self.new_groups(&session.groups, |_| None);
         let ids = self.add_workspaces(session.workspaces, &group_ids, window, cx);
@@ -407,6 +419,9 @@ impl AbroMux {
         // Held shells keep their surface numbers: leave those free.
         for ws in &states {
             self.next_surface = self.next_surface.max(ws.root.max_surface());
+            for t in &ws.tabs {
+                self.next_surface = self.next_surface.max(t.root.max_surface());
+            }
             for p in &ws.pinned {
                 self.next_surface = self.next_surface.max(p.max_surface());
             }
@@ -434,6 +449,22 @@ impl AbroMux {
             self.building_env = state.env.clone();
             self.building_host = state.host.clone();
             let root = self.build_node(state.root, id, window, cx);
+            let mut extra = vec![];
+            for t in state.tabs {
+                if let Some(r) = self.build_node(t.root, id, window, cx) {
+                    let panes: Vec<usize> = r.panes().map(|p| p.id).collect();
+                    let f = panes.get(t.focused).or(panes.first()).copied().unwrap_or(0);
+                    extra.push((r, f));
+                }
+            }
+            let (root, state_focused) = match root {
+                Some(r) => (Some(r), state.focused),
+                None if !extra.is_empty() => {
+                    let (r, _) = extra.remove(0);
+                    (Some(r), 0)
+                }
+                None => (None, 0),
+            };
             self.building_home = None;
             self.building_env.clear();
             self.building_host = None;
@@ -443,11 +474,19 @@ impl AbroMux {
             };
             let panes: Vec<usize> = root.panes().map(|p| p.id).collect();
             let focused_pane = panes
-                .get(state.focused)
+                .get(state_focused)
                 .or(panes.first())
                 .copied()
                 .unwrap_or(0);
             let mut ws = Workspace::new(id, state.name, root, focused_pane);
+            for (root, focused_pane) in extra {
+                ws.win_tabs.push(Some(crate::workspace::WinTab {
+                    root,
+                    focused_pane,
+                    zoom: None,
+                }));
+            }
+            ws.activate_tab(state.active_tab);
             ws.auto_title = state.auto_name;
             ws.name_surface = state.name_surface;
             ws.description = state.description;
@@ -825,4 +864,12 @@ fn tab_state(s: &Surface, scrollback: bool, refs: &Refs, cx: &App) -> TabState {
             name: p.custom_title(),
         },
     }
+}
+
+/// Index of window tab `i`'s focused pane in its tree's order.
+fn tab_focus(ws: &Workspace, i: usize) -> usize {
+    let (Some(root), Some(f)) = (ws.tab_root(i), ws.tab_focused_pane(i)) else {
+        return 0;
+    };
+    root.panes().position(|p| p.id == f).unwrap_or(0)
 }

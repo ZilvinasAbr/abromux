@@ -408,12 +408,13 @@ abromux's own settings live in `~/.config/abromux/config.json` (or `$XDG_CONFIG_
     "resizeStep": 20,
     "dividerColor": "#3a3935",
     "focusBorderColor": null,
-    "openLinksIn": "samePane"
+    "openLinksIn": "samePane",
+    "layout": "tabsInPanes"
   }
 }
 ```
 
-`openLinksIn` is where a web page or Markdown file ⌘-clicked in a terminal opens: `"samePane"` (the default) as a new tab in the terminal's own pane, `"newPane"` in a pane to the right of the terminal (a new tab there if that pane already shows one). Settings has it under Panes › Open links in. `resizeStep` is how many pixels ⌃⇧H/J/K/L and `resize-pane` move a divider. `dividerColor` is the line between split panes, and `focusBorderColor` a border around the focused one: none by default, since unfocused panes are dimmed. Colors are `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Unknown keys are errors, so a typo doesn't go unnoticed. A nightly is the exception: it leaves out keys it doesn't know and says which in a warning, since nightlies built from different branches all read this one file (`abromux config check` still refuses them).
+`openLinksIn` is where a web page or Markdown file ⌘-clicked in a terminal opens: `"samePane"` (the default) as a new tab in the terminal's own pane, `"newPane"` in a pane to the right of the terminal (a new tab there if that pane already shows one). Settings has it under Panes › Open links in. `layout` is how tabs and splits nest: `"tabsInPanes"` (the default) splits a workspace into panes that each have their own tabs; `"panesInTabs"` gives a workspace tabs along the top, as Ghostty or iTerm do, each split into its own panes. There ⌘T opens a new tab, ⌘D splits the shown one, ⌃Tab and ⌃1–9 switch tabs, closing a tab's last pane closes the tab, and a pane shows a tab bar only when it holds more than one tab. Dragging a tab onto another shows it, to drop it into its panes; dropping a pane's tab on the strip's + gives it a tab of its own. Settings has it under Panes › Layout, and the command palette's Toggle Layout (also View › Toggle Layout) switches it; give that a shortcut in Settings › Shortcuts if you switch often. `resizeStep` is how many pixels ⌃⇧H/J/K/L and `resize-pane` move a divider. `dividerColor` is the line between split panes, and `focusBorderColor` a border around the focused one: none by default, since unfocused panes are dimmed. Colors are `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Unknown keys are errors, so a typo doesn't go unnoticed. A nightly is the exception: it leaves out keys it doesn't know and says which in a warning, since nightlies built from different branches all read this one file (`abromux config check` still refuses them).
 
 ### Persistence
 
