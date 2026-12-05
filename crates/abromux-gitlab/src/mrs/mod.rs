@@ -160,6 +160,7 @@ pub struct Store {
     /// Recordings nothing here knows of were deleted (once, at the start).
     pruned: bool,
     dirty: bool,
+    save_scheduled: bool,
     kick: [mpsc::UnboundedSender<()>; 2],
 }
 
@@ -283,70 +284,68 @@ pub fn init(dir: std::path::PathBuf, cx: &mut App) {
         shared_seen: 0,
         pruned: false,
         dirty: false,
+        save_scheduled: false,
         kick: [front_tx, back_tx],
     });
     cx.set_global(StoreGlobal(entity.clone()));
     // What tabs load goes into the list too.
     cx.observe_global::<cache::Shared>(|cx| store(cx).update(cx, |s, cx| s.take_shared(cx)))
         .detach();
-    spawn_lane(Lane::Front, front_rx, cx);
-    spawn_lane(Lane::Back, back_rx, cx);
-    // Saving, and looking up the host and token.
-    cx.spawn(async move |cx| {
-        loop {
-            let _ = cx.update(|cx| {
-                cache::set_limits(Some(limits(&settings(cx))));
-                cache::set_poll_factor(settings(cx).polling.factor());
-                store(cx).update(cx, |s, cx| s.look_up_who(cx));
-            });
-            let Ok(Some(index)) = cx.update(|cx| {
-                store(cx).update(cx, |s, _| {
-                    s.dirty.then(|| {
-                        s.dirty = false;
-                        Index {
-                            host: s.host.clone(),
-                            mrs: s.mrs.values().cloned().collect(),
-                        }
-                    })
-                })
-            }) else {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
-                continue;
-            };
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = std::fs::create_dir_all(cache_dir());
-                    if let Ok(bytes) = serde_json::to_vec(&index) {
-                        let tmp = index_path().with_extension("tmp");
-                        if std::fs::write(&tmp, bytes).is_ok() {
-                            let _ = std::fs::rename(tmp, index_path());
-                        }
-                    }
-                })
-                .await;
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-        }
+    // The limits and polling now, and again when settings change (with
+    // another look for the host and token).
+    let gs = settings(cx);
+    cache::set_limits(Some(limits(&gs)));
+    cache::set_poll_factor(gs.polling.factor());
+    cx.observe_global::<abromux_plugin::setting::Sections>(|cx| {
+        let gs = settings(cx);
+        cache::set_limits(Some(limits(&gs)));
+        cache::set_poll_factor(gs.polling.factor());
+        store(cx).update(cx, |s, cx| {
+            s.look_up_who(cx);
+            s.wake();
+        });
     })
     .detach();
+    spawn_lane(Lane::Front, front_rx, cx);
+    spawn_lane(Lane::Back, back_rx, cx);
+    // Look up host and token once on startup; signing in or changing settings
+    // triggers further lookups without polling the Keychain at idle.
+    entity.update(cx, |s, cx| s.look_up_who(cx));
+}
+
+/// Re-read the Keychain after the user signs in to GitLab in a tab.
+pub fn auth_changed(cx: &mut App) {
+    if let Some(st) = cx.try_global::<StoreGlobal>().map(|g| g.0.clone()) {
+        st.update(cx, |s, cx| {
+            s.who_at = None;
+            s.look_up_who(cx);
+        });
+    }
 }
 
 fn spawn_lane(lane: Lane, mut wake: mpsc::UnboundedReceiver<()>, cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
-            let job = cx
+            let (job, wait) = cx
                 .update(|cx| {
                     let gs = settings(cx).clone();
                     // Turned off: nothing is asked of GitLab.
                     if !gs.enabled {
-                        return None;
+                        return (None, None);
                     }
                     store(cx).update(cx, |s, _| {
-                        let snap = s.snap()?;
-                        s.next_job(lane, &gs, Instant::now()).map(|j| (j, snap))
+                        let Some(snap) = s.snap() else {
+                            return (None, None);
+                        };
+                        let now = Instant::now();
+                        match s.next_job(lane, &gs, now) {
+                            Some(j) => (Some((j, snap)), None),
+                            None => (None, s.next_wait(lane, &gs, now)),
+                        }
                     })
                 })
                 .ok()
-                .flatten();
+                .unwrap_or((None, None));
             match job {
                 Some((job, snap)) => {
                     let done = cx
@@ -355,15 +354,22 @@ fn spawn_lane(lane: Lane, mut wake: mpsc::UnboundedReceiver<()>, cx: &mut App) {
                         .await;
                     let _ = cx.update(|cx| store(cx).update(cx, |s, cx| s.finish(done, cx)));
                 }
-                None => {
-                    let timer = cx.background_executor().timer(Duration::from_secs(1));
-                    futures::select! {
-                        _ = timer.fuse() => {}
-                        _ = wake.next() => {}
+                None => match wait {
+                    Some(delay) => {
+                        let timer = cx.background_executor().timer(delay);
+                        futures::select! {
+                            _ = timer.fuse() => {}
+                            _ = wake.next() => {}
+                        }
+                        while wake.try_recv().is_ok() {}
                     }
-                    // Several kicks at once are one wake-up.
-                    while wake.try_recv().is_ok() {}
-                }
+                    None => {
+                        if wake.next().await.is_none() {
+                            return;
+                        }
+                        while wake.try_recv().is_ok() {}
+                    }
+                },
             }
         }
     })
@@ -453,6 +459,11 @@ impl Store {
                 s.token = token;
                 if changed {
                     s.error = None;
+                    if s.token.is_some() && !s.places.is_empty() {
+                        let places = s.places.clone();
+                        s.found_at = None;
+                        s.set_workspaces(places, cx);
+                    }
                     s.wake();
                     cx.notify();
                 }
@@ -471,9 +482,103 @@ impl Store {
         self.error = None;
         self.found_at = None;
         self.pruned = false;
-        self.dirty = true;
+        self.mark_dirty(cx);
         self.wake();
         cx.notify();
+    }
+
+    /// Save `index.json` once after a short debounce rather than on a perpetual timer.
+    fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        if self.save_scheduled {
+            return;
+        }
+        self.save_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let Ok(Some(index)) = this.update(cx, |s, _| {
+                s.save_scheduled = false;
+                s.dirty.then(|| {
+                    s.dirty = false;
+                    Index {
+                        host: s.host.clone(),
+                        mrs: s.mrs.values().cloned().collect(),
+                    }
+                })
+            }) else {
+                return;
+            };
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = std::fs::create_dir_all(cache_dir());
+                    if let Ok(bytes) = serde_json::to_vec(&index) {
+                        let tmp = index_path().with_extension("tmp");
+                        if std::fs::write(&tmp, bytes).is_ok() {
+                            let _ = std::fs::rename(tmp, index_path());
+                        }
+                    }
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    /// How long `lane` should wait before checking again when no job is ready now.
+    /// None sleeps until explicitly woken (polling off or nothing pending).
+    fn next_wait(&self, lane: Lane, s: &GitlabSettings, now: Instant) -> Option<Duration> {
+        let polling_on = s.polling.factor().is_some();
+        if !polling_on && !self.check_once && self.urgent.is_empty() {
+            return None;
+        }
+        let t = self.throttle.lock().unwrap();
+        match lane {
+            Lane::Back => {
+                if !polling_on {
+                    return None;
+                }
+                let has_work = self
+                    .mrs
+                    .values()
+                    .any(|m| !self.on_screen.contains(&m.key) && m.wants_review());
+                // Nothing to do: a slow look anyway, in case a change
+                // came without a wake.
+                Some(Duration::from_secs(if has_work { 5 } else { 60 }))
+            }
+            Lane::Front => {
+                if !polling_on {
+                    return (!self.urgent.is_empty() || self.check_once)
+                        .then_some(Duration::from_secs(1));
+                }
+                let mut soonest = Duration::from_secs(scaled(MINE_SECS, s) as u64);
+                if let Some(c) = self.lists_checked {
+                    let secs = if self.app_active {
+                        scaled(MINE_SECS, s)
+                    } else {
+                        scaled(MINE_SECS, s) * INACTIVE_FACTOR
+                    };
+                    let rem = t.interval(secs).saturating_sub(now.duration_since(c));
+                    soonest = soonest.min(rem);
+                }
+                let ranks = self.recent_ranks();
+                let pinned: HashSet<&MrKey> = self.pinned.values().flatten().collect();
+                for m in self.mrs.values() {
+                    let (prio, secs) = self.cadence(m, ranks.get(&m.key).copied(), s);
+                    // The ones `front_job` passes over: held back by the
+                    // throttle (the Mine bound above covers them), or
+                    // checked with the lists.
+                    let listed = m.roles.any() || pinned.contains(&m.key);
+                    if !t.allows(prio, now) || (listed && prio >= Prio::Mine) {
+                        continue;
+                    }
+                    let every = t.interval(secs);
+                    let rem = self.checked.get(&m.key).map_or(Duration::ZERO, |c| {
+                        every.saturating_sub(now.duration_since(*c))
+                    });
+                    soonest = soonest.min(rem);
+                }
+                Some(soonest.max(Duration::from_secs(1)))
+            }
+        }
     }
 
     fn wake(&self) {
@@ -738,7 +843,9 @@ impl Store {
             }
         }
         self.evict(cx);
-        self.dirty = true;
+        self.mark_dirty(cx);
+        // What it found may give the other lane work (a changed MR to load).
+        self.wake();
         cx.notify();
     }
 
@@ -809,7 +916,7 @@ impl Store {
             self.took(&k, &r, bytes, now, secs);
         }
         self.recompute_pinned();
-        self.dirty = true;
+        self.mark_dirty(cx);
         cx.notify();
     }
 
@@ -969,6 +1076,14 @@ impl Store {
         cx.notify();
     }
 
+    /// True when no GitLab tabs are tracked, initial sync ran, and window activity matches.
+    pub fn has_no_views(&self, active: bool) -> bool {
+        self.views_once
+            && self.open.is_empty()
+            && self.on_screen.is_empty()
+            && self.app_active == active
+    }
+
     /// The merge requests GitLab tabs show (`open`) and which of them are
     /// on screen. One newly shown is "recently opened".
     pub fn set_views(
@@ -996,6 +1111,8 @@ impl Store {
         let back = active && !self.app_active;
         let new_on_screen = on_screen.iter().any(|k| !self.on_screen.contains(k));
         let closed = self.open.iter().any(|k| !open.contains(k));
+        // Ones no longer on screen may be loaded in the background now.
+        let left_screen = self.on_screen.iter().any(|k| !on_screen.contains(k));
         self.open = open;
         self.on_screen = on_screen;
         self.app_active = active;
@@ -1010,12 +1127,12 @@ impl Store {
             self.shared_seen = 0;
             self.take_shared(cx);
         }
-        if back || new_on_screen || !newly.is_empty() {
+        if back || new_on_screen || closed || !newly.is_empty() || left_screen {
             self.wake();
         }
         if !newly.is_empty() || closed || first {
             self.evict(cx);
-            self.dirty = true;
+            self.mark_dirty(cx);
             cx.notify();
         }
     }
@@ -1026,6 +1143,10 @@ impl Store {
     pub fn set_workspaces(&mut self, places: HashMap<usize, Vec<Place>>, cx: &mut Context<Self>) {
         let s = settings(cx).clone();
         if !s.enabled {
+            return;
+        }
+        if self.token.is_none() {
+            self.places = places;
             return;
         }
         let stale = self

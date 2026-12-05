@@ -23,8 +23,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 const INDEX: &str = include_str!("web/index.html");
-const XTERM_JS: &str = include_str!("../../../src/remote/web/vendor/xterm.js");
-const XTERM_CSS: &str = include_str!("../../../src/remote/web/vendor/xterm.css");
+pub const XTERM_JS: &str = include_str!("../../../src/remote/web/vendor/xterm.js");
+pub const XTERM_CSS: &str = include_str!("../../../src/remote/web/vendor/xterm.css");
 
 pub fn serve(conn: TcpStream, socket: &Path, who: &Who) {
     let Ok(req) = http::read(&conn) else { return };

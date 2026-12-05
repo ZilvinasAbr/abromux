@@ -744,7 +744,10 @@ impl AbroMux {
         let named = self.resolve_names(p, cx)?;
         let p = named.as_ref().unwrap_or(p);
         let v = match method {
-            "system.ping" => json!("pong"),
+            "system.ping" => {
+                crate::startup_trace::mark("system.ping answered");
+                json!("pong")
+            }
             "remote.status" => crate::remote::status(),
             "remote.reload" => {
                 let s = crate::settings::load().map_err(anyhow::Error::msg)?;

@@ -76,6 +76,102 @@ fn per_process_max() -> Option<libc::rlim_t> {
     None
 }
 
+/// Block until any directory in `dirs` changes (entries added, removed or
+/// renamed), or `timeout` passes: kqueue on macOS, no wakeups meanwhile.
+/// True on a change or the timeout; false when none of `dirs` could be
+/// watched or the wait failed (and on other platforms), for the caller to
+/// fall back to polling.
+#[cfg(target_os = "macos")]
+pub fn wait_dirs_changed(
+    dirs: &[std::path::PathBuf],
+    timeout: Option<std::time::Duration>,
+) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut fds = Vec::new();
+    for dir in dirs {
+        let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: c is NUL-terminated; O_EVTONLY watches the vnode without blocking unmounts.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_EVTONLY) };
+        if fd >= 0 {
+            fds.push(fd);
+        }
+    }
+    if fds.is_empty() {
+        return false;
+    }
+    // SAFETY: kqueue + kevent operate on valid fds, all closed before returning.
+    let ok = unsafe {
+        let kq = libc::kqueue();
+        if kq < 0 {
+            false
+        } else {
+            let changes: Vec<libc::kevent> = fds
+                .iter()
+                .map(|&fd| libc::kevent {
+                    ident: fd as usize,
+                    filter: libc::EVFILT_VNODE,
+                    // EV_RECEIPT: each registration reports back (EV_ERROR,
+                    // data 0 when it took) rather than as a pending event.
+                    flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT,
+                    fflags: libc::NOTE_WRITE
+                        | libc::NOTE_EXTEND
+                        | libc::NOTE_LINK
+                        | libc::NOTE_RENAME
+                        | libc::NOTE_DELETE,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                })
+                .collect();
+            let mut receipts: Vec<libc::kevent> = vec![std::mem::zeroed(); changes.len()];
+            let n = libc::kevent(
+                kq,
+                changes.as_ptr(),
+                changes.len() as i32,
+                receipts.as_mut_ptr(),
+                receipts.len() as i32,
+                std::ptr::null(),
+            );
+            let registered = n > 0 && receipts[..n as usize].iter().any(|r| r.data == 0);
+            let ts = timeout.map(|t| libc::timespec {
+                tv_sec: t.as_secs() as libc::time_t,
+                tv_nsec: t.subsec_nanos() as libc::c_long,
+            });
+            let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
+            // A change, or the timeout (n == 0); an error event or a
+            // failed wait is false.
+            let changed = registered
+                && loop {
+                    let mut out: libc::kevent = std::mem::zeroed();
+                    let n = libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, ts_ptr);
+                    if n < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    break n == 0 || (n > 0 && out.flags & libc::EV_ERROR == 0);
+                };
+            libc::close(kq);
+            changed
+        }
+    };
+    for fd in fds {
+        // SAFETY: opened above, closed once.
+        unsafe { libc::close(fd) };
+    }
+    ok
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn wait_dirs_changed(
+    _dirs: &[std::path::PathBuf],
+    _timeout: Option<std::time::Duration>,
+) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +206,39 @@ mod tests {
         }
         // Again is a no-op, never lower.
         assert_eq!(raise_open_files_limit(), Some(raised));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_dirs_changed_sees_a_new_file_and_times_out() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("abx-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.sock");
+        let f2 = file.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::write(f2, b"").unwrap();
+        });
+        let start = Instant::now();
+        assert!(wait_dirs_changed(
+            std::slice::from_ref(&dir),
+            Some(Duration::from_secs(10))
+        ));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        t.join().unwrap();
+        // Nothing changes: back after the timeout, as a change.
+        let start = Instant::now();
+        assert!(wait_dirs_changed(
+            std::slice::from_ref(&dir),
+            Some(Duration::from_millis(100))
+        ));
+        assert!(start.elapsed() >= Duration::from_millis(90));
+        // Nothing to watch.
+        assert!(!wait_dirs_changed(
+            &[dir.join("missing")],
+            Some(Duration::from_millis(10))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

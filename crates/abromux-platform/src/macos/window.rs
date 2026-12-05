@@ -294,3 +294,43 @@ pub fn focus_gpui(window: &impl HasWindowHandle) {
 /// Bring the app's window forward: nothing to add on macOS, where
 /// activating the app does it.
 pub fn raise() {}
+
+/// Fires whenever the display arrangement changes (monitors connected,
+/// disconnected, resized or moved), so callers don't need to poll `screens()`.
+pub fn watch_screens() -> futures::channel::mpsc::UnboundedReceiver<()> {
+    use objc::{declare::ClassDecl, runtime::Sel};
+    use std::sync::{Mutex, Once};
+
+    static TX: Mutex<Option<futures::channel::mpsc::UnboundedSender<()>>> = Mutex::new(None);
+    static INIT: Once = Once::new();
+
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    *TX.lock().unwrap() = Some(tx);
+
+    extern "C" fn on_change(_: &Object, _: Sel, _: *mut Object) {
+        if let Some(tx) = TX.lock().unwrap().as_ref() {
+            let _ = tx.unbounded_send(());
+        }
+    }
+
+    INIT.call_once(|| unsafe {
+        let mut decl = ClassDecl::new("AbroMuxScreenObserver", class!(NSObject))
+            .expect("screen observer class");
+        decl.add_method(
+            sel!(screensChanged:),
+            on_change as extern "C" fn(&Object, Sel, *mut Object),
+        );
+        let observer: *mut Object = msg_send![decl.register(), new];
+        let center: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+        let name = super::notify::nsstring("NSApplicationDidChangeScreenParametersNotification");
+        let nil: *mut Object = std::ptr::null_mut();
+        let _: () = msg_send![
+            center,
+            addObserver: observer
+            selector: sel!(screensChanged:)
+            name: name
+            object: nil
+        ];
+    });
+    rx
+}

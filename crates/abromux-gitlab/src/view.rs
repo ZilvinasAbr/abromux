@@ -558,6 +558,7 @@ impl GitLabView {
                         v.me = Some(user);
                         v.client = Some(Client::new(&host, &token, Arc::new(Curl)));
                         v.sign_in = None;
+                        crate::mrs::auth_changed(cx);
                         v.load_list(cx);
                         // Back to the merge request the tab was on.
                         match (v.loc.project, v.loc.iid, v.pending_path.clone()) {

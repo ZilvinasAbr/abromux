@@ -7,7 +7,10 @@
 use objc::{class, msg_send, runtime::Object, sel, sel_impl};
 use std::{
     ffi::CString,
-    sync::Mutex,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,34 +20,53 @@ const OPTIONS: u64 = 0x00FF_FFFF & !(1 << 20);
 /// How long output must stop before the activity ends.
 const QUIET: Duration = Duration::from_secs(2);
 
-struct State {
-    /// The NSActivity token, retained; 0 when none is held.
-    token: usize,
-    last: Instant,
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_MS: AtomicU64 = AtomicU64::new(0);
+static TOKEN: Mutex<usize> = Mutex::new(0);
+
+fn now_ms() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
-
-/// Note that a terminal produced output. Cheap enough to call per read;
-/// safe from any thread.
+/// Note that a terminal produced output. Lock-free on the hot path; safe from
+/// any thread.
 pub fn output() {
-    let mut state = STATE.lock().unwrap();
-    if let Some(s) = state.as_mut() {
-        s.last = Instant::now();
+    // SeqCst with the ender's ACTIVE store and LAST_MS re-check: either this
+    // sees ACTIVE false (and starts a new activity once the ender is done),
+    // or the ender sees this output and keeps the activity.
+    LAST_MS.store(now_ms(), Ordering::SeqCst);
+    if ACTIVE.load(Ordering::SeqCst) {
         return;
     }
-    *state = Some(State {
-        token: begin(),
-        last: Instant::now(),
-    });
+    let mut token = TOKEN.lock().unwrap();
+    if *token != 0 {
+        return;
+    }
+    *token = begin();
+    ACTIVE.store(true, Ordering::SeqCst);
+    drop(token);
     std::thread::spawn(|| {
+        let quiet = |last: u64| now_ms().saturating_sub(last) >= QUIET.as_millis() as u64;
         loop {
             std::thread::sleep(QUIET);
-            let mut state = STATE.lock().unwrap();
-            if state.as_ref().is_some_and(|s| s.last.elapsed() >= QUIET) {
-                end(state.take().unwrap().token);
-                return;
+            if !quiet(LAST_MS.load(Ordering::SeqCst)) {
+                continue;
             }
+            let mut token = TOKEN.lock().unwrap();
+            ACTIVE.store(false, Ordering::SeqCst);
+            // Output that came before `output()` could see ACTIVE false
+            // keeps the activity going.
+            if !quiet(LAST_MS.load(Ordering::SeqCst)) {
+                ACTIVE.store(true, Ordering::SeqCst);
+                continue;
+            }
+            let t = std::mem::take(&mut *token);
+            drop(token);
+            if t != 0 {
+                end(t);
+            }
+            return;
         }
     });
 }

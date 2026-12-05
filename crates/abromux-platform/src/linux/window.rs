@@ -107,6 +107,14 @@ pub fn raise() {
     }
 }
 
+/// Fires when the display arrangement changes (Wayland doesn't expose screen
+/// coordinates, so this stays pending).
+pub fn watch_screens() -> futures::channel::mpsc::UnboundedReceiver<()> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    std::mem::forget(tx);
+    rx
+}
+
 /// Hyprland's Lua dispatch that focuses the window `selector` matches. The
 /// selector goes in a long string so its regex needs no escaping; a `]]` in
 /// it, which no app id has, would end the string early.
