@@ -759,9 +759,11 @@ impl TerminalView {
     /// default colors. Taken on the main thread, as output is processed, so
     /// a tap opened in the same turn misses nothing between the two.
     pub fn stream_start(&mut self) -> serde_json::Value {
-        let alt = lock(&self.term).alt_screen();
+        let (alt, mouse, cursor) = {
+            let term = lock(&self.term);
+            (term.alt_screen(), term.mouse_tracking(), term.cursor_at())
+        };
         let frame = self.frame().clone();
-        let cursor = lock(&self.term).cursor_at();
         let (cols, rows) = self.grid;
         serde_json::json!({
             "cols": cols,
@@ -769,6 +771,7 @@ impl TerminalView {
             // On the alternate screen the normal one isn't in `vt`: the
             // client starts over when the program leaves it.
             "alt": alt,
+            "mouse": mouse,
             "vt": crate::stream::frame_vt(&frame, alt, cursor),
             "fg": crate::stream::hex(frame.foreground),
             "bg": crate::stream::hex(frame.background),
