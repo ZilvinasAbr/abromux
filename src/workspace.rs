@@ -588,16 +588,46 @@ impl Workspace {
         self.activate_tab(at);
     }
 
-    /// Move the shown window tab by `delta` places.
-    pub fn move_active_tab(&mut self, delta: isize) -> bool {
-        let n = self.win_tabs.len() as isize;
-        let to = self.active_tab as isize + delta;
-        if n < 2 || to < 0 || to >= n {
+    /// Move window tab `from` to slot `to`, keeping the active tab selected.
+    pub fn move_win_tab(&mut self, from: usize, to: usize) -> bool {
+        let n = self.win_tabs.len();
+        if from >= n || to >= n || from == to {
             return false;
         }
-        self.win_tabs.swap(self.active_tab, to as usize);
-        self.active_tab = to as usize;
+        let tab = self.win_tabs.remove(from);
+        self.win_tabs.insert(to, tab);
+        self.active_tab = if self.active_tab == from {
+            to
+        } else if from < self.active_tab && self.active_tab <= to {
+            self.active_tab - 1
+        } else if to <= self.active_tab && self.active_tab < from {
+            self.active_tab + 1
+        } else {
+            self.active_tab
+        };
         true
+    }
+
+    /// Split `pane_id` in whichever window tab holds it.
+    pub fn split_pane_node(
+        &mut self,
+        pane_id: usize,
+        axis: Axis,
+        before: bool,
+        pane: Pane,
+        split_id: usize,
+    ) -> Result<(), Pane> {
+        if self.root.has_pane(pane_id) {
+            return self.root.split(pane_id, axis, before, pane, split_id);
+        }
+        let Some(i) = self.tab_of_pane(pane_id) else {
+            return Err(pane);
+        };
+        self.win_tabs[i]
+            .as_mut()
+            .unwrap()
+            .root
+            .split(pane_id, axis, before, pane, split_id)
     }
 
     /// The panes of window tab `i`.
@@ -955,7 +985,7 @@ impl Workspace {
         match to {
             // A pane's only tab can't be split off it or reordered within it.
             TabDrop::Tabs { pane, .. } => has(pane) && !(pane == from && alone),
-            TabDrop::Split { pane, .. } => self.root.has_pane(pane) && !(pane == from && alone),
+            TabDrop::Split { pane, .. } => has(pane) && !(pane == from && alone),
             // Nor can a one-pane workspace's only tab move to an edge.
             TabDrop::Edge(_) => {
                 !(alone && matches!(self.root, Node::Leaf(_)) && self.root.has_pane(from))
@@ -1007,8 +1037,7 @@ impl Workspace {
                 };
                 let before = matches!(dir, Dir::Left | Dir::Up);
                 assert!(
-                    self.root
-                        .split(pane, dir.axis(), before, new, split_id)
+                    self.split_pane_node(pane, dir.axis(), before, new, split_id)
                         .is_ok(),
                     "pane checked above"
                 );
@@ -1028,13 +1057,7 @@ impl Workspace {
             }
         };
         if alone {
-            if self.root.has_pane(from) {
-                // Not the root leaf: the drop always leaves another pane.
-                self.root.remove(from);
-            } else {
-                // From another window tab, which closes if that emptied it.
-                self.remove_pane(from);
-            }
+            self.remove_pane(from);
         }
         self.focused_pane = dest;
         true
@@ -1053,6 +1076,9 @@ impl Workspace {
             if !t.root.remove(pane) {
                 return self.drop_tab(i);
             }
+            if t.zoom == Some(pane) || matches!(t.root, Node::Leaf(_)) {
+                t.zoom = None;
+            }
             if t.focused_pane == pane {
                 t.focused_pane = t.root.panes().next().unwrap().id;
             }
@@ -1061,11 +1087,11 @@ impl Workspace {
         let order: Vec<usize> = self.root.panes().map(|p| p.id).collect();
         if !self.root.remove(pane) {
             // The shown tab's last pane: close the tab, if there's another.
-            if self.drop_tab(self.active_tab) {
-                self.zoom = None;
-                return true;
-            }
-            return false;
+            // `drop_tab` swaps in the neighbor tab's `zoom`.
+            return self.drop_tab(self.active_tab);
+        }
+        if self.zoom == Some(pane) || matches!(self.root, Node::Leaf(_)) {
+            self.zoom = None;
         }
         if self.focused_pane == pane {
             let at = order.iter().position(|&id| id == pane).unwrap_or(0);
@@ -1098,7 +1124,6 @@ impl Workspace {
         if !self.remove_pane(from) {
             return Some((surface, true));
         }
-        self.zoom = None;
         Some((surface, false))
     }
 
@@ -1551,6 +1576,53 @@ mod tests {
         assert_eq!((ws.tab_count(), ws.active_tab, ws.focused_pane), (1, 0, 4));
         assert_eq!(ids(&ws.root), vec![3, 4]);
         assert_eq!(ws.prev_pane, None);
+    }
+
+    #[test]
+    fn hidden_pane_split_zoom_preservation_and_tab_reorder() {
+        let mut ws = Workspace::new(1, None, Node::Leaf(pane(1)), 1);
+        assert!(ws.root.split(1, Axis::Horizontal, false, pane(2), 100).is_ok());
+        ws.zoom = Some(1);
+        ws.new_tab(pane(3));
+        assert!(ws.root.split(3, Axis::Horizontal, false, pane(4), 101).is_ok());
+        ws.zoom = Some(3);
+        ws.new_tab(pane(5));
+        assert_eq!(ws.active_tab, 2);
+
+        // Splitting a pane inside a hidden window tab works.
+        assert!(ws.split_pane_node(1, Axis::Vertical, false, pane(6), 102).is_ok());
+        assert_eq!(ws.tab_root(0).unwrap().panes().count(), 3);
+
+        // Removing a hidden tab's pane preserves the shown tab's zoom.
+        ws.activate_tab(1);
+        assert_eq!(ws.zoom, Some(3));
+        assert!(ws.remove_pane(6));
+        assert_eq!(ws.zoom, Some(3));
+
+        // Closing the active tab's last pane swaps in the neighbor's zoom.
+        ws.activate_tab(2);
+        assert_eq!(ws.zoom, None);
+        assert!(ws.remove_pane(5));
+        assert_eq!(ws.active_tab, 1);
+        assert_eq!(ws.zoom, Some(3));
+
+        // Closing the sole leaf of a 1-pane shown tab drops the tab instead of leaving it empty.
+        let mut two = Workspace::new(1, None, Node::Leaf(pane(10)), 10);
+        two.new_tab(pane(11));
+        assert!(two.remove_pane(11));
+        assert_eq!((two.tab_count(), two.active_tab, two.focused_pane), (1, 0, 10));
+
+        // move_win_tab reorders and tracks active_tab accurately.
+        let mut tabs = Workspace::new(1, None, Node::Leaf(pane(1)), 1);
+        tabs.new_tab(pane(2));
+        tabs.new_tab(pane(3));
+        tabs.activate_tab(1); // active = pane 2 at index 1
+        assert!(tabs.move_win_tab(0, 2)); // [2, 3, 1], active_tab -> 0
+        assert_eq!((tabs.active_tab, tabs.focused_pane), (0, 2));
+        assert!(tabs.move_win_tab(0, 2)); // [3, 1, 2], active_tab -> 2
+        assert_eq!((tabs.active_tab, tabs.focused_pane), (2, 2));
+        assert!(tabs.move_win_tab(2, 1)); // [3, 2, 1], active_tab -> 1
+        assert_eq!((tabs.active_tab, tabs.focused_pane), (1, 2));
     }
 
     #[test]

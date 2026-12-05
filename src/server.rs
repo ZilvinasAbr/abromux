@@ -3845,7 +3845,13 @@ impl AbroMux {
             s.set_custom_title(run.title.clone(), cx);
         }
         let new_id = s.entity_id();
-        let panes: Vec<usize> = self.workspaces[wi].panes().map(|p| p.id).collect();
+        let panes: Vec<usize> = self.workspaces[wi]
+            .tab_of_pane(pane)
+            .and_then(|t| self.workspaces[wi].tab_root(t))
+            .unwrap_or(&self.workspaces[wi].root)
+            .panes()
+            .map(|p| p.id)
+            .collect();
         let at = panes.iter().position(|p| *p == pane).unwrap_or(0);
         let other = panes
             .get(at + 1)
@@ -4462,6 +4468,34 @@ impl AbroMux {
         }
     }
 
+    /// Whether workspace `w` matches the single-tree model `m` (including
+    /// window tabs folded as right-nested 50/50 horizontal splits).
+    fn has_workspace_layout(&self, w: &Workspace, mut m: &abromux_model::Node) -> bool {
+        use abromux_model::Node as M;
+        let n = w.tab_count();
+        for i in 0..n {
+            let Some(root) = w.tab_root(i) else {
+                return false;
+            };
+            if i + 1 == n {
+                return self.has_layout(root, m);
+            }
+            let M::Split {
+                vertical: false,
+                ratio,
+                children,
+            } = m
+            else {
+                return false;
+            };
+            if (ratio - 0.5).abs() >= 1e-3 || !self.has_layout(root, &children[0]) {
+                return false;
+            }
+            m = &children[1];
+        }
+        false
+    }
+
     /// Make workspace `wi`'s panes the model's `layout`: the views it names
     /// (by surface number) kept, taken from another workspace if a tab moved
     /// here; terminals made for the ones it doesn't have (attached when the
@@ -4478,9 +4512,7 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.workspaces[wi].tab_count() == 1
-            && self.has_layout(&self.workspaces[wi].root, layout)
-        {
+        if self.has_workspace_layout(&self.workspaces[wi], layout) {
             return;
         }
         let number =

@@ -2510,9 +2510,11 @@ impl AbroMux {
         };
         let (new_id, split_id) = (pane.id, self.id());
         let ws = &mut self.workspaces[wi];
-        ws.root.split(pane_id, axis, before, pane, split_id).ok()?;
+        ws.split_pane_node(pane_id, axis, before, pane, split_id)
+            .ok()?;
         if focus {
             ws.focused_pane = new_id;
+            ws.reveal_focus();
             if wi == self.active {
                 self.focus_active(window, cx);
             }
@@ -2561,14 +2563,16 @@ impl AbroMux {
             }
         };
         let m = self.main_bounds.get();
-        // The top band starts below the top row's tab bars.
+        // The top band starts below the top row's tab bars when the hovered
+        // pane shows one.
+        let has_bar =
+            !Self::panes_in_tabs(cx) || ws.pane(pane_id).is_some_and(|p| p.tabs.len() > 1);
         let edge = [
             (Dir::Left, f32::from(pos.x - m.left())),
             (Dir::Right, f32::from(m.right() - pos.x)),
             (
                 Dir::Up,
-                f32::from(pos.y - m.top())
-                    - if Self::panes_in_tabs(cx) { 0. } else { TABBAR_H },
+                f32::from(pos.y - m.top()) - if has_bar { TABBAR_H } else { 0. },
             ),
             (Dir::Down, f32::from(m.bottom() - pos.y)),
         ]
@@ -3366,8 +3370,9 @@ impl AbroMux {
             for p in ws.panes() {
                 for (ti, s) in p.tabs.iter().enumerate() {
                     if let Surface::Browser(b) = s {
-                        let shown =
-                            wi == self.active && ti == p.active && (ws.shows(p.id) || zooming);
+                        let shown = wi == self.active
+                            && ti == p.active
+                            && (ws.shows(p.id) || (zooming && ws.root.has_pane(p.id)));
                         b.update(cx, |b, cx| b.set_visibility(shown, covered, cx));
                     }
                 }
@@ -3385,7 +3390,8 @@ impl AbroMux {
         for (wi, ws) in self.workspaces.iter().enumerate() {
             let zooming = self.anim.zoom.is_some_and(|z| z.ws == ws.id);
             let in_panes = ws.panes().flat_map(|p| {
-                let pane_shown = wi == self.active && (ws.shows(p.id) || zooming);
+                let pane_shown =
+                    wi == self.active && (ws.shows(p.id) || (zooming && ws.root.has_pane(p.id)));
                 p.tabs
                     .iter()
                     .enumerate()
@@ -4138,6 +4144,11 @@ impl AbroMux {
                 let hint = shortcut_digit(i, n).filter(|_| hints);
                 let group: SharedString = format!("wintab-{i}").into();
                 let sid = s.entity_id();
+                let rename_here = pane.tabs.len() <= 1 && Self::panes_in_tabs(cx);
+                let renaming = self
+                    .renaming_tab
+                    .as_ref()
+                    .filter(|(id, _)| rename_here && *id == sid);
                 Some(
                     div()
                         .id(("wintab", i))
@@ -4188,15 +4199,28 @@ impl AbroMux {
                                 this.close_win_tab(i, window, cx)
                             }),
                         )
-                        // Drag a window tab onto another's panes to join them.
-                        .on_drag(
-                            DraggedTab {
-                                sid,
-                                icon: s.icon(cx),
-                                title: s.title(cx).into(),
-                            },
-                            |d, _, _, cx| cx.new(|_| d.clone()),
-                        )
+                        // Drag a single-pane tab onto another's panes, or
+                        // reorder a split window tab in the strip.
+                        .when(panes == 1, |d| {
+                            d.on_drag(
+                                DraggedTab {
+                                    sid,
+                                    icon: s.icon(cx),
+                                    title: s.title(cx).into(),
+                                },
+                                |d, _, _, cx| cx.new(|_| d.clone()),
+                            )
+                        })
+                        .when(panes > 1, |d| {
+                            d.on_drag(
+                                DraggedWinTab {
+                                    index: i,
+                                    icon: s.icon(cx),
+                                    title: s.title(cx).into(),
+                                },
+                                |d, _, _, cx| cx.new(|_| d.clone()),
+                            )
+                        })
                         // Hovering a dragged tab over a window tab shows it,
                         // so the tab can be dropped into its panes.
                         .drag_over::<DraggedTab>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
@@ -4206,6 +4230,14 @@ impl AbroMux {
                                     && this.ws().active_tab != i
                                 {
                                     this.select_win_tab(i, window, cx);
+                                }
+                            },
+                        ))
+                        .drag_over::<DraggedWinTab>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                        .on_drop(cx.listener(
+                            move |this, d: &DraggedWinTab, _, cx| {
+                                if this.workspaces[this.active].move_win_tab(d.index, i) {
+                                    cx.notify();
                                 }
                             },
                         ))
@@ -4226,7 +4258,7 @@ impl AbroMux {
                                 .text_color(icon_color(s.icon(cx), active || unread))
                                 .into_any_element()
                         })
-                        .child(match self.renaming_tab.as_ref().filter(|(id, _)| *id == sid) {
+                        .child(match renaming {
                             Some((_, input)) => div()
                                 .flex_1()
                                 .min_w(px(60.))
@@ -4280,7 +4312,7 @@ impl AbroMux {
                         .when_some(hint, |d, k| {
                             d.child(hint_pill(keymap::default_label(&format!("tab{k}"))))
                         })
-                        .when(hint.is_none(), |d| {
+                        .when(hint.is_none() && renaming.is_none(), |d| {
                             d.child(
                                 div()
                                     .id(("wintab-close", i))
@@ -5113,28 +5145,46 @@ struct DraggedTab {
 
 impl Render for DraggedTab {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .h(px(TABBAR_H))
-            .max_w(px(220.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(rgb(pal().accent))
-            .bg(rgb(pal().pane_bg))
-            .opacity(0.9)
-            .text_size(px(12.))
-            .text_color(rgb(pal().text))
-            .font_family(abromux_platform::fonts::ui())
-            .child(
-                icon(self.icon)
-                    .size(px(12.))
-                    .text_color(icon_color(self.icon, true)),
-            )
-            .child(div().min_w_0().truncate().child(self.title.clone()))
+        render_drag_chip(self.icon, self.title.clone())
     }
+}
+
+/// A multi-pane window tab being dragged to reorder it in the strip.
+#[derive(Clone)]
+struct DraggedWinTab {
+    index: usize,
+    icon: &'static str,
+    title: SharedString,
+}
+
+impl Render for DraggedWinTab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        render_drag_chip(self.icon, self.title.clone())
+    }
+}
+
+fn render_drag_chip(icon_name: &'static str, title: SharedString) -> Div {
+    div()
+        .h(px(TABBAR_H))
+        .max_w(px(220.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(rgb(pal().accent))
+        .bg(rgb(pal().pane_bg))
+        .opacity(0.9)
+        .text_size(px(12.))
+        .text_color(rgb(pal().text))
+        .font_family(abromux_platform::fonts::ui())
+        .child(
+            icon(icon_name)
+                .size(px(12.))
+                .text_color(icon_color(icon_name, true)),
+        )
+        .child(div().min_w_0().truncate().child(title))
 }
 
 /// A name typed into a single-line field: a newline that slipped in would

@@ -448,45 +448,48 @@ impl AbroMux {
             self.building_home = home.clone();
             self.building_env = state.env.clone();
             self.building_host = state.host.clone();
-            let root = self.build_node(state.root, id, window, cx);
-            let mut extra = vec![];
-            for t in state.tabs {
-                if let Some(r) = self.build_node(t.root, id, window, cx) {
+            let mut rebuilt = Vec::new();
+            let saved_tabs = std::iter::once((0usize, state.root, state.focused)).chain(
+                state
+                    .tabs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (i + 1, t.root, t.focused)),
+            );
+            for (orig_idx, node_state, focused_idx) in saved_tabs {
+                if let Some(r) = self.build_node(node_state, id, window, cx) {
                     let panes: Vec<usize> = r.panes().map(|p| p.id).collect();
-                    let f = panes.get(t.focused).or(panes.first()).copied().unwrap_or(0);
-                    extra.push((r, f));
+                    let focused_pane = panes
+                        .get(focused_idx)
+                        .or(panes.first())
+                        .copied()
+                        .unwrap_or(0);
+                    rebuilt.push((orig_idx, r, focused_pane));
                 }
             }
-            let (root, state_focused) = match root {
-                Some(r) => (Some(r), state.focused),
-                None if !extra.is_empty() => {
-                    let (r, _) = extra.remove(0);
-                    (Some(r), 0)
-                }
-                None => (None, 0),
-            };
             self.building_home = None;
             self.building_env.clear();
             self.building_host = None;
-            let Some(root) = root else {
+            if rebuilt.is_empty() {
                 ids.push(None);
                 continue;
-            };
-            let panes: Vec<usize> = root.panes().map(|p| p.id).collect();
-            let focused_pane = panes
-                .get(state_focused)
-                .or(panes.first())
-                .copied()
-                .unwrap_or(0);
+            }
+            let active_tab = rebuilt
+                .iter()
+                .position(|(oi, _, _)| *oi == state.active_tab)
+                .or_else(|| rebuilt.iter().position(|(oi, _, _)| *oi > state.active_tab))
+                .unwrap_or(rebuilt.len() - 1);
+            let mut rebuilt = rebuilt.into_iter();
+            let (_, root, focused_pane) = rebuilt.next().unwrap();
             let mut ws = Workspace::new(id, state.name, root, focused_pane);
-            for (root, focused_pane) in extra {
+            for (_, root, focused_pane) in rebuilt {
                 ws.win_tabs.push(Some(crate::workspace::WinTab {
                     root,
                     focused_pane,
                     zoom: None,
                 }));
             }
-            ws.activate_tab(state.active_tab);
+            ws.activate_tab(active_tab);
             ws.auto_title = state.auto_name;
             ws.name_surface = state.name_surface;
             ws.description = state.description;
