@@ -816,6 +816,7 @@ fn pages(
 ) -> Vec<Page> {
     let mut pages = vec![
         general_page(),
+        setup_page(),
         sidebar_page(),
         workspace_colors_page(cx),
         panes_page(),
@@ -1012,6 +1013,199 @@ fn servers_page(inputs: &(Entity<InputState>, Entity<InputState>)) -> Page {
                 }],
             ),
         ],
+    }
+}
+
+fn find_cli_on_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join("abromux");
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn detected_agents() -> Vec<&'static str> {
+    let home = crate::paths::home();
+    let checks = [
+        ("Claude Code", home.join(".claude")),
+        ("Codex", home.join(".codex")),
+        ("Gemini CLI", home.join(".gemini")),
+        ("Droid", home.join(".factory")),
+        ("Cursor", home.join(".cursor")),
+        ("OpenCode", home.join(".config/opencode")),
+        ("Pi", home.join(".pi")),
+    ];
+    checks
+        .into_iter()
+        .filter_map(|(name, dir)| dir.exists().then_some(name))
+        .collect()
+}
+
+fn install_cli_symlink(window: &mut Window, cx: &mut App) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let bin = crate::paths::home().join(".local/bin");
+    if let Err(e) = std::fs::create_dir_all(&bin) {
+        window.push_notification(
+            Notification::error(format!("{e}")).title("Couldn't create ~/.local/bin"),
+            cx,
+        );
+        return;
+    }
+    let link = bin.join("abromux");
+    if let Ok(meta) = std::fs::symlink_metadata(&link) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&link);
+        } else {
+            window.push_notification(
+                Notification::warning(format!(
+                    "{} already exists and is not a symlink.",
+                    link.display()
+                ))
+                .title("CLI not replaced"),
+                cx,
+            );
+            return;
+        }
+    }
+    #[cfg(unix)]
+    let res = std::os::unix::fs::symlink(&exe, &link);
+    #[cfg(not(unix))]
+    let res: std::io::Result<()> = Err(std::io::Error::other("unsupported platform"));
+    match res {
+        Ok(()) => {
+            let on_path = find_cli_on_path().is_some();
+            let msg = if on_path {
+                format!("Linked {} → {}", link.display(), exe.display())
+            } else {
+                format!(
+                    "Linked {}. Add ~/.local/bin to your PATH to run `abromux` from any shell.",
+                    link.display()
+                )
+            };
+            window.push_notification(
+                Notification::success(msg)
+                    .id::<SettingsView>()
+                    .title("CLI Installed"),
+                cx,
+            );
+            cx.refresh_windows();
+        }
+        Err(e) => {
+            window.push_notification(
+                Notification::error(format!("{e}"))
+                    .id::<SettingsView>()
+                    .title("CLI Install Failed"),
+                cx,
+            );
+        }
+    }
+}
+
+fn install_hooks_and_skills(window: &mut Window, cx: &mut App) {
+    let exe = std::env::current_exe().ok();
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let outcome = cx
+            .background_spawn(async move {
+                let hooks_res = abromux_core::agent::hooks(true, &[]);
+                let skills_res = exe.map(|e| {
+                    std::process::Command::new(e)
+                        .args(["skills", "install"])
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                });
+                (hooks_res, skills_res)
+            })
+            .await;
+        let _ = cx.update_window(handle, |_, window, cx| match outcome.0 {
+            Ok(summary) => {
+                let first = summary.lines().take(2).collect::<Vec<_>>().join(" · ");
+                window.push_notification(
+                    Notification::success(if first.is_empty() {
+                        "Agent hooks and CLI skills installed.".to_string()
+                    } else {
+                        first
+                    })
+                    .id::<SettingsView>()
+                    .title("Agents Connected"),
+                    cx,
+                );
+                cx.refresh_windows();
+            }
+            Err(e) => {
+                window.push_notification(
+                    Notification::error(format!("{e}"))
+                        .id::<SettingsView>()
+                        .title("Couldn't install hooks"),
+                    cx,
+                );
+            }
+        });
+    })
+    .detach();
+}
+
+fn setup_page() -> Page {
+    let cli = find_cli_on_path();
+    let agents = detected_agents();
+
+    let rows = vec![
+        info_row(
+            "Command-line tool (abromux)",
+            match &cli {
+                Some(p) => format!(
+                    "Installed at {}. Agents and scripts use it to drive panes, diffs and notifications.",
+                    abromux_core::paths::tilde(&p.to_string_lossy())
+                ),
+                None => {
+                    "Not found on PATH yet. Links the bundled binary into ~/.local/bin/abromux."
+                        .to_string()
+                }
+            },
+            move |_, _| {
+                button(
+                    "setup-install-cli",
+                    if cli.is_some() {
+                        "Relink to ~/.local/bin"
+                    } else {
+                        "Install CLI"
+                    },
+                )
+                .on_click(|_, window, cx| install_cli_symlink(window, cx))
+                .into_any_element()
+            },
+        ),
+        info_row(
+            "Coding agents (hooks & skills)",
+            if agents.is_empty() {
+                "Connect Claude Code, Codex, Gemini CLI, Droid, Cursor, OpenCode and Pi for live status, notifications and session resume.".to_string()
+            } else {
+                format!(
+                    "Detected: {}. Installs status/resume hooks and teaches agents the abromux CLI.",
+                    agents.join(", ")
+                )
+            },
+            |_, _| {
+                button("setup-install-hooks", "Install Hooks & Skills")
+                    .on_click(|_, window, cx| install_hooks_and_skills(window, cx))
+                    .into_any_element()
+            },
+        ),
+    ];
+
+    Page {
+        title: "Setup",
+        icon: "icons/bot.svg",
+        description: Some(
+            "One-click setup for the CLI, coding agent hooks and isolated workspace \
+             folders. Everything here is safe to run again after an update.",
+        ),
+        groups: vec![group("Quick Setup", rows)],
     }
 }
 

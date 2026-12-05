@@ -49,6 +49,8 @@ pub enum Mode {
     /// A question a script asked (`ui.prompt`): a line of text, or a
     /// choice from its items.
     Prompt,
+    /// ⌥⌘N: "Start from Anything" task launcher (Jira key, MR URL, or task name + repo).
+    NewTask,
 }
 
 /// The question `Mode::Prompt` shows, and where its answer goes.
@@ -86,6 +88,8 @@ enum Target {
     Mr(crate::gitlab::model::MrKey),
     /// A prompt's item, by id.
     Choice(String),
+    /// A repository for `Mode::NewTask` (None = plain workspace folder).
+    Repo(Option<std::path::PathBuf>),
 }
 
 struct Entry {
@@ -122,6 +126,8 @@ pub struct Palette {
     scope: Option<Scope>,
     /// Prompt: the question.
     pub(crate) prompt: Option<Prompt>,
+    /// NewTask: selected agent to start with (`Tab` cycles).
+    task_agent: crate::task_launcher::AgentChoice,
     /// What `filter` last matched against.
     query: String,
 }
@@ -322,6 +328,7 @@ impl AbroMux {
             Mode::Workspaces => self.switcher_entries(cx),
             Mode::OpenLink(_) | Mode::Prompt => vec![],
             Mode::MergeRequests => mr_entries(cx),
+            Mode::NewTask => self.task_repo_entries(cx),
         };
         let placeholder = match mode {
             Mode::Commands => "Type a command".to_string(),
@@ -329,6 +336,9 @@ impl AbroMux {
             Mode::OpenLink(_) => "Paste a link".to_string(),
             Mode::MergeRequests => "Search merge requests, or paste a link".to_string(),
             Mode::Prompt => String::new(),
+            Mode::NewTask => {
+                "Paste Jira key (PAY-1423), GitLab MR link, or task description…".to_string()
+            }
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         // A link of that kind on the clipboard is there to start with,
@@ -339,6 +349,17 @@ impl AbroMux {
                 .and_then(|c| c.text())
                 .map(|t| t.trim().to_string())
                 .filter(|t| crate::plugins::find(id).is_some_and(|p| (p.claims)(t))),
+            Mode::NewTask => cx
+                .read_from_clipboard()
+                .and_then(|c| c.text())
+                .map(|t| t.trim().to_string())
+                .filter(|t| {
+                    !t.contains('\n')
+                        && (crate::gitlab::model::MrKey::parse(t).is_some()
+                            || crate::task_launcher::parse_task_input(t, None)
+                                .jira
+                                .is_some())
+                }),
             _ => None,
         };
         if let Some(link) = &clipboard_link {
@@ -389,9 +410,11 @@ impl AbroMux {
             scroll: ScrollHandle::new(),
             scope: (mode == Mode::Workspaces).then_some(Scope::All),
             prompt: None,
+            task_agent: crate::task_launcher::AgentChoice::default_choice(),
             query: String::new(),
         };
-        palette.filter("");
+        let initial_query = clipboard_link.as_deref().unwrap_or("");
+        palette.filter(initial_query);
         self.palette = Some(palette);
         cx.notify();
     }
@@ -524,6 +547,24 @@ impl AbroMux {
             self.restore_focus(p.prev_focus, window, cx);
             return cx.notify();
         }
+        if p.mode == Mode::NewTask {
+            let parsed = crate::task_launcher::parse_task_input(
+                &typed,
+                crate::task_launcher::jira_host(cx).as_deref(),
+            );
+            let repo = p
+                .matches
+                .get(p.selected)
+                .and_then(|&(ix, _)| match &p.entries[ix].target {
+                    Target::Repo(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .flatten();
+            let agent = p.task_agent;
+            cx.notify();
+            self.launch_task(parsed, repo, agent, window, cx);
+            return;
+        }
         if let Mode::OpenLink(id) = p.mode {
             let url = p.input.read(cx).value().trim().to_string();
             // Not one it opens: the palette stays, saying so.
@@ -567,7 +608,7 @@ impl AbroMux {
             },
             Target::Mr(k) => self.open_mr(k, window, cx),
             // Answered above.
-            Target::Choice(_) => {}
+            Target::Choice(_) | Target::Repo(_) => {}
             Target::Tab(id) => {
                 if self.pin_workspace(id).is_some() {
                     self.reveal_tab(id, window, cx);
@@ -764,9 +805,50 @@ impl AbroMux {
         cx.notify();
     }
 
+    fn task_repo_entries(&self, cx: &App) -> Vec<Entry> {
+        let cwd = self.focused_cwd(cx);
+        let repos = crate::task_launcher::discover_repos(cwd.as_deref());
+        let mut out: Vec<Entry> = repos
+            .into_iter()
+            .map(|r| Entry {
+                title: r.name.clone().into(),
+                subtitle: Some(if r.is_current {
+                    format!("{} · current", r.display).into()
+                } else {
+                    r.display.into()
+                }),
+                keywords: vec![r.path.to_string_lossy().into_owned()],
+                keys: None,
+                target: Target::Repo(Some(r.path)),
+                icon: Some(("git-branch", None)),
+                current: r.is_current,
+                here: false,
+                workspace: None,
+            })
+            .collect();
+        out.push(Entry {
+            title: "Plain workspace folder (no repo)".into(),
+            subtitle: Some("Create an empty scoped folder under ~/.abromux/ws/".into()),
+            keywords: vec!["plain".into(), "empty".into(), "none".into()],
+            keys: None,
+            target: Target::Repo(None),
+            icon: Some(("folder", None)),
+            current: false,
+            here: false,
+            workspace: None,
+        });
+        out
+    }
+
     /// Tab in ⌘P: search only this workspace's tabs, or everything again.
+    /// Tab in ⌥⌘N (Start Task): cycle the agent to start with.
     fn toggle_scope(&mut self, cx: &mut Context<Self>) {
         let Some(p) = &mut self.palette else { return };
+        if p.mode == Mode::NewTask {
+            p.task_agent = p.task_agent.next();
+            cx.notify();
+            return;
+        }
         let Some(scope) = p.scope else { return };
         p.scope = Some(match scope {
             Scope::All => Scope::Here,
@@ -922,11 +1004,22 @@ impl AbroMux {
             p.scope == Some(Scope::All),
             cx,
         );
-        let heading: Option<SharedString> = p.scope.map(|s| match s {
-            Scope::All => "All workspaces and tabs".into(),
-            Scope::Here => format!("Tabs in {}", self.ws().name(cx)).into(),
-        });
+        let heading: Option<SharedString> = match p.mode {
+            Mode::NewTask => {
+                let typed = p.input.read(cx).value().to_string();
+                let parsed = crate::task_launcher::parse_task_input(
+                    &typed,
+                    crate::task_launcher::jira_host(cx).as_deref(),
+                );
+                Some(parsed.summary(p.task_agent).into())
+            }
+            _ => p.scope.map(|s| match s {
+                Scope::All => "All workspaces and tabs".into(),
+                Scope::Here => format!("Tabs in {}", self.ws().name(cx)).into(),
+            }),
+        };
         let empty: SharedString = match p.mode {
+            Mode::NewTask => "Press Enter to start a plain workspace folder.".into(),
             Mode::Commands => "No commands match your search.".into(),
             Mode::Workspaces => match p.scope {
                 Some(Scope::Here) => "No tabs here match your search.".into(),
@@ -1069,6 +1162,21 @@ impl AbroMux {
                                         )
                                     },
                                 )
+                                .when(p.mode == Mode::NewTask, |d| {
+                                    let agent = p.task_agent.label();
+                                    d.child(
+                                        div()
+                                            .px(px(14.))
+                                            .py(px(6.))
+                                            .border_t_1()
+                                            .border_color(rgb(pal().border))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(pal().muted))
+                                            .child(format!(
+                                                "⇥ Agent: {agent}  ·  ↑↓ pick repo  ·  ↵ start task  ·  esc cancel"
+                                            )),
+                                    )
+                                })
                                 .children(p.scope.map(|scope| {
                                     div()
                                         .px(px(14.))
@@ -1096,6 +1204,49 @@ impl AbroMux {
 impl Palette {
     fn filter(&mut self, query: &str) {
         self.query = query.to_string();
+        if self.mode == Mode::NewTask {
+            // Keep every repo visible, promoting any repo whose name matches
+            // a token in the task text (or the MR project name) to the top.
+            let parsed = crate::task_launcher::parse_task_input(query, None);
+            let words: Vec<String> = query
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .filter(|w| w.len() >= 2)
+                .map(|w| w.to_ascii_lowercase())
+                .collect();
+            let hint = parsed.repo_hint.map(|h| h.to_ascii_lowercase());
+            let mut scored: Vec<(i32, usize)> = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(ix, e)| {
+                    let name = e.title.to_ascii_lowercase();
+                    let mut score = if e.current { 10 } else { 0 };
+                    if matches!(e.target, Target::Repo(None)) {
+                        score = -100;
+                    }
+                    if let Some(ref h) = hint {
+                        if name == *h {
+                            score += 1000;
+                        } else if name.contains(h.as_str()) {
+                            score += 400;
+                        }
+                    }
+                    for w in &words {
+                        if name == *w {
+                            score += 500;
+                        } else if name.contains(w.as_str()) {
+                            score += 200;
+                        }
+                    }
+                    (score, ix)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            self.matches = scored.into_iter().map(|(_, ix)| (ix, vec![])).collect();
+            self.selected = 0;
+            self.scroll.scroll_to_item(0);
+            return;
+        }
         let here = self.scope == Some(Scope::Here);
         self.matches = rank(&self.entries, query, |e| !here || e.here);
         self.selected = 0;

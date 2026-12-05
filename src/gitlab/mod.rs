@@ -32,6 +32,18 @@ fn checkouts(home: &Path) -> Vec<Checkout> {
         .unwrap_or_default()
 }
 
+/// Names of the projects checked out into workspace folder `home` (e.g. `payments-api`).
+pub fn checkout_names(home: &Path) -> Vec<String> {
+    checkouts(home)
+        .into_iter()
+        .filter_map(|c| {
+            Path::new(&c.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 /// The places of a workspace: its folder's checkouts, and terminal cwds.
 pub fn places(home: Option<&Path>, cwds: &[String]) -> Vec<Place> {
     let mut out = vec![];
