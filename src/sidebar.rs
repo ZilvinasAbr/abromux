@@ -1205,6 +1205,11 @@ impl AbroMux {
                         ),
                 )
             })
+            // What's waiting on you, across workspaces (attention.rs).
+            .when(
+                !self.activity_open && cx.global::<Settings>().sidebar.show_attention_tray,
+                |d| d.children(self.render_attention_tray(cx)),
+            )
             // The update pill, while there's an update to tell about (update.rs).
             .children(crate::update_view::pill(cx).map(|p| {
                 div()

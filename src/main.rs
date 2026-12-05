@@ -2,6 +2,7 @@ mod about;
 mod actions;
 mod activity;
 mod alert;
+mod attention;
 mod api;
 mod appearance;
 mod bench;
@@ -396,6 +397,9 @@ struct AbroMux {
     activity: HashMap<EntityId, activity::Entry>,
     /// The sidebar shows the Activity view (⌘.) instead of the workspaces.
     activity_open: bool,
+    /// The sidebar's "Needs attention" tray shows every row, not just the
+    /// first few (attention.rs).
+    attention_expanded: bool,
     /// Surfaces marked unread with no unread notification (⌥⌘U, ⌃⌘U,
     /// `mark-unread`), until you next look at them.
     manual_unread: HashSet<EntityId>,
@@ -480,6 +484,7 @@ impl AbroMux {
             next_notification: 0,
             activity: HashMap::new(),
             activity_open: false,
+            attention_expanded: false,
             manual_unread: HashSet::new(),
             agent_pending: HashMap::new(),
             last_viewed: None,
