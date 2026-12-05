@@ -193,7 +193,7 @@ Commands:
   config shortcuts                                           (each shortcut's name for config.json, and its keys now)
   config project                                             (the project commands file found from here, and its commands)
   hooks install|uninstall [agent...]                         (agent hooks: status, notifications, resume on restore;
-                                                             claude, codex, gemini, droid, cursor, opencode, pi)
+                                                             claude, codex, gemini, agy, droid, cursor, opencode, pi)
   skills install|uninstall                                   (Claude Code and Codex skills that teach them this CLI)
   skills show [abromux|abromux-browser]                      (print a skill: an agent-facing guide)
   quit
