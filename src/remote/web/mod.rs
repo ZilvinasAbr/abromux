@@ -54,8 +54,8 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/__chat/page.css" => (CSS, claude_chat::PAGE_CSS.as_bytes()),
         "/__chat/hl.js" => (JS, claude_chat::HIGHLIGHT_JS.as_bytes()),
         "/__chat/logo.svg" => ("image/svg+xml", claude_chat::LOGO_SVG.as_bytes()),
-        "/vendor/xterm.js" => (JS, include_bytes!("vendor/xterm.js")),
-        "/vendor/xterm.css" => (CSS, include_bytes!("vendor/xterm.css")),
+        "/vendor/xterm.js" => (JS, abromux_server::web::XTERM_JS.as_bytes()),
+        "/vendor/xterm.css" => (CSS, abromux_server::web::XTERM_CSS.as_bytes()),
         "/manifest.webmanifest" => (
             "application/manifest+json",
             if nightly {
@@ -90,38 +90,36 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
 }
 
 /// The Mac app's own icons (`assets/icons/`), which the phone paints as
-/// masks in its colors.
+/// masks in its colors (reusing the single embedded copy in `crate::Assets`).
 fn mac_icon(path: &str) -> Option<(&'static str, &'static [u8])> {
-    macro_rules! icons {
-        ($($name:literal),*) => {
-            match path.strip_prefix("/icons/")?.strip_suffix(".svg")? {
-                $($name => include_bytes!(concat!("../../../assets/icons/", $name, ".svg")).as_slice(),)*
-                _ => return None,
-            }
-        };
-    }
-    let svg = icons!(
-        "bell",
-        "bot",
-        "check",
-        "chevron-down",
-        "chevron-left",
-        "chevron-right",
-        "claude",
-        "codex",
-        "folder",
-        "git-branch",
-        "gitlab",
-        "globe",
-        "keyboard",
-        "markdown",
-        "panel-left",
-        "plus",
-        "search",
-        "terminal",
-        "x"
+    let rel = path.strip_prefix('/')?;
+    let name = rel.strip_prefix("icons/")?.strip_suffix(".svg")?;
+    let allowed = matches!(
+        name,
+        "bell"
+            | "bot"
+            | "check"
+            | "chevron-down"
+            | "chevron-left"
+            | "chevron-right"
+            | "claude"
+            | "codex"
+            | "folder"
+            | "git-branch"
+            | "gitlab"
+            | "globe"
+            | "keyboard"
+            | "markdown"
+            | "panel-left"
+            | "plus"
+            | "search"
+            | "terminal"
+            | "x"
     );
-    Some(("image/svg+xml", svg))
+    allowed
+        .then(|| crate::Assets::embedded(rel))
+        .flatten()
+        .map(|svg| ("image/svg+xml", svg))
 }
 
 const MANIFEST: &str = r##"{

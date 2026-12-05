@@ -49,6 +49,7 @@ mod shell;
 mod sidebar;
 mod size_owner;
 mod sprite;
+mod startup_trace;
 mod status;
 mod stream;
 mod tabs;
@@ -219,10 +220,10 @@ enum Hints {
     Links,
 }
 
-struct Assets;
+pub(crate) struct Assets;
 
-impl AssetSource for Assets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+impl Assets {
+    pub(crate) fn embedded(path: &str) -> Option<&'static [u8]> {
         macro_rules! embed {
             ($($name:literal),*) => {
                 match path {
@@ -231,7 +232,7 @@ impl AssetSource for Assets {
                 }
             };
         }
-        let bytes = embed!(
+        embed!(
             "smartphone",
             "terminal",
             "claude",
@@ -277,8 +278,15 @@ impl AssetSource for Assets {
             "power",
             // Markdown tabs.
             "markdown"
-        );
-        Ok(bytes.or_else(|| plugins::asset(path)).map(Cow::Borrowed))
+        )
+    }
+}
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(Self::embedded(path)
+            .or_else(|| plugins::asset(path))
+            .map(Cow::Borrowed))
     }
 
     fn list(&self, _: &str) -> Result<Vec<SharedString>> {
@@ -342,6 +350,11 @@ struct AbroMux {
     /// the last one went.
     proposing: bool,
     proposed_at: Instant,
+    /// Zero-allocation hash of structural/session state last seen in `render`,
+    /// so typing/scrolling never fires `propose_soon`, `persist`, or MR sync.
+    last_model_fp: u64,
+    persist_tx: Option<futures::channel::mpsc::UnboundedSender<()>>,
+    sync_tx: Option<futures::channel::mpsc::UnboundedSender<()>>,
     /// Forwarded ports, by workspace id (crate::forward): closed with it.
     forwards: HashMap<usize, Vec<forward::Forward>>,
     /// How closed terminals' programs exited, by surface number (`abromux
@@ -415,7 +428,7 @@ struct AbroMux {
     /// Unread count last put on the dock icon.
     badge: usize,
     /// What the menu-bar extra shows now, to rebuild it only on change.
-    menubar: Option<String>,
+    menubar: Option<u64>,
     /// The ⌘⇧P / ⌘P palette, while open.
     palette: Option<palette::Palette>,
     /// The session this launch restored (without scrollback), for ⌘⇧O,
@@ -450,6 +463,9 @@ impl AbroMux {
             set_aside: HashMap::new(),
             proposing: false,
             proposed_at: Instant::now(),
+            last_model_fp: 0,
+            persist_tx: None,
+            sync_tx: None,
             exits: Default::default(),
             events: Default::default(),
             socket: None,
@@ -538,20 +554,27 @@ impl AbroMux {
         })
         .detach();
         // terminal-browser run in a shell becomes a browser tab while it runs.
-        cx.spawn_in(window, async move |this, cx| {
-            let mut seen = std::collections::HashSet::new();
-            loop {
-                Timer::after(Duration::from_secs(2)).await;
-                let (s, found) = cx
-                    .background_spawn(async move {
-                        let found = terminal_browser::new_browsers(&mut seen);
-                        (seen, found)
-                    })
-                    .await;
-                seen = s;
-                if found.is_empty() {
-                    continue;
+        // Watched via kqueue on macOS (zero wakeups at idle), falling back to
+        // a slow poll on platforms without vnode dir watching.
+        let (tb_tx, mut tb_rx) = futures::channel::mpsc::unbounded();
+        std::thread::Builder::new()
+            .name("tb-watch".into())
+            .spawn(move || {
+                let mut seen = std::collections::HashSet::new();
+                loop {
+                    let dirs = terminal_browser::watch_dirs();
+                    if !abromux_platform::files::wait_dirs_changed(&dirs) {
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                    let found = terminal_browser::new_browsers(&mut seen);
+                    if !found.is_empty() && tb_tx.unbounded_send(found).is_err() {
+                        return;
+                    }
                 }
+            })
+            .ok();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(found) = tb_rx.next().await {
                 let alive = this.update(cx, |this, cx| {
                     for (socket, page) in found {
                         let Some(tty) = page.tty() else { continue };
@@ -603,29 +626,54 @@ impl AbroMux {
         })
         .detach();
         // Which projects and branches the workspaces have, for their merge
-        // requests, and which GitLab tabs show which (also while the window
-        // isn't drawing); cheap until something changed.
+        // requests, and which GitLab tabs show which: event-driven when
+        // unsigned-in (zero idle wakeups), plus a 60 s branch re-check while
+        // signed into GitLab.
+        let (sync_tx, mut sync_rx) = futures::channel::mpsc::unbounded();
+        this.sync_tx = Some(sync_tx);
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                let synced = this.update_in(cx, |this, window, cx| {
+                let signed_in = this.update_in(cx, |this, window, cx| {
                     this.sync_mr_views(window, cx);
                     this.sync_mr_workspaces(cx);
+                    gitlab::store(cx).read(cx).signed_in == Some(true)
                 });
-                if synced.is_err() {
+                let Ok(signed_in) = signed_in else {
                     break;
+                };
+                if signed_in {
+                    let timer = Timer::after(Duration::from_secs(60));
+                    futures::select! {
+                        _ = futures::FutureExt::fuse(timer) => {}
+                        ev = sync_rx.next() => {
+                            if ev.is_none() {
+                                break;
+                            }
+                            Timer::after(Duration::from_secs(1)).await;
+                        }
+                    }
+                } else {
+                    if sync_rx.next().await.is_none() {
+                        break;
+                    }
+                    Timer::after(Duration::from_secs(1)).await;
                 }
-                Timer::after(Duration::from_secs(10)).await;
+                while sync_rx.try_recv().is_ok() {}
             }
         })
         .detach();
         this.place_window(window, cx);
+        startup_trace::mark("  AbroMux::new: before server::start");
         this.socket = server::start(window, cx);
+        startup_trace::mark("  AbroMux::new: server::start");
         Self::watch_events(cx);
         // Phone access (Settings › Phone Access), once the socket it relays to is up.
         if this.socket.is_some() {
             remote::start(&cx.global::<settings::Settings>().remote);
         }
+        startup_trace::mark("  AbroMux::new: setup");
         let restored = session.is_some_and(|s| this.restore(s, window, cx));
+        startup_trace::mark("  AbroMux::new: session restored (terminals spawned)");
         if !restored || cwd.is_some() {
             this.new_workspace(cwd, window, cx);
         }
@@ -710,15 +758,15 @@ impl AbroMux {
     }
 
     /// Put the window where it was on these screens, and keep track of it:
-    /// as it moves, and as monitors come and go (which doesn't always move
-    /// it, so the screens are looked at every couple of seconds too).
+    /// as it moves, and as monitors come and go via OS notifications (zero
+    /// idle polling).
     fn place_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.placements.place(window);
         cx.observe_window_bounds(window, |this, window, _| this.placements.sync(window))
             .detach();
+        let mut screen_changes = abromux_platform::window::watch_screens();
         cx.spawn_in(window, async move |this, cx| {
-            loop {
-                Timer::after(Duration::from_secs(2)).await;
+            while screen_changes.next().await.is_some() {
                 if this
                     .update_in(cx, |this, window, _| this.placements.sync(window))
                     .is_err()
@@ -728,6 +776,90 @@ impl AbroMux {
             }
         })
         .detach();
+    }
+
+    /// Zero-allocation hash of workspace/tab/pane/window state that affects
+    /// server model sync, session persistence, and MR workspace tracking.
+    fn model_fingerprint(&self, cx: &App) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        fn hash_node(n: &workspace::Node, h: &mut std::collections::hash_map::DefaultHasher, cx: &App) {
+            match n {
+                workspace::Node::Leaf(p) => {
+                    0u8.hash(h);
+                    p.id.hash(h);
+                    p.active.hash(h);
+                    p.tabs.len().hash(h);
+                    for s in &p.tabs {
+                        s.entity_id().hash(h);
+                        match s {
+                            Surface::Terminal(t) => {
+                                let t = t.read(cx);
+                                t.title.hash(h);
+                                t.custom_title.hash(h);
+                                t.cwd.hash(h);
+                                t.host.hash(h);
+                                t.agent.as_ref().map(|a| (&a.kind, a.alive())).hash(h);
+                                t.program
+                                    .shown()
+                                    .map(|p| (std::mem::discriminant(&p.record.state), p.record.progress))
+                                    .hash(h);
+                            }
+                            Surface::Browser(b) => {
+                                let b = b.read(cx);
+                                b.url.hash(h);
+                                b.title.hash(h);
+                            }
+                            Surface::Plugin(p) => {
+                                p.plugin().hash(h);
+                                p.title(cx).hash(h);
+                            }
+                        }
+                    }
+                }
+                workspace::Node::Split {
+                    id,
+                    axis,
+                    ratio,
+                    children,
+                } => {
+                    1u8.hash(h);
+                    id.hash(h);
+                    matches!(axis, Axis::Vertical).hash(h);
+                    ratio.to_bits().hash(h);
+                    hash_node(&children[0], h, cx);
+                    hash_node(&children[1], h, cx);
+                }
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.active.hash(&mut h);
+        self.sidebar.hash(&mut h);
+        self.sidebar_width.to_bits().hash(&mut h);
+        if let Some(b) = self.window_bounds {
+            f32::from(b.origin.x).to_bits().hash(&mut h);
+            f32::from(b.origin.y).to_bits().hash(&mut h);
+            f32::from(b.size.width).to_bits().hash(&mut h);
+            f32::from(b.size.height).to_bits().hash(&mut h);
+        }
+        self.groups.len().hash(&mut h);
+        for g in &self.groups {
+            g.id.hash(&mut h);
+            g.name.hash(&mut h);
+            g.collapsed.hash(&mut h);
+        }
+        self.workspaces.len().hash(&mut h);
+        for ws in &self.workspaces {
+            ws.id.hash(&mut h);
+            ws.focused_pane.hash(&mut h);
+            ws.zoom.hash(&mut h);
+            ws.custom_name.hash(&mut h);
+            ws.description.hash(&mut h);
+            ws.group.hash(&mut h);
+            ws.host.hash(&mut h);
+            ws.home.hash(&mut h);
+            hash_node(&ws.root, &mut h, cx);
+        }
+        h.finish()
     }
 
     /// Something on screen changed (a render): propose what changed in the
@@ -771,16 +903,22 @@ impl AbroMux {
         .detach();
     }
 
-    /// Keep the session file current: layout every few seconds, everything
-    /// (scrollback too) when the window closes or the app quits.
+    /// Keep the session file current: debounced 5 s after any structural/state
+    /// change (zero wakeups while idle), and everything (scrollback too) when
+    /// the window closes or the app quits.
     fn persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if session::path().is_none() {
             return;
         }
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        // Run once shortly after startup so servers receive the initial state.
+        let _ = tx.unbounded_send(());
+        self.persist_tx = Some(tx);
         cx.spawn_in(window, async move |this, cx| {
             let mut last = None;
-            loop {
+            while rx.next().await.is_some() {
                 Timer::after(Duration::from_secs(5)).await;
+                while rx.try_recv().is_ok() {}
                 let Ok((s, state, terms, model)) = this.update(cx, |this, cx| {
                     (
                         this.snapshot(false, cx),
@@ -3938,7 +4076,17 @@ impl Render for AbroMux {
         }
         self.window_bounds = Some(window.window_bounds().get_bounds());
         self.mark_viewed(window, cx);
-        self.propose_soon(cx);
+        let fp = self.model_fingerprint(cx);
+        if fp != self.last_model_fp {
+            self.last_model_fp = fp;
+            self.propose_soon(cx);
+            if let Some(tx) = &self.persist_tx {
+                let _ = tx.unbounded_send(());
+            }
+            if let Some(tx) = &self.sync_tx {
+                let _ = tx.unbounded_send(());
+            }
+        }
         for ws in &mut self.workspaces {
             ws.zoomed();
         }
@@ -4588,6 +4736,7 @@ fn hint_pill(text: String) -> Div {
 }
 
 fn main() {
+    startup_trace::begin();
     // First, so any panic after it says what and where (crash.rs).
     crash::install();
     // Before any pty: a Finder-launched app may only have 256 files open,
@@ -4622,6 +4771,7 @@ fn main() {
     if let Some(code) = cli_app::launch() {
         std::process::exit(code);
     }
+    startup_trace::mark("main: before run_app");
     run_app(std::env::var("ABROMUX_CWD").ok());
 }
 
@@ -4782,12 +4932,15 @@ fn run_app(cwd: Option<String>) {
     app.on_open_urls(move |urls| {
         let _ = opened_tx.unbounded_send(urls);
     });
+    startup_trace::mark("Application::new");
     app.run(move |cx: &mut App| {
-        icon::set_dock_icon();
+        startup_trace::mark("app.run: first callback");
         // The keys the native sheets kept in NSUserDefaults, copied into the
         // prefs file once.
         abromux_platform::prefs::import_once(&[quit::SKIP_KEY, SKIP_CLOSE_CLAUDE_KEY]);
+        startup_trace::mark("prefs import");
         gpui_component::init(cx);
+        startup_trace::mark("gpui_component::init");
         // A broken config file starts with the defaults, and says so once the window is up.
         let (settings, settings_note) = match settings::load_app() {
             Ok(s) => {
@@ -4801,9 +4954,13 @@ fn run_app(cwd: Option<String>) {
         };
         // Light or dark before anything is drawn, and before the Ghostty
         // config picks its theme for it.
+        startup_trace::mark("settings load");
         theme::apply_appearance(settings.app.appearance);
+        startup_trace::mark("apply_appearance");
         theme::set_dark(theme::resolve(cx.window_appearance()), cx);
+        startup_trace::mark("settings + theme");
         cx.set_global(config::Config::load());
+        startup_trace::mark("ghostty config");
         // Off by default: only takes out hooks an earlier run put in.
         if let Err(e) = terminal_browser_panes::set(settings.browser.terminal_browser_panes) {
             eprintln!("abromux: {e}");
@@ -4820,6 +4977,7 @@ fn run_app(cwd: Option<String>) {
             cx,
         );
         gitlab::init(channel::support_dir(), cx);
+        startup_trace::mark("update + gitlab init");
         cx.on_action(|_: &Quit, cx| {
             match cx.active_window().or_else(|| cx.windows().first().copied()) {
                 Some(w) => w
@@ -4893,7 +5051,9 @@ fn run_app(cwd: Option<String>) {
         })
         .detach();
 
+        startup_trace::mark("keys + menus");
         let session = session::load();
+        startup_trace::mark("session load");
         let bounds = session
             .as_ref()
             .and_then(|s| s.window)
@@ -4911,13 +5071,7 @@ fn run_app(cwd: Option<String>) {
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(14.), px(13.))),
                     }),
-                    // Hyprland and other compositors blur behind windows
-                    // themselves when the user wants it.
-                    window_background: if abromux_platform::MACOS {
-                        WindowBackgroundAppearance::Blurred
-                    } else {
-                        WindowBackgroundAppearance::Opaque
-                    },
+                    window_background: WindowBackgroundAppearance::Opaque,
                     // Only empty titlebar areas move it (titlebar.rs), not tab drags.
                     is_movable: false,
                     // Wayland: the window rules' id, and no titlebar drawn by
@@ -4940,7 +5094,9 @@ fn run_app(cwd: Option<String>) {
                     if let Some(note) = settings_note {
                         window.defer(cx, move |window, cx| window.push_notification(note, cx));
                     }
+                    startup_trace::mark("window created");
                     let view = cx.new(|cx| AbroMux::new(cwd, session, window, cx));
+                    startup_trace::mark("AbroMux::new");
                     plugins::set_host(view.downgrade(), cx);
                     *set_host.borrow_mut() = Some(view.downgrade());
                     let layer = cx.new(|cx| alert::Layer::new(view, window, cx));
@@ -4948,6 +5104,14 @@ fn run_app(cwd: Option<String>) {
                 },
             )
             .expect("open window");
+        startup_trace::mark("open_window returned");
+        // The dock icon (bare binary only; a bundle has its own) takes the
+        // main thread ~100 ms: later, once the window and socket are up.
+        cx.spawn(async |cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            icon::set_dock_icon();
+        })
+        .detach();
         cx.activate(true);
         let view = host.borrow_mut().take();
         cx.spawn(async move |cx| {

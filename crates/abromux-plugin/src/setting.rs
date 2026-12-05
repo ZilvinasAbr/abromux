@@ -182,6 +182,15 @@ pub fn section(id: &str, cx: &App) -> Value {
         .unwrap_or_else(|| Value::Object(Map::new()))
 }
 
+/// Read a boolean setting from plugin `id`'s section without cloning the map.
+pub fn bool_setting(id: &str, key: &str, default: bool, cx: &App) -> bool {
+    cx.try_global::<Sections>()
+        .and_then(|s| s.0.get(id))
+        .and_then(|v| v.get(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

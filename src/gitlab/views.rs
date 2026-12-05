@@ -74,17 +74,25 @@ impl AbroMux {
     /// on screen (checked often). Called on every frame and every few
     /// seconds; it only does anything when that changed.
     pub(crate) fn sync_mr_views(&self, window: &Window, cx: &mut App) {
+        let active = window.is_window_active();
         let st = store(cx).read(cx);
+        let any_plugin = self
+            .workspaces
+            .iter()
+            .any(|ws| ws.panes().any(|p| p.tabs.iter().any(|t| matches!(t, Surface::Plugin(_)))));
+        if !any_plugin && st.has_no_views(active) {
+            return;
+        }
         let mut open = HashSet::new();
         let mut shown = HashSet::new();
         for (wi, ws) in self.workspaces.iter().enumerate() {
             for p in ws.panes() {
                 for t in &p.tabs {
                     if let Some(k) = tab_mr(t, st, cx) {
-                        let active = p
+                        let is_active = p
                             .active_surface()
                             .is_some_and(|a| a.entity_id() == t.entity_id());
-                        if wi == self.active && active && ws.shows(p.id) {
+                        if wi == self.active && is_active && ws.shows(p.id) {
                             shown.insert(k.clone());
                         }
                         open.insert(k);
@@ -92,7 +100,6 @@ impl AbroMux {
                 }
             }
         }
-        let active = window.is_window_active();
         store(cx).update(cx, |s, cx| s.set_views(open, shown, active, cx));
     }
 

@@ -76,6 +76,72 @@ fn per_process_max() -> Option<libc::rlim_t> {
     None
 }
 
+/// Block until any directory in `dirs` changes (entries added, removed or
+/// renamed), using kqueue on macOS with zero polling wakeups while idle.
+/// Returns false when none of `dirs` could be watched (or on non-macOS).
+#[cfg(target_os = "macos")]
+pub fn wait_dirs_changed(dirs: &[std::path::PathBuf]) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut fds = Vec::new();
+    for dir in dirs {
+        let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: c is NUL-terminated; O_EVTONLY watches the vnode without blocking unmounts.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_EVTONLY) };
+        if fd >= 0 {
+            fds.push(fd);
+        }
+    }
+    if fds.is_empty() {
+        return false;
+    }
+    // SAFETY: kqueue + kevent operate on valid fds we close before returning.
+    let ok = unsafe {
+        let kq = libc::kqueue();
+        if kq < 0 {
+            false
+        } else {
+            let events: Vec<libc::kevent> = fds
+                .iter()
+                .map(|&fd| libc::kevent {
+                    ident: fd as usize,
+                    filter: libc::EVFILT_VNODE,
+                    flags: libc::EV_ADD | libc::EV_CLEAR,
+                    fflags: libc::NOTE_WRITE
+                        | libc::NOTE_EXTEND
+                        | libc::NOTE_LINK
+                        | libc::NOTE_RENAME
+                        | libc::NOTE_DELETE,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                })
+                .collect();
+            let mut out: libc::kevent = std::mem::zeroed();
+            let n = libc::kevent(
+                kq,
+                events.as_ptr(),
+                events.len() as i32,
+                &mut out,
+                1,
+                std::ptr::null(),
+            );
+            libc::close(kq);
+            n > 0
+        }
+    };
+    for fd in fds {
+        unsafe { libc::close(fd) };
+    }
+    ok
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn wait_dirs_changed(_dirs: &[std::path::PathBuf]) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

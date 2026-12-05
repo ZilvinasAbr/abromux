@@ -65,6 +65,9 @@ METRICS = {
     "per_terminal_mb":      ("MB",   "lower",  0.25, 0.3,  "footprint per extra terminal"),
     "idle_cpu_pct":         ("%",    "lower",  0.50, 0.5,  "idle CPU, 1 terminal"),
     "idle_cpu_11_pct":      ("%",    "lower",  0.50, 0.5,  "idle CPU, 11 terminals"),
+    "idle_wakeups_s":       ("/s",   "lower",  0.30, 1.0,  "idle wakeups/s, 1 terminal"),
+    "idle_wakeups_11_s":    ("/s",   "lower",  0.30, 1.0,  "idle wakeups/s, 11 terminals"),
+    "idle_child_ms_s":      ("ms/s", "lower",  0.50, 0.5,  "idle child subprocess CPU ms/s"),
     "app_ascii_mbps":       ("MB/s", "higher", 0.10, 0,    "in-app throughput, plain ASCII"),
     "app_color_mbps":       ("MB/s", "higher", 0.10, 0,    "in-app throughput, truecolor SGR"),
     "app_unicode_mbps":     ("MB/s", "higher", 0.10, 0,    "in-app throughput, CJK + emoji"),
@@ -88,6 +91,16 @@ METRICS = {
     "echo_draw_ms":         ("ms",   "lower",  0.30, 0.5,  "draw of the frame showing the echo"),
     "scroll_ms":            ("ms",   "lower",  0.30, 4,    "scroll wheel through scrollback -> drawn"),
     "scroll_draw_ms":       ("ms",   "lower",  0.30, 0.5,  "draw of the frame after a scroll"),
+    "dense_echo_draw_ms":   ("ms",   "lower",  0.30, 0.5,  "draw of an echo on a full truecolor screen"),
+    "dense_scroll_draw_ms": ("ms",   "lower",  0.30, 0.5,  "draw of a scroll through full truecolor scrollback"),
+    # The same frames' main-thread CPU time: no waiting for a drawable or for
+    # other processes, so it's the steady number for the app's own cost.
+    "new_tab_cpu_ms":       ("ms",   "lower",  0.25, 0.2,  "main-thread CPU of the new-tab frame"),
+    "switch_workspace_cpu_ms": ("ms", "lower", 0.25, 0.2,  "main-thread CPU of the workspace-switch frame"),
+    "echo_cpu_ms":          ("ms",   "lower",  0.25, 0.2,  "main-thread CPU of the echo frame"),
+    "scroll_cpu_ms":        ("ms",   "lower",  0.25, 0.2,  "main-thread CPU of the scroll frame"),
+    "dense_echo_cpu_ms":    ("ms",   "lower",  0.25, 0.2,  "main-thread CPU of an echo frame, full truecolor screen"),
+    "dense_scroll_cpu_ms":  ("ms",   "lower",  0.25, 0.2,  "main-thread CPU of a scroll frame, full truecolor scrollback"),
     "kitty_shm_fps":        ("fps",  "higher", 0.20, 0,    "in-app kitty 1920x1200 frames/s, shared memory"),
     "kitty_fps":            ("fps",  "higher", 0.10, 0,    "in-app kitty 1920x1200 frames/s, base64 via pty"),
     "kitty_frame_p99_ms":   ("ms",   "lower",  0.30, 5,    "p99 frame draw while streaming kitty frames"),
@@ -96,6 +109,7 @@ METRICS = {
     # Only with a GitLab to measure against (dev/gitlab/up.sh, or $ABROMUX_PERF_GITLAB).
     "gitlab_open_ms":       ("ms",   "lower",  0.30, 50,   "GitLab tab on a 3000-line diff -> changes drawn"),
     "gitlab_scroll_draw_ms": ("ms",  "lower",  0.30, 1,    "p90 frame draw scrolling that diff"),
+    "gitlab_scroll_cpu_ms": ("ms",   "lower",  0.25, 0.3,  "p90 main-thread CPU of a frame scrolling that diff"),
     # What `abromux hold` adds on top of the app (not with --persistence cmux-like).
     "holder_idle_mb":       ("MB",   "lower",  0.10, 2,    "holder footprint, idle, 1 terminal"),
     "holder_per_terminal_mb": ("MB", "lower",  0.25, 0.3,  "holder footprint per extra terminal"),
@@ -281,7 +295,97 @@ def footprint_mb(pid):
     return float(m[1]) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[m[2]]
 
 
+def _mac_rusage(pid):
+    """Exact CPU time (s), child CPU time (s), and interrupt wakeups via proc_pid_rusage."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+    if not hasattr(_mac_rusage, "_libc"):
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+        class RUsageInfoV4(ctypes.Structure):
+            _fields_ = [
+                ("ri_uuid", ctypes.c_uint8 * 16),
+                ("ri_user_time", ctypes.c_uint64),
+                ("ri_system_time", ctypes.c_uint64),
+                ("ri_pkg_idle_wkups", ctypes.c_uint64),
+                ("ri_interrupt_wkups", ctypes.c_uint64),
+                ("ri_pageins", ctypes.c_uint64),
+                ("ri_wired_size", ctypes.c_uint64),
+                ("ri_resident_size", ctypes.c_uint64),
+                ("ri_phys_footprint", ctypes.c_uint64),
+                ("ri_proc_start_abstime", ctypes.c_uint64),
+                ("ri_proc_exit_abstime", ctypes.c_uint64),
+                ("ri_child_user_time", ctypes.c_uint64),
+                ("ri_child_system_time", ctypes.c_uint64),
+                ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+                ("ri_child_interrupt_wkups", ctypes.c_uint64),
+                ("ri_child_pageins", ctypes.c_uint64),
+                ("ri_child_elapsed_abstime", ctypes.c_uint64),
+                ("ri_diskio_bytesread", ctypes.c_uint64),
+                ("ri_diskio_byteswritten", ctypes.c_uint64),
+                ("ri_cpu_time_qos_default", ctypes.c_uint64),
+                ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+                ("ri_cpu_time_qos_background", ctypes.c_uint64),
+                ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+                ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+                ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+                ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+                ("ri_billed_system_time", ctypes.c_uint64),
+                ("ri_serviced_system_time", ctypes.c_uint64),
+                ("ri_logical_writes", ctypes.c_uint64),
+                ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+                ("ri_instructions", ctypes.c_uint64),
+                ("ri_cycles", ctypes.c_uint64),
+                ("ri_billed_energy", ctypes.c_uint64),
+                ("ri_serviced_energy", ctypes.c_uint64),
+                ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+                ("ri_runnable_time", ctypes.c_uint64),
+            ]
+
+        class MachTimebase(ctypes.Structure):
+            _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+        tb = MachTimebase()
+        libc.mach_timebase_info(ctypes.byref(tb))
+        _mac_rusage._libc = libc
+        _mac_rusage._cls = RUsageInfoV4
+        _mac_rusage._tick_s = (tb.numer / tb.denom) / 1e9
+    ri = _mac_rusage._cls()
+    if _mac_rusage._libc.proc_pid_rusage(int(pid), 4, ctypes.byref(ri)) != 0:
+        return None
+    s = _mac_rusage._tick_s
+    return {
+        "cpu_s": (ri.ri_user_time + ri.ri_system_time) * s,
+        "child_cpu_s": (ri.ri_child_user_time + ri.ri_child_system_time) * s,
+        "wakeups": int(ri.ri_interrupt_wkups),
+    }
+
+
+def proc_stats(pid):
+    """Best-effort {cpu_s, child_cpu_s, wakeups} for `pid`."""
+    if ru := _mac_rusage(pid):
+        return ru
+    if sys.platform == "linux":
+        try:
+            clk = os.sysconf("SC_CLK_TCK")
+            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            cpu_s = (int(stat[11]) + int(stat[12])) / clk
+            child_s = (int(stat[13]) + int(stat[14])) / clk
+            wkups = None
+            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                if line.startswith("voluntary_ctxt_switches:"):
+                    wkups = int(line.split()[1])
+                    break
+            return {"cpu_s": cpu_s, "child_cpu_s": child_s, "wakeups": wkups}
+        except (OSError, IndexError, ValueError):
+            pass
+    return {"cpu_s": cpu_secs(pid), "child_cpu_s": None, "wakeups": None}
+
+
 def cpu_secs(pid):
+    if ru := _mac_rusage(pid):
+        return ru["cpu_s"]
     t = sh("ps", "-o", "time=", "-p", str(pid), check=False)
     secs = 0.0
     for part in t.split(":"):
@@ -309,6 +413,7 @@ class Rpc:
         self.sock.connect(str(path))
         self.buf = b""
         self.n = 0
+        self.cpus = []
 
     def call(self, method, **params):
         self.n += 1
@@ -331,8 +436,13 @@ class Rpc:
         return r, (time.perf_counter() - t0) * 1000
 
     def frame(self):
-        """Wait until the next frame has been presented; -> its draw in ms."""
-        return self.call("debug.frame")["draw_ms"]
+        """Wait until the next frame has been presented; -> its draw in ms
+        (wall time, so it includes waiting for a drawable). The main
+        thread's CPU time on it goes in `self.cpus`, when the app reports it."""
+        r = self.call("debug.frame")
+        if "cpu_ms" in r:
+            self.cpus.append(r["cpu_ms"])
+        return r["draw_ms"]
 
     def vsync(self):
         """The display's frame interval in ms, from half a second of idle frames."""
@@ -343,14 +453,17 @@ class Rpc:
     def wait_text(self, surface, pattern, timeout=5):
         """Poll a terminal until its screen matches; -> perf_counter() then."""
         end = time.perf_counter() + timeout
+        last = ""
         while time.perf_counter() < end:
             try:
-                if re.search(pattern, self.call("surface.read_text", surface=surface), re.M):
+                last = self.call("surface.read_text", surface=surface)
+                if re.search(pattern, last, re.M):
                     return time.perf_counter()
             except RuntimeError:
                 pass  # the surface may not be registered yet
             time.sleep(0.001)
-        raise RuntimeError(f"{surface}: {pattern!r} not seen in {timeout} s")
+        tail = "\n".join(last.splitlines()[-6:])
+        raise RuntimeError(f"{surface}: {pattern!r} not seen in {timeout} s (tail: {tail!r})")
 
     def close(self):
         self.sock.close()
@@ -560,12 +673,18 @@ class Suite:
     def front(self):
         self.cli("focus-window", "--window", "window:1")
 
-    def idle_cpu(self, secs, holder_metric=None):
-        c0, h0 = cpu_secs(self.proc.pid), self.holder_cpu()
+    def idle_cpu(self, secs, holder_metric=None, wakeups_metric=None):
+        s0, h0 = proc_stats(self.proc.pid), self.holder_cpu()
         time.sleep(secs)
+        s1 = proc_stats(self.proc.pid)
         if holder_metric and self.holder_pids():
             self.put(holder_metric, (self.holder_cpu() - h0) / secs * 100)
-        return (cpu_secs(self.proc.pid) - c0) / secs * 100
+        if wakeups_metric and s0["wakeups"] is not None and s1["wakeups"] is not None:
+            self.put(wakeups_metric, max(0, s1["wakeups"] - s0["wakeups"]) / secs)
+        child_s = None
+        if s0["child_cpu_s"] is not None and s1["child_cpu_s"] is not None:
+            child_s = max(0.0, s1["child_cpu_s"] - s0["child_cpu_s"])
+        return max(0.0, s1["cpu_s"] - s0["cpu_s"]) / secs * 100, child_s
 
     def _app(self, tmp):
         c = self.cfg
@@ -596,7 +715,8 @@ class Suite:
         time.sleep(c["settle"])
         self.put("idle_footprint_mb", footprint_mb(pid))
         self.put("holder_idle_mb", self.holder_footprint())
-        self.put("idle_cpu_pct", self.idle_cpu(c["idle"]))
+        cpu1, child1 = self.idle_cpu(c["idle"], wakeups_metric="idle_wakeups_s")
+        self.put("idle_cpu_pct", cpu1)
 
         self.front()
         m0, h0 = footprint_mb(pid), self.holder_footprint()
@@ -608,7 +728,14 @@ class Suite:
             self.put("per_terminal_mb", (m1 - m0) / 10)
         if h0 is not None and h1 is not None:
             self.put("holder_per_terminal_mb", (h1 - h0) / 10)
-        self.put("idle_cpu_11_pct", self.idle_cpu(c["idle"], "holder_idle_cpu_11_pct"))
+        cpu11, child11 = self.idle_cpu(
+            c["idle"],
+            "holder_idle_cpu_11_pct",
+            wakeups_metric="idle_wakeups_11_s",
+        )
+        self.put("idle_cpu_11_pct", cpu11)
+        if child1 is not None and child11 is not None:
+            self.put("idle_child_ms_s", (child1 + child11) * 1000 / (2 * c["idle"]))
 
         log("in-app throughput")
         # The shell times each cat up to the terminal's reply to a DA1 query
@@ -730,6 +857,7 @@ clear
             for its result (a prompt, say) to be in the app's state; `undo`
             gets that result after each sample, untimed."""
             totals, draws, out = [], [], []
+            rpc.cpus.clear()
             for i in range(n):
                 time.sleep(random.uniform(0, vsync / 1000))
                 t0 = time.perf_counter()
@@ -741,6 +869,9 @@ clear
             self.put(name, median(totals), totals)
             if draw_name:
                 self.put(draw_name, median(draws), draws)
+                cpu_name = draw_name.replace("_draw_ms", "_cpu_ms")
+                if cpu_name in METRICS and rpc.cpus:
+                    self.put(cpu_name, median(rpc.cpus), list(rpc.cpus))
             return out
 
         pings = [rpc.timed("system.ping")[1] for _ in range(50)]
@@ -797,6 +928,36 @@ clear
         rpc.wait_text(base, prompt)
         sample(lambda _: rpc.call("debug.input", steps="scroll:600,350,48"), reps * 2, "scroll_ms", "scroll_draw_ms")
         rpc.call("debug.input", steps="key:ctrl-u")
+
+        # Full truecolor screen (every row densely styled) with 12 workspaces:
+        # isolates TerminalElement::paint + AbroMux::render cost on echo & scroll.
+        rpc.call("surface.send_text", surface=base, text=f"head -n 300 {self.data}/color.txt; echo DENSE_READY\\n")
+        rpc.wait_text(base, r"^DENSE_READY$", timeout=10)
+        rpc.wait_text(base, prompt, timeout=10)
+        dense_echo_draws = []
+        rpc.cpus.clear()
+        for i in range(min(reps * 2, len(typed))):
+            time.sleep(random.uniform(0, vsync / 1000))
+            rpc.call("debug.input", steps=f"type:{typed[i]}")
+            rpc.wait_text(base, re.escape(BARE_PROMPT + typed[: i + 1]) + "$")
+            dense_echo_draws.append(rpc.frame())
+        self.put("dense_echo_draw_ms", median(dense_echo_draws), dense_echo_draws)
+        if rpc.cpus:
+            self.put("dense_echo_cpu_ms", median(rpc.cpus), list(rpc.cpus))
+        rpc.call("debug.input", steps="key:ctrl-u")
+
+        dense_scroll_draws = []
+        rpc.cpus.clear()
+        for _ in range(reps * 2):
+            time.sleep(random.uniform(0, vsync / 1000))
+            rpc.call("debug.input", steps="scroll:600,350,48")
+            dense_scroll_draws.append(rpc.frame())
+        self.put("dense_scroll_draw_ms", median(dense_scroll_draws), dense_scroll_draws)
+        if rpc.cpus:
+            self.put("dense_scroll_cpu_ms", median(rpc.cpus), list(rpc.cpus))
+        rpc.call("debug.input", steps="key:ctrl-u")
+        rpc.call("surface.send_text", surface=base, text="clear\\n")
+        rpc.wait_text(base, prompt)
 
         self._kitty(rpc, base, prompt)
         self._browser(rpc, base, min(reps, 5))
@@ -929,6 +1090,7 @@ clear
             while not ready(ref):
                 time.sleep(0.01)
             rpc.frame()
+            rpc.cpus.clear()
             for i in range(40):
                 rpc.call("debug.input", steps=f"ui:scroll,900,500,{-400 if i < 30 else 600}")
                 draws.append(rpc.frame())
@@ -943,6 +1105,8 @@ clear
                     pass
         self.put("gitlab_open_ms", median(opens), opens)
         self.put("gitlab_scroll_draw_ms", percentile(draws, 90), draws)
+        if rpc.cpus:
+            self.put("gitlab_scroll_cpu_ms", percentile(rpc.cpus, 90), list(rpc.cpus))
 
     # -- load: many terminals, many workspaces, lots of output at once --
 

@@ -16,11 +16,16 @@
 //! concerns (`workspace`, `surface`).
 
 use crate::{AbroMux, workspace::Surface};
+use futures::{StreamExt as _, channel::mpsc as async_mpsc};
 use gpui::{Context, Timer};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Mutex, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime},
 };
 
@@ -86,23 +91,33 @@ pub const NAMES: &[(&str, &str)] = &[
 type Sink = mpsc::Sender<String>;
 
 static SUBSCRIBERS: Mutex<Vec<Sink>> = Mutex::new(Vec::new());
+static HAS_SUBSCRIBERS: AtomicBool = AtomicBool::new(false);
+static WAKE: Mutex<Option<async_mpsc::UnboundedSender<()>>> = Mutex::new(None);
 
 /// A new subscriber: everything emitted from now on arrives on the receiver.
 pub fn subscribe() -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     SUBSCRIBERS.lock().unwrap().push(tx);
+    HAS_SUBSCRIBERS.store(true, Ordering::Release);
+    if let Some(wake) = WAKE.lock().unwrap().as_ref() {
+        let _ = wake.unbounded_send(());
+    }
     rx
 }
 
 /// Someone is listening.
 pub fn listening() -> bool {
-    !SUBSCRIBERS.lock().unwrap().is_empty()
+    HAS_SUBSCRIBERS.load(Ordering::Acquire)
 }
 
 /// Send `event` with `fields` to every subscriber; ones that hung up go.
 pub fn emit(event: &str, mut fields: Value) {
+    if !listening() {
+        return;
+    }
     let mut subs = SUBSCRIBERS.lock().unwrap();
     if subs.is_empty() {
+        HAS_SUBSCRIBERS.store(false, Ordering::Release);
         return;
     }
     fields["event"] = json!(event);
@@ -113,14 +128,18 @@ pub fn emit(event: &str, mut fields: Value) {
     );
     let line = fields.to_string();
     subs.retain(|s| s.send(line.clone()).is_ok());
+    if subs.is_empty() {
+        HAS_SUBSCRIBERS.store(false, Ordering::Release);
+    }
 }
 
 /// Forget subscribers whose connection is gone (their receivers dropped).
 pub fn prune() {
-    SUBSCRIBERS
-        .lock()
-        .unwrap()
-        .retain(|s| s.send(String::new()).is_ok());
+    let mut subs = SUBSCRIBERS.lock().unwrap();
+    subs.retain(|s| s.send(String::new()).is_ok());
+    if subs.is_empty() {
+        HAS_SUBSCRIBERS.store(false, Ordering::Release);
+    }
 }
 
 /// Whether `event` passes a subscriber's filters: `names` (exact names,
@@ -180,14 +199,26 @@ fn kind(s: &Surface) -> String {
 
 impl AbroMux {
     /// Compare the app every `POLL` while anyone listens (see the module docs).
+    /// Sleeps with no timer while nobody is subscribed.
     pub(crate) fn watch_events(cx: &mut Context<Self>) {
+        let (tx, mut rx) = async_mpsc::unbounded();
+        *WAKE.lock().unwrap() = Some(tx);
         cx.spawn(async move |this, cx| {
             loop {
+                if !listening() {
+                    if rx.next().await.is_none() {
+                        return;
+                    }
+                    while rx.try_recv().is_ok() {}
+                }
                 Timer::after(POLL).await;
                 if !listening() {
                     continue;
                 }
                 prune();
+                if !listening() {
+                    continue;
+                }
                 if this.update(cx, |this, cx| this.diff_events(cx)).is_err() {
                     return;
                 }

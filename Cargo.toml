@@ -62,6 +62,11 @@ gpui-component = { version = "=0.5.1", features = ["webview"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["runtime_shaders", "wayland", "x11", "font-kit"] }
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
 [profile.dev]
 debug = 0
 

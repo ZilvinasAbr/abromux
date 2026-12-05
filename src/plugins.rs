@@ -48,10 +48,7 @@ fn jira(cx: &App) -> Option<String> {
 /// Plugin `id` is in use: one that declares an `enabled` setting (GitLab's
 /// `gitlab.enabled`) can be turned off.
 pub fn enabled(id: &str, cx: &App) -> bool {
-    abromux_plugin::setting::section(id, cx)
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true)
+    abromux_plugin::setting::bool_setting(id, "enabled", true, cx)
 }
 
 /// What's wrong with a plugin's section of `s`'s file, if anything.

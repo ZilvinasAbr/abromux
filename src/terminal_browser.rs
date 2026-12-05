@@ -86,11 +86,15 @@ struct Reply {
 
 /// Where terminal-browser keeps its control sockets: under
 /// `$XDG_RUNTIME_DIR`, else `$XDG_STATE_HOME` (`~/.local/state`).
-fn instance_dirs() -> Vec<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+fn state_base() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .or_else(|| std::env::var_os("XDG_STATE_HOME"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| crate::paths::home().join(".local/state"));
+        .unwrap_or_else(|| crate::paths::home().join(".local/state"))
+}
+
+fn instance_dirs() -> Vec<PathBuf> {
+    let base = state_base();
     let Ok(entries) = std::fs::read_dir(&base) else {
         return vec![];
     };
@@ -103,6 +107,13 @@ fn instance_dirs() -> Vec<PathBuf> {
         })
         .map(|e| e.path().join("instances"))
         .collect()
+}
+
+/// Directories whose changes could mean a new terminal-browser socket appeared.
+pub fn watch_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![state_base()];
+    dirs.extend(instance_dirs());
+    dirs
 }
 
 fn sockets() -> Vec<PathBuf> {

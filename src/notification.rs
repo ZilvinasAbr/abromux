@@ -299,9 +299,28 @@ impl AbroMux {
 
     /// Rebuild the menu-bar extra if what it shows changed.
     fn update_menubar(&mut self, unread: usize, cx: &App) {
+        use std::hash::{Hash as _, Hasher as _};
         let show = cx
             .try_global::<crate::settings::Settings>()
             .is_none_or(|s| s.notifications.show_in_menu_bar);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        show.hash(&mut h);
+        unread.hash(&mut h);
+        for n in self
+            .notifications
+            .iter()
+            .rev()
+            .filter(|n| !n.read)
+            .take(MENU_RECENT)
+        {
+            n.id.hash(&mut h);
+            n.title.hash(&mut h);
+            n.body.hash(&mut h);
+        }
+        let key = h.finish();
+        if self.menubar == Some(key) {
+            return;
+        }
         let recent: Vec<tray::Entry> = self
             .notifications
             .iter()
@@ -313,14 +332,8 @@ impl AbroMux {
                 text: menu_line(&n.text()),
             })
             .collect();
-        let mut key = format!("{show} {unread}");
-        for e in &recent {
-            key += &format!("\n{} {}", e.id, e.text);
-        }
-        if self.menubar.as_ref() != Some(&key) {
-            self.menubar = Some(key);
-            tray::update(show, unread, &recent);
-        }
+        self.menubar = Some(key);
+        tray::update(show, unread, &recent);
     }
 
     /// Something chosen in the menu-bar extra.

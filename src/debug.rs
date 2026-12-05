@@ -139,7 +139,8 @@ fn ms(d: Duration) -> f64 {
 }
 
 /// Resolves once the next frame has been drawn and presented, with how long
-/// the frame took to start (`wait_ms`) and to draw (`draw_ms`). Frame
+/// the frame took to start (`wait_ms`), to draw (`draw_ms`) and the main
+/// thread's CPU time drawing it (`cpu_ms`). Frame
 /// callbacks run just before the frame's draw, so a task spawned from one
 /// runs right after it. Gives up after a second: a hidden window gets no
 /// frames.
@@ -150,11 +151,16 @@ pub fn after_next_frame(window: &Window, cx: &mut App) -> oneshot::Receiver<anyh
     let on_frame = tx.clone();
     window.on_next_frame(move |_, cx| {
         let start = Instant::now();
+        let cpu = abromux_platform::process::thread_cpu_time();
         cx.spawn(async move |_| {
             if let Some(tx) = on_frame.borrow_mut().take() {
-                let _ = tx.send(Ok(
-                    json!({ "wait_ms": ms(start - requested), "draw_ms": ms(start.elapsed()) }),
-                ));
+                let _ = tx.send(Ok(json!({
+                    "wait_ms": ms(start - requested),
+                    "draw_ms": ms(start.elapsed()),
+                    // The main thread's own work on the frame, without the
+                    // time it was blocked (on a drawable, say): steadier.
+                    "cpu_ms": ms(abromux_platform::process::thread_cpu_time().saturating_sub(cpu)),
+                })));
             }
         })
         .detach();

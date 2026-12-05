@@ -84,3 +84,15 @@ mod tests {
         assert!(kids.contains(&child.id()));
     }
 }
+
+/// CPU time the calling thread has used: unlike wall time, it leaves out
+/// time spent blocked (waiting for a drawable, a lock or the kernel), so a
+/// frame's own cost can be measured on a busy machine.
+pub fn thread_cpu_time() -> std::time::Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
