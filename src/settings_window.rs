@@ -462,16 +462,10 @@ fn row<T: PartialEq + 'static>(
     }
 }
 
-/// Where the workspace folders script (`abromux.workspace_folders`) puts
-/// them: `$ABROMUX_WORKSPACES_DIR`, else `app.workspaceFoldersDirectory`,
-/// else the channel's `~/.abromux/ws`. The script reads them the same way.
+/// Where workspace folders (⇧⌘I) go: `$ABROMUX_WORKSPACES_DIR`, else
+/// `app.workspaceFoldersDirectory`, else the channel's `~/.abromux/ws`.
 fn workspaces_dir(s: &Settings) -> std::path::PathBuf {
-    std::env::var("ABROMUX_WORKSPACES_DIR")
-        .ok()
-        .or_else(|| s.app.workspace_folders_directory.clone())
-        .filter(|d| !d.trim().is_empty())
-        .map(|d| crate::paths::expand_tilde(d.trim()))
-        .unwrap_or_else(crate::channel::workspaces_dir)
+    crate::folder::root(s)
 }
 
 /// A folder setting: the folder it comes to, and Choose… for the Finder's

@@ -45,6 +45,21 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_TIMEOUT_MS: u64 = 10_000;
 const WAIT_POLL: Duration = Duration::from_millis(100);
 
+/// Built-in actions `action.list` names, with `action.run` running them:
+/// what the workspace folders script defined before they were built in.
+const BUILTIN_ACTIONS: &[(&str, &str, &str)] = &[
+    (
+        "new_workspace_folder",
+        "New Workspace Folder…",
+        "A workspace with a folder of its own, for an agent to work in",
+    ),
+    (
+        "clean_up_workspace_folder",
+        "Clean Up and Delete Workspace Folder…",
+        "An agent removes what the workspace made, then the folder",
+    ),
+];
+
 enum Reply {
     Now(Value),
     /// Answered later (e.g. a webview script result). Other requests are
@@ -756,15 +771,52 @@ impl AbroMux {
             "action.list" => {
                 let init = crate::lua::init_path();
                 let actions = crate::lua::collect_cached(&init).map_err(anyhow::Error::msg)?;
+                // The built-in workspace folder actions first, by the names
+                // the phone app (and scripts) knew them by.
+                let builtin = BUILTIN_ACTIONS.iter().map(|(name, title, description)| {
+                    json!({ "name": name, "title": title, "description": description,
+                            "palette": false, "builtin": true })
+                });
                 json!(
-                    actions
-                        .iter()
-                        .map(|a| json!({ "name": a.name, "title": a.title,
-                                         "description": a.description, "palette": a.palette }))
+                    builtin
+                        .chain(actions.iter().map(|a| {
+                            json!({ "name": a.name, "title": a.title,
+                                    "description": a.description, "palette": a.palette })
+                        }))
                         .collect::<Vec<_>>()
                 )
             }
-            "action.run" => return self.run_action(p),
+            "action.run" => return self.run_action(p, gone, window, cx),
+
+            // Workspace folders (⇧⌘I, ⇧⌘X, `abromux folder`): src/folder.rs.
+            "folder.create" => return self.folder_create(p, gone, window, cx),
+            "folder.clean_up" => {
+                let wi = self.workspace_target(p)?;
+                self.clean_up_folder(wi, bool_param(p, "focus", true), window, cx)?
+            }
+            "folder.close" => {
+                let dir = str_param(p, "folder").context("missing folder")?;
+                match self.workspace_with_home(std::path::Path::new(dir)) {
+                    None => json!({ "closing": null }),
+                    Some(wi) => {
+                        let id = self.workspaces[wi].id;
+                        let r = self.ws_ref(wi);
+                        // Once the caller hangs up: it may be one of the
+                        // workspace's own shells, still printing.
+                        let gone = gone.clone();
+                        cx.spawn_in(window, async move |this, cx| {
+                            let _ = gone.await;
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if let Some(wi) = this.ws_index(id) {
+                                    this.close_workspace(wi, window, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                        json!({ "closing": r })
+                    }
+                }
+            }
 
             "workspace.list" => json!(
                 (0..self.workspaces.len())
@@ -2532,8 +2584,99 @@ impl AbroMux {
     /// (`abromux do <init.lua> --action`, in the background), but answered
     /// with what it returned, or why it failed. Not on any tab: there's no
     /// caller, so it acts on what's selected.
-    fn run_action(&self, p: &Value) -> anyhow::Result<Reply> {
+    /// `folder.create`: with `name`, made now (`""`: a made-up name);
+    /// without, the palette asks first (⇧⌘I's question), and Esc answers
+    /// `{"reason": "cancelled"}`.
+    fn folder_create(
+        &mut self,
+        p: &Value,
+        gone: &Hangup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Reply> {
+        let focus = bool_param(p, "focus", true);
+        if let Some(name) = str_param(p, "name") {
+            return Ok(Reply::Now(
+                self.new_folder_workspace(name, focus, window, cx)?,
+            ));
+        }
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|q| q.mode == crate::palette::Mode::Prompt)
+        {
+            return Ok(Reply::Now(json!({ "reason": "busy" })));
+        }
+        let (rx, id) = self.ask_folder_name(window, cx);
+        window.activate_window();
+        let this = cx.weak_entity();
+        let handle = window.window_handle();
+        let mut acx = cx.to_async();
+        let gone = gone.clone();
+        Ok(Reply::Later(
+            async move {
+                let answer = match select(rx, gone).await {
+                    Either::Left((Ok(v), _)) => v,
+                    Either::Left((Err(_), _)) => return Ok(json!({ "reason": "cancelled" })),
+                    Either::Right(_) => {
+                        let _ =
+                            gpui::AppContext::update_window(&mut acx, handle, |_, window, cx| {
+                                this.update(cx, |this, cx| this.close_prompt(id, window, cx))
+                            });
+                        return Ok(json!({ "reason": "cancelled" }));
+                    }
+                };
+                let name = answer["answer"].as_str().unwrap_or_default().to_string();
+                gpui::AppContext::update_window(&mut acx, handle, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.new_folder_workspace(&name, focus, window, cx)
+                    })
+                })
+                .map_err(|e| anyhow!("{e}"))?
+                .map_err(|e| anyhow!("{e}"))?
+            }
+            .boxed_local(),
+        ))
+    }
+
+    /// Method `method`, answered now, for the app's own use (a shortcut
+    /// doing what a socket request would).
+    pub(crate) fn call_now(
+        &mut self,
+        method: &str,
+        p: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Value> {
+        let (_held, rx) = oneshot::channel::<()>();
+        let gone: Hangup = rx.shared();
+        match self.handle(method, p, &gone, window, cx)? {
+            Reply::Now(v) => Ok(v),
+            Reply::Later(_) => bail!("{method} answers later"),
+        }
+    }
+
+    fn run_action(
+        &mut self,
+        p: &Value,
+        gone: &Hangup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Reply> {
         let name = str_param(p, "action").context("missing action")?;
+        // Built in now; the names stay for older phone pages and scripts.
+        let builtin = match name {
+            "new_workspace_folder" => Some("folder.create"),
+            "clean_up_workspace_folder" => Some("folder.clean_up"),
+            _ => None,
+        };
+        if let Some(method) = builtin {
+            let args = match p.get("args") {
+                Some(Value::Object(m)) => Value::Object(m.clone()),
+                _ => json!({}),
+            };
+            return self.handle(method, &args, gone, window, cx);
+        }
         let init = crate::lua::init_path();
         let actions = crate::lua::collect_cached(&init).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(

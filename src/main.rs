@@ -18,6 +18,7 @@ mod debug;
 mod editor;
 mod events;
 mod find_bar;
+mod folder;
 mod forward;
 mod frame_skip;
 mod gitlab;
@@ -94,6 +95,8 @@ actions!(
         OpenInitLua,
         Quit,
         NewWorkspace,
+        NewFolderWorkspace,
+        CleanUpWorkspaceFolder,
         CloseWorkspace,
         RenameWorkspace,
         NextWorkspace,
@@ -4021,6 +4024,12 @@ impl Render for AbroMux {
                     this.new_workspace_here(window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &NewFolderWorkspace, window, cx| {
+                this.prompt_new_folder_workspace(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CleanUpWorkspaceFolder, window, cx| {
+                this.clean_up_selected_folder(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &EditDescription, window, cx| {
                 this.start_describe(this.active, window, cx)
             }))

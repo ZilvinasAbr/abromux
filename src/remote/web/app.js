@@ -719,9 +719,20 @@ document.querySelector(".nav-title").onclick = () => {
 };
 
 // What a workspace offers, from holding its row or tapping the title. For
-// now: Clean Up and Delete Folder…, ⇧⌘X on the Mac (init.lua's workspace
-// folders action), for a workspace that has a folder.
+// now: Clean Up and Delete Folder…, ⇧⌘X on the Mac, for a workspace that
+// has a folder. The Mac lists it in action.list (built in; before, init.lua's
+// workspace folders script defined it, so an older Mac may not have it).
 const CLEANUP_ACTION = "clean_up_workspace_folder";
+
+// folder.create / folder.clean_up; an older Mac app has only the action.
+async function folderCall(method, action, args) {
+  try {
+    return await call(method, args);
+  } catch (e) {
+    if (!/unknown method|allowed from a phone/i.test(e.message || "")) throw e;
+    return call("action.run", { action, args, origin: "phone" });
+  }
+}
 let actionNames = null;
 async function hasAction(name) {
   if (!actionNames) {
@@ -742,7 +753,7 @@ async function workspaceSheet(w) {
     actions.push({ icon: "x", label: "Clean Up and Delete Folder…", desc: "An agent cleans up, then deletes it (⇧⌘X)", danger: true, run: () => cleanUpSheet(w) });
   }
   if (!actions.length) {
-    toast(w.home ? "Workspace folders aren't turned on in init.lua." : "Nothing to do here: it has no workspace folder.");
+    toast(w.home ? "This Mac's AbroMux can't clean up workspace folders: update it." : "Nothing to do here: it has no workspace folder.");
     return;
   }
   actionSheet(w.name || "Workspace", actions);
@@ -772,7 +783,7 @@ function cleanUpSheet(w) {
       go_.disabled = true;
       small.textContent = "Starting…";
       try {
-        const r = await call("action.run", { action: CLEANUP_ACTION, args: { workspace: w.ref, focus: false }, origin: "phone" });
+        const r = await folderCall("folder.clean_up", CLEANUP_ACTION, { workspace: w.ref, focus: false });
         closeSheet();
         await refresh();
         go(w.ref, (r && r.surface) || null);
@@ -793,8 +804,8 @@ function cleanUpSheet(w) {
   });
 }
 
-// New Workspace: a plain one, or (with init.lua's workspace folders turned
-// on) a workspace folder, as ⇧⌘I makes on the Mac. Neither takes the Mac's
+// New Workspace: a plain one, or a workspace folder, as ⇧⌘I makes on the
+// Mac. Neither takes the Mac's
 // selection away from whoever's at it.
 const FOLDER_ACTION = "new_workspace_folder";
 
@@ -836,7 +847,7 @@ function newWorkspaceSheet() {
       return b;
     };
     const folder = choice("folder", "Workspace folder", "A folder of its own, for an agent (⇧⌘I)", async (n) => {
-      const r = await call("action.run", { action: FOLDER_ACTION, args: { name: n, focus: false }, origin: "phone" });
+      const r = await folderCall("folder.create", FOLDER_ACTION, { name: n, focus: false });
       return r && r.workspace;
     });
     folder.hidden = true;
@@ -844,7 +855,8 @@ function newWorkspaceSheet() {
       const r = await call("workspace.create", n ? { name: n, focus: false } : { focus: false });
       return r && r.ref;
     });
-    // Offered only when init.lua has the action (an older Mac app has no action.list).
+    // Offered when the Mac has it: built in now, init.lua's before (an older
+    // Mac app has no action.list).
     call("action.list").then((list) => {
       folder.hidden = !(list || []).some((a) => a.name === FOLDER_ACTION);
     }).catch(() => {});

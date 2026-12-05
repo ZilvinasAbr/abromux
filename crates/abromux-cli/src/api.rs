@@ -117,7 +117,8 @@ pub const METHODS: &[Method] = &[
     m(
         "action.list",
         "do --list",
-        "The actions init.lua defines: name, title, description, and whether the palette lists it.",
+        "The actions init.lua defines, after the built-in new_workspace_folder and \
+         clean_up_workspace_folder: name, title, description, and whether the palette lists it.",
         "",
     ),
     m(
@@ -126,6 +127,28 @@ pub const METHODS: &[Method] = &[
         "Run an init.lua action as the palette does, in the background; answers with what it returned.",
         "action:string Its name;args?:object Its arguments (abromux.args);\
          origin?:string Its ctx.origin (default api)",
+    ),
+    m(
+        "folder.create",
+        "folder new",
+        "New Workspace Folder… (⇧⌘I): a folder under the workspace folders root, with its \
+         AGENTS.md, and a workspace in it. Without a name the palette asks first; {reason: cancelled} if Esc.",
+        "name?:string Its name (\"\": a made-up one its agent may replace);\
+         focus?:boolean Select it (default true)",
+    ),
+    m(
+        "folder.clean_up",
+        "",
+        "Clean Up and Delete Workspace Folder… (⇧⌘X): move the workspace to the Cleanup group and \
+         open a tab in its folder running the cleanup agent on .abromux/cleanup.md.",
+        "@workspace;focus?:boolean Select it (default true)",
+    ),
+    m(
+        "folder.close",
+        "",
+        "Close the open workspace whose folder this is, once the caller hangs up \
+         (`folder remove` asks it from the workspace's own shell). {closing: ref or null}.",
+        "folder:string The folder (absolute)",
     ),
     m(
         "workspace.list",

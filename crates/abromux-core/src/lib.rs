@@ -6,6 +6,7 @@ pub mod agent;
 pub mod cmux;
 pub mod color;
 pub mod dial;
+pub mod folder;
 pub mod ipc;
 pub mod layout;
 pub mod link;
