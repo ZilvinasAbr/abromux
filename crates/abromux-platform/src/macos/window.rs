@@ -274,6 +274,23 @@ pub fn set_frame(window: &impl HasWindowHandle, to: Frame) -> Result<(), Error> 
     Ok(())
 }
 
+/// Take native keyboard focus back from any child view (e.g. a WKWebView) to
+/// gpui's view, so plain keys and space reach gpui instead of being swallowed
+/// by a webview.
+pub fn focus_gpui(window: &impl HasWindowHandle) {
+    let Some(view) = ns_view(window) else { return };
+    unsafe {
+        let win: *mut Object = msg_send![view, window];
+        if win.is_null() {
+            return;
+        }
+        let responder: *mut Object = msg_send![win, firstResponder];
+        if responder != view {
+            let _: bool = msg_send![win, makeFirstResponder: view];
+        }
+    }
+}
+
 /// Bring the app's window forward: nothing to add on macOS, where
 /// activating the app does it.
 pub fn raise() {}

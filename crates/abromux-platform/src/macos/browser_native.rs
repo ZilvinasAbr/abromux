@@ -42,6 +42,7 @@ unsafe extern "C" {
     fn abx_snapshot(webview: *mut c_void, ctx: *mut c_void, done: ImageFn);
     fn abx_downloads_install();
     fn abx_page_shortcuts_install();
+    fn abx_webview_focus(webview: *mut c_void);
     fn abx_download_progress(url: *const c_char, written: *mut i64, total: *mut i64) -> bool;
     fn abx_download_cancel(url: *const c_char) -> bool;
     fn abx_download_forget(url: *const c_char);
@@ -197,6 +198,11 @@ pub fn downloads_install() {
 /// focus; keys the app doesn't handle still reach the page. Once is enough.
 pub fn page_shortcuts_install() {
     unsafe { abx_page_shortcuts_install() };
+}
+
+/// Give `wk` native keyboard focus, if it is visible.
+pub fn focus_webview(wk: *mut Object) {
+    unsafe { abx_webview_focus(wk as _) };
 }
 
 /// Bytes written and expected (None if unknown) of the running download

@@ -42,8 +42,22 @@ struct Native {
 }
 
 impl Native {
+    /// The window's first responder is this WKWebView or a view inside it.
+    fn has_focus(&self) -> bool {
+        unsafe {
+            let window: *mut Object = msg_send![self.wk, window];
+            if window.is_null() {
+                return false;
+            }
+            let responder: *mut Object = msg_send![window, firstResponder];
+            let is_view: bool =
+                !responder.is_null() && msg_send![responder, isKindOfClass: objc::class!(NSView)];
+            is_view && msg_send![responder, isDescendantOf: self.wk]
+        }
+    }
+
     fn show(&self, shown: bool) {
-        if !shown {
+        if !shown && self.has_focus() {
             let _ = self.webview.focus_parent();
         }
         let _ = self.webview.set_visible(shown);
@@ -288,7 +302,7 @@ impl PageBackend for WkPage {
     }
 
     fn focus(&self, _cx: &App) {
-        let _ = self.native.webview.focus();
+        browser_native::focus_webview(self.wk);
     }
 
     fn unfocus(&self, _cx: &App) {
@@ -297,16 +311,7 @@ impl PageBackend for WkPage {
 
     /// The window's first responder is the WKWebView or a view inside it.
     fn has_focus(&self) -> bool {
-        unsafe {
-            let window: *mut Object = msg_send![self.wk, window];
-            if window.is_null() {
-                return false;
-            }
-            let responder: *mut Object = msg_send![window, firstResponder];
-            let is_view: bool =
-                !responder.is_null() && msg_send![responder, isKindOfClass: objc::class!(NSView)];
-            is_view && msg_send![responder, isDescendantOf: self.wk]
-        }
+        self.native.has_focus()
     }
 
     fn bitmap(&self) -> oneshot::Receiver<Option<Pixels>> {
@@ -448,7 +453,10 @@ impl Element for PageElement {
         let bounds = hitbox.as_ref().map_or(bounds, |h| h.bounds);
         let native = self.native.clone();
         window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, _| {
-            if phase == DispatchPhase::Bubble && !bounds.contains(&ev.position) {
+            if phase == DispatchPhase::Capture
+                && !bounds.contains(&ev.position)
+                && native.has_focus()
+            {
                 let _ = native.webview.focus_parent();
             }
         });

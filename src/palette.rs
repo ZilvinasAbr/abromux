@@ -373,6 +373,7 @@ impl AbroMux {
             },
         )
         .detach();
+        abromux_platform::window::focus_gpui(window);
         if clipboard_link.is_some() {
             crate::focus_selected(&input, window, cx);
         } else {

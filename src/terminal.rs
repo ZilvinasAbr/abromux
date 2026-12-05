@@ -1093,6 +1093,7 @@ impl TerminalView {
         if text.is_empty() {
             return;
         }
+        abromux_platform::window::focus_gpui(window);
         window.focus(&self.focus);
         cx.emit(TerminalEvent::Focused);
         self.paste_now(&format!("{} ", text.join(" ")), cx);
@@ -1419,6 +1420,7 @@ impl TerminalView {
             lock(&self.term).set_search(&needle);
             self.run_search(cx);
         }
+        abromux_platform::window::focus_gpui(window);
         input.update(cx, |i, cx| i.focus(window, cx));
         // Runs once the input has focus, so retyping replaces the old search.
         window.dispatch_action(Box::new(input::SelectAll), cx);
@@ -1879,8 +1881,11 @@ impl TerminalView {
             return;
         }
         let focus = self.focus.clone();
-        cx.on_focus_in(&focus, window, |this, window, _| this.update_focus(window))
-            .detach();
+        cx.on_focus_in(&focus, window, |this, window, _| {
+            abromux_platform::window::focus_gpui(window);
+            this.update_focus(window);
+        })
+        .detach();
         cx.on_focus_out(&focus, window, |this, _, window, _| {
             this.update_focus(window)
         })
@@ -2200,6 +2205,7 @@ impl TerminalView {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        abromux_platform::window::focus_gpui(window);
         window.focus(&self.focus);
         cx.emit(TerminalEvent::Focused);
         // ⌘-click (Ctrl-click on Linux) opens the link under the pointer.
