@@ -213,6 +213,17 @@ impl Node {
         Panes(vec![self])
     }
 
+    fn into_panes(self, out: &mut Vec<Pane>) {
+        match self {
+            Node::Leaf(p) => out.push(p),
+            Node::Split { children, .. } => {
+                let [a, b] = *children;
+                a.into_panes(out);
+                b.into_panes(out);
+            }
+        }
+    }
+
     /// Whether pane `id` is in this tree.
     pub fn has_pane(&self, id: usize) -> bool {
         self.panes().any(|p| p.id == id)
@@ -638,6 +649,119 @@ impl Workspace {
             self.activate_tab(i);
             self.focused_pane = want;
         }
+    }
+
+    /// Collapse all window tabs into the active tab's split tree
+    /// (`panesInTabs` -> `tabsInPanes`).
+    ///
+    /// Keeps the active window tab's splits and `focused_pane` intact, folding
+    /// each inactive tab's panes into the matching pane slot (or
+    /// `focused_pane` for single-pane tabs and overflow panes).
+    pub fn collapse_win_tabs(&mut self) {
+        if self.win_tabs.len() <= 1 {
+            return;
+        }
+        let targets: Vec<usize> = self.root.panes().map(|p| p.id).collect();
+        let active_tab = self.active_tab;
+        let win_tabs = std::mem::replace(&mut self.win_tabs, vec![None]);
+        let mut inactive = Vec::new();
+        let mut id_map = Vec::new();
+        for (i, slot) in win_tabs.into_iter().enumerate() {
+            let Some(t) = slot else { continue };
+            let mut panes = Vec::new();
+            t.root.into_panes(&mut panes);
+            let single = panes.len() == 1;
+            let mut entries = Vec::with_capacity(panes.len());
+            for (slot_idx, p) in panes.into_iter().enumerate() {
+                let dest = if single {
+                    self.focused_pane
+                } else {
+                    targets
+                        .get(slot_idx)
+                        .copied()
+                        .unwrap_or(self.focused_pane)
+                };
+                id_map.push((p.id, dest));
+                entries.push((dest, p.tabs));
+            }
+            inactive.push((i < active_tab, entries));
+        }
+
+        let mut folded = fold_slot_tabs(&targets, inactive);
+        for dest_id in targets {
+            let Some((pre, post)) = folded.remove(&dest_id) else {
+                continue;
+            };
+            if let Some(dest) = self.root.pane_mut(dest_id) {
+                let pre_len = pre.len();
+                if pre_len > 0 {
+                    let mut combined = pre;
+                    combined.append(&mut dest.tabs);
+                    dest.tabs = combined;
+                    if !dest.tabs.is_empty() {
+                        dest.active = (dest.active + pre_len).min(dest.tabs.len() - 1);
+                    }
+                }
+                dest.tabs.extend(post);
+            }
+        }
+        for h in &mut self.hidden {
+            if let Some(&(_, dest)) = id_map.iter().find(|&&(from, _)| from == h.pane) {
+                h.pane = dest;
+            }
+        }
+        self.active_tab = 0;
+        self.seen_pane = self.focused_pane;
+        if self.prev_pane.is_some_and(|p| !self.root.has_pane(p)) {
+            self.prev_pane = None;
+        }
+    }
+
+    /// Unpack an unsplit multi-tab workspace into top-level window tabs
+    /// (`tabsInPanes` -> `panesInTabs`). Workspaces that already have splits
+    /// keep their pane stacks untouched.
+    pub fn unpack_to_win_tabs(&mut self, mut next_pane: impl FnMut() -> usize) {
+        if self.win_tabs.len() > 1 {
+            return;
+        }
+        let Node::Leaf(pane) = &mut self.root else {
+            return;
+        };
+        if pane.tabs.len() <= 1 {
+            return;
+        }
+        let keep_id = pane.id;
+        let tabs = std::mem::take(&mut pane.tabs);
+        let (active, active_item, rest) = unpack_tab_items(tabs, pane.active);
+        pane.tabs = vec![active_item];
+        pane.active = 0;
+
+        let mut rest = rest.into_iter();
+        let total = 1 + rest.len();
+        let mut win_tabs = Vec::with_capacity(total);
+        for i in 0..total {
+            if i == active {
+                win_tabs.push(None);
+            } else {
+                let item = rest.next().expect("matching count");
+                let id = next_pane();
+                win_tabs.push(Some(WinTab {
+                    root: Node::Leaf(Pane {
+                        id,
+                        tabs: vec![item],
+                        active: 0,
+                    }),
+                    focused_pane: id,
+                    zoom: None,
+                }));
+            }
+        }
+        self.win_tabs = win_tabs;
+        self.active_tab = active;
+        self.focused_pane = keep_id;
+        self.seen_pane = keep_id;
+        self.prev_pane = None;
+        self.zoom = None;
     }
 
     /// Every tab of every pane.
@@ -1271,6 +1395,37 @@ fn read_head(path: &std::path::Path) -> Option<Head> {
     })
 }
 
+/// Group inactive window tabs' surfaces into `(before_active, after_active)`
+/// buckets per destination pane id, preserving window-tab order.
+fn fold_slot_tabs<T>(
+    targets: &[usize],
+    inactive: Vec<(bool, Vec<(usize, Vec<T>)>)>,
+) -> std::collections::HashMap<usize, (Vec<T>, Vec<T>)> {
+    let mut out: std::collections::HashMap<usize, (Vec<T>, Vec<T>)> = targets
+        .iter()
+        .map(|&id| (id, (Vec::new(), Vec::new())))
+        .collect();
+    for (before, entries) in inactive {
+        for (dest, tabs) in entries {
+            let entry = out.entry(dest).or_default();
+            if before {
+                entry.0.extend(tabs);
+            } else {
+                entry.1.extend(tabs);
+            }
+        }
+    }
+    out
+}
+
+/// Split `tabs` around `active` into `(clamped_active, active_item, others)`
+/// in original order.
+fn unpack_tab_items<T>(mut tabs: Vec<T>, active: usize) -> (usize, T, Vec<T>) {
+    let active = active.min(tabs.len() - 1);
+    let active_item = tabs.remove(active);
+    (active, active_item, tabs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1322,6 +1477,80 @@ mod tests {
         assert_eq!(ws.active_tab, 2);
         assert!(ws.remove_pane(1));
         assert_eq!((ws.tab_count(), ws.active_tab, ws.focused_pane), (2, 1, 3));
+    }
+
+    #[test]
+    fn migration_round_trip_and_slot_folding() {
+        // Pure unpack -> fold round-trip preserves exact order and active index.
+        let (active, kept, rest) = unpack_tab_items(vec![10, 20, 30, 40], 2);
+        assert_eq!((active, kept, &rest), (2, 30, &vec![10, 20, 40]));
+        let mut folded = fold_slot_tabs(
+            &[1],
+            vec![
+                (true, vec![(1, vec![rest[0]])]),
+                (true, vec![(1, vec![rest[1]])]),
+                (false, vec![(1, vec![rest[2]])]),
+            ],
+        );
+        let (mut pre, post) = folded.remove(&1).unwrap();
+        let active_idx = pre.len();
+        pre.push(kept);
+        pre.extend(post);
+        assert_eq!(pre, vec![10, 20, 30, 40]);
+        assert_eq!(active_idx, 2);
+
+        // Slot-zipping multi-pane inactive tabs + overflow + single-pane -> focused pane.
+        let mut multi_folded = fold_slot_tabs(
+            &[3, 4],
+            vec![
+                (true, vec![(3, vec![101]), (4, vec![102]), (4, vec![103])]),
+                (false, vec![(4, vec![201])]),
+            ],
+        );
+        assert_eq!(multi_folded.remove(&3).unwrap(), (vec![101], vec![]));
+        assert_eq!(multi_folded.remove(&4).unwrap(), (vec![102, 103], vec![201]));
+
+        // Multi-pane split workspace is kept intact when unpacking (Option A).
+        let mut split_ws = Workspace::new(1, None, Node::Leaf(pane(1)), 1);
+        assert!(
+            split_ws
+                .root
+                .split(1, Axis::Horizontal, false, pane(2), 100)
+                .is_ok()
+        );
+        let mut next_id = 10;
+        split_ws.unpack_to_win_tabs(|| {
+            next_id += 1;
+            next_id
+        });
+        assert_eq!(split_ws.tab_count(), 1);
+        assert_eq!(ids(&split_ws.root), vec![1, 2]);
+        assert_eq!(next_id, 10);
+
+        // Collapsing multi-tab workspace keeps active tab's splits and clears win_tabs.
+        let mut ws = Workspace::new(1, None, Node::Leaf(pane(1)), 1);
+        assert!(
+            ws.root
+                .split(1, Axis::Horizontal, false, pane(2), 100)
+                .is_ok()
+        );
+        ws.new_tab(pane(3));
+        assert!(
+            ws.root
+                .split(3, Axis::Horizontal, false, pane(4), 101)
+                .is_ok()
+        );
+        ws.focused_pane = 4;
+        ws.track_focus();
+        ws.new_tab(pane(5));
+        ws.activate_tab(1);
+        ws.track_focus();
+        assert_eq!((ws.tab_count(), ws.active_tab, ws.focused_pane), (3, 1, 4));
+
+        ws.collapse_win_tabs();
+        assert_eq!((ws.tab_count(), ws.active_tab, ws.focused_pane), (1, 0, 4));
+        assert_eq!(ids(&ws.root), vec![3, 4]);
+        assert_eq!(ws.prev_pane, None);
     }
 
     #[test]

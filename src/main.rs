@@ -443,6 +443,8 @@ struct AbroMux {
     naming: HashMap<usize, naming::Naming>,
     /// A task is redrawing the window while Claude's logo turns somewhere.
     spinning: bool,
+    /// Last applied `panes.layout`, to migrate open workspaces when it changes.
+    last_layout: settings::Layout,
 }
 
 impl AbroMux {
@@ -518,6 +520,7 @@ impl AbroMux {
             launch_session: None,
             naming: HashMap::new(),
             spinning: false,
+            last_layout: cx.global::<settings::Settings>().panes.layout,
         };
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -529,6 +532,10 @@ impl AbroMux {
         .detach();
         cx.observe(&update::entity(cx), |_, _, cx| cx.notify())
             .detach();
+        cx.observe_global_in::<settings::Settings>(window, |this, window, cx| {
+            this.migrate_layout(window, cx);
+        })
+        .detach();
         let mut menubar_picks = abromux_platform::tray::init();
         cx.spawn_in(window, async move |this, cx| {
             while let Some(pick) = menubar_picks.next().await {
@@ -2367,19 +2374,57 @@ impl AbroMux {
         };
         let value = (to != settings::Layout::default()).then(|| serde_json::json!(to.key()));
         match settings_window::save_key(&["panes", "layout"], value, cx) {
-            Ok(()) => window.push_notification(
-                Notification::info(match to {
-                    settings::Layout::TabsInPanes => "Layout: tabs inside panes",
-                    settings::Layout::PanesInTabs => "Layout: panes inside tabs",
-                }),
-                cx,
-            ),
+            Ok(()) => {
+                self.migrate_layout(window, cx);
+                window.push_notification(
+                    Notification::info(match to {
+                        settings::Layout::TabsInPanes => "Layout: tabs inside panes",
+                        settings::Layout::PanesInTabs => "Layout: panes inside tabs",
+                    }),
+                    cx,
+                );
+            }
             Err(e) => window.push_notification(
                 Notification::error(e).title("Layout not changed"),
                 cx,
             ),
         }
         self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Migrate open workspaces when `panes.layout` changes (`tabsInPanes` <->
+    /// `panesInTabs`), preserving active screens and pane focus.
+    fn migrate_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = cx.global::<settings::Settings>().panes.layout;
+        if layout == self.last_layout {
+            return;
+        }
+        self.last_layout = layout;
+        match layout {
+            settings::Layout::TabsInPanes => {
+                for ws in &mut self.workspaces {
+                    ws.collapse_win_tabs();
+                }
+            }
+            settings::Layout::PanesInTabs => {
+                let next_pane = &mut self.next_pane;
+                for ws in &mut self.workspaces {
+                    ws.unpack_to_win_tabs(|| {
+                        *next_pane += 1;
+                        *next_pane
+                    });
+                }
+            }
+        }
+        self.tab_drop = None;
+        self.anim.focus = None;
+        self.anim.zoom = None;
+        self.anim.opening.clear();
+        self.anim.closing.clear();
+        self.sync_webviews(cx);
+        self.focus_active(window, cx);
+        self.persist(window, cx);
         cx.notify();
     }
 
