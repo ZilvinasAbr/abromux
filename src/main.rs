@@ -377,6 +377,9 @@ struct AbroMux {
     /// Where a dragged workspace would land: beside workspace id, after it
     /// or before.
     ws_drop: Option<(usize, bool)>,
+    /// Sidebar rows the mouse is over or has just left, fading their
+    /// hover look in or out.
+    hover_fades: sidebar::HoverFades,
     /// The tab being renamed in its tab bar.
     renaming_tab: Option<(EntityId, Entity<InputState>)>,
     sidebar: bool,
@@ -482,6 +485,7 @@ impl AbroMux {
             next_group: 0,
             renaming_group: None,
             ws_drop: None,
+            hover_fades: Default::default(),
             renaming_tab: None,
             sidebar: true,
             sidebar_width: SIDEBAR_WIDTH,
