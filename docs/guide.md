@@ -539,7 +539,7 @@ These use cmux's key names. Shown with their defaults:
 - `newWorkspacePlacement`: where a new workspace goes, `top`, `afterCurrent` (after the selected one, or after its group) or `end`. `workspaceGroups.newWorkspacePlacement` is the same inside a group, where `top` means right after the group's first workspace.
 - `fontSize` sizes the workspace names (8–24); the smaller lines scale with it. `hideAllDetails` shows names only. `wrapWorkspaceTitles` lets long names wrap.
 - `showWorkspaceDescription`, `showNotificationMessage`, `showBranchDirectory`, `showProgress`, `showLog` and `showCustomMetadata` (status pills) hide those lines when `false`. `stackBranchDirectory` puts the branch and the directory on lines of their own, and `pathLastSegmentOnly` shows `…/api` instead of `~/code/api`.
-- `showAttentionTray`: the "Needs attention" panel stuck to the bottom of the sidebar. It lists the terminals waiting on you, across workspaces: agents asking a question or for permission first, then failed programs, then unread notifications, newest first. Rows are copies, so the workspace list never reorders; click one to go there. It shows three rows and "N more", and hides when there's nothing, while the Activity view is open, and for the terminal on screen.
+- `showAttentionTray`: the "Needs attention" panel stuck to the bottom of the sidebar. It lists the terminals waiting on you, across workspaces: agents asking a question or for permission first, then failed programs, then unread notifications, newest first. Rows are copies, so the workspace list never reorders; click one to go there, or press ⌘0 for the top one (hold ⌘ to see it on the row; with nothing on the tray ⌘0 still resets the font size or page zoom). It shows three rows and "N more", and hides when there's nothing, while the Activity view is open, and for the terminal on screen.
 - `selectionColor` (in `sidebar` or `workspaceColors`) is the selected row's fill; it's the accent color by default. `sidebarAppearance.tintColor` lays a tint of that opacity over the sidebar.
 - `workspaceColors.colors` replaces the palette the Color menu offers and `set-color` names (cmux's sixteen by default). `indicatorStyle` is `leftRail` or `solidFill`; with `solidFill`, rows other than the selected one show their color at `unselectedFillOpacity`.
 
@@ -860,6 +860,7 @@ Plugins declare their settings the same way (`Plugin::settings` in `crates/abrom
 | Switch workspace or tab, in any workspace (Tab: only this workspace's tabs) | | ⌘P |
 | Activity (agents blocked, working, done; unread notifications) | eye icon in the titlebar | ⌘. or ⌘I (again to go back to the workspaces) |
 | Jump to newest unread notification | click it in the list or the menu-bar bell | ⌘⇧U |
+| Go to the top of "Needs attention" | click its row in the sidebar | ⌘0 |
 | Mark the focused terminal unread, or read | | ⌥⌘U |
 | Mark a workspace unread (its focused tab), or every tab in it read | right-click the workspace › Mark as Unread / Mark as Read | ⌘⇧P → Mark Workspace as Unread, or Read (`toggleWorkspaceUnread` in `"shortcuts"`) |
 | Mark it the oldest unread and jump to the next | | ⌃⌘U |

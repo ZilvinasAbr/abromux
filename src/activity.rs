@@ -493,10 +493,10 @@ impl AbroMux {
 impl AbroMux {
     /// The "Needs attention" tray at the bottom of the sidebar
     /// (attention.rs); None when there's nothing on it.
-    pub(crate) fn render_attention_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::attention::{FOLDED_ROWS, Why, items};
+    /// What the "Needs attention" tray lists, most urgent first.
+    fn attention_items(&self) -> Vec<crate::attention::Item<EntityId>> {
         let in_ws = |s: EntityId| self.workspaces.iter().any(|w| w.owns(s));
-        let list = items(
+        crate::attention::items(
             self.activity.iter().map(|(s, e)| (*s, e)),
             self.notifications
                 .iter()
@@ -505,7 +505,39 @@ impl AbroMux {
                 .map(|n| (n.surface, n.text(), n.at)),
             self.manual_unread.iter().copied(),
             |s| in_ws(s) && !self.on_screen(s),
-        );
+        )
+    }
+
+    /// Go to a tray row's terminal: a blocked agent opens floating, to
+    /// answer and go back; anything else is opened in place.
+    fn open_attention(
+        &mut self,
+        surface: EntityId,
+        why: crate::attention::Why,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if why == crate::attention::Why::Blocked {
+            self.open_float(surface, window, cx);
+        } else {
+            self.open_surface(surface, window, cx);
+        }
+    }
+
+    /// `openAttention` (⌘0): open the tray's top row. With the tray empty
+    /// or turned off, the key goes on to the next binding that has it
+    /// (Reset Font Size in a terminal, Actual Size in a browser).
+    pub(crate) fn open_top_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = cx.global::<crate::settings::Settings>().sidebar.show_attention_tray;
+        match self.attention_items().into_iter().next().filter(|_| on) {
+            Some(top) => self.open_attention(top.surface, top.why, window, cx),
+            None => cx.propagate(),
+        }
+    }
+
+    pub(crate) fn render_attention_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::attention::{FOLDED_ROWS, Why};
+        let list = self.attention_items();
         if list.is_empty() {
             return None;
         }
@@ -518,7 +550,14 @@ impl AbroMux {
             total.min(FOLDED_ROWS)
         };
         let blocked = list.iter().any(|i| i.why == Why::Blocked);
-        let rows = list.into_iter().take(shown).map(|item| {
+        // Holding the digit shortcuts' modifier shows the top row's key.
+        let hint = (self.hints == Some(crate::Hints::Command)
+            && crate::keymap::default_modifiers("openAttention")
+                == crate::keymap::default_modifiers("workspace1"))
+        .then(|| crate::keymap::default_label("openAttention"))
+        .filter(|k| !k.is_empty());
+        let rows = list.into_iter().take(shown).enumerate().map(|(i, item)| {
+            let hint = hint.clone().filter(|_| i == 0);
             let surface = item.surface;
             let why = item.why;
             let ws = self.workspaces.iter().find(|w| w.owns(surface));
@@ -539,7 +578,8 @@ impl AbroMux {
                 .text
                 .clone()
                 .unwrap_or_else(|| item.why.default_text().into());
-            let age = (item.since != SystemTime::UNIX_EPOCH).then(|| ago(now, item.since));
+            let age = (item.since != SystemTime::UNIX_EPOCH && hint.is_none())
+                .then(|| ago(now, item.since));
             div()
                 .id(("attention", surface.as_u64()))
                 .relative()
@@ -587,7 +627,8 @@ impl AbroMux {
                                         .text_size(px(10.5 * z))
                                         .text_color(rgb(pal().muted))
                                         .child(a)
-                                })),
+                                }))
+                                .children(hint.map(crate::hint_pill)),
                         )
                         .child(
                             div()
@@ -598,11 +639,7 @@ impl AbroMux {
                         ),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if why == Why::Blocked {
-                        this.open_float(surface, window, cx);
-                    } else {
-                        this.open_surface(surface, window, cx);
-                    }
+                    this.open_attention(surface, why, window, cx);
                 }))
                 .into_any_element()
         });
