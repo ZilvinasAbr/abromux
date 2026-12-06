@@ -14,6 +14,14 @@ out; `abromux folder repos` lists git repos it knows of on this machine.
 
 Commit in the worktrees as usual: the commits land in the original repo.
 
+## Working in repositories
+
+Each checked-out repo has its own `AGENTS.md` / `CLAUDE.md` and skills,
+which an agent started here at the root doesn't load. For work in a repo,
+start a subagent and tell it to first read that repo's `AGENTS.md` /
+`CLAUDE.md` (and the files they import), then to run its commands from the
+repo's folder. One subagent per repo; you join the results.
+
 ## Pinned tabs
 
 Pin the tabs this work is about (a ticket's or merge request's page, a
