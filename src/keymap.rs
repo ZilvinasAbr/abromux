@@ -181,6 +181,11 @@ pub const ACTIONS: &[Act] = {
         "zoomIn", Some("Zoom In"), browser::ZoomIn, [(B, ["cmd-=", "cmd-+"]), (BI, ["cmd-=", "cmd-+"])];
         "zoomOut", Some("Zoom Out"), browser::ZoomOut, [(B, ["cmd--"]), (BI, ["cmd--"])];
         "actualSize", Some("Actual Size"), browser::ActualSize, [(B, ["cmd-0"]), (BI, ["cmd-0"])];
+        // After Reset Font Size and Actual Size, so it wins their ⌘0 in a
+        // terminal or browser; with nothing on the tray it passes the key
+        // on to them (`open_top_attention`).
+        "openAttention", Some("Go to What Needs Attention"), OpenAttention,
+            [(None, ["cmd-0"]), (T, ["cmd-0"]), (B, ["cmd-0"]), (BI, ["cmd-0"])];
         // The Help menu and About: on Linux, with no menu bar, only here.
         "about", Some("About"), About, [(None, [])];
         "openGuide", Some("Help: AbroMux Guide"), menu::OpenGuide, [(None, [])];
@@ -297,6 +302,8 @@ pub const LINUX: &[(&str, Keys)] = &[
     ("zoomIn", &[(B, &["ctrl-=", "ctrl-+"]), (BI, &["ctrl-=", "ctrl-+"])]),
     ("zoomOut", &[(B, &["ctrl--"]), (BI, &["ctrl--"])]),
     ("actualSize", &[(B, &["ctrl-0"]), (BI, &["ctrl-0"])]),
+    // Beside the workspaces' alt-digits; ctrl-0 stays Reset Font Size.
+    ("openAttention", &[(None, &["alt-0"]), (T, &[]), (B, &[]), (BI, &[])]),
     ("quit", &[(None, &["ctrl-shift-q"])]),
     // Workspaces on alt-digit, tabs on ctrl-digit as on macOS.
     ("workspace1", &[(None, &["alt-1"])]),

@@ -159,6 +159,7 @@ actions!(
         ToggleZoom,
         ToggleActivity,
         JumpToUnread,
+        OpenAttention,
         ToggleUnread,
         ToggleWorkspaceUnread,
         MarkOldestUnreadAndJumpNext,
@@ -5006,6 +5007,9 @@ impl Render for AbroMux {
             .map(|d| self.palette_actions(d, cx))
             .on_action(cx.listener(|this, _: &JumpToUnread, window, cx| {
                 this.jump_to_unread(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenAttention, window, cx| {
+                this.open_top_attention(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleUnread, _, cx| {
                 this.toggle_unread(cx);
