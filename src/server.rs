@@ -197,7 +197,7 @@ pub fn start(window: &mut Window, cx: &mut Context<AbroMux>) -> Option<PathBuf> 
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let tx = tx.clone();
-            std::thread::spawn(move || serve(stream, tx, None));
+            std::thread::spawn(move || serve(stream, tx, None, false));
         }
     });
     serve_requests(rx, window, cx);
@@ -258,6 +258,7 @@ pub(crate) fn serve(
     stream: UnixStream,
     tx: mpsc::UnboundedSender<Request>,
     origin: Option<String>,
+    replayed: bool,
 ) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -306,6 +307,7 @@ pub(crate) fn serve(
                 return;
             }
             Ok(mut req) => {
+                tag_replayed(&mut req, replayed);
                 if let Some(o) = &origin
                     && req["method"] == "workspace.create"
                     && req["params"].get("host").is_none_or(Value::is_null)
@@ -1895,40 +1897,16 @@ impl AbroMux {
             // From `abromux hooks claude-event` (agent.rs).
             "agent.report" => {
                 let t = self.terminal_target(p)?;
-                let ended = AgentEvent::of_report(p) == Some(AgentEvent::Ended);
-                let reported = Agent::from_report(p);
-                let has_mode = p.get("permission_mode").is_some_and(|m| !m.is_null());
-                t.update(cx, |t, _| match (ended, reported) {
-                    // A nested `claude -p` ending mustn't drop the outer
-                    // session; the outer one's next Stop reasserts it anyway.
-                    (true, Some(a)) => {
-                        if t.agent
-                            .as_ref()
-                            .is_some_and(|cur| cur.session_id == a.session_id)
-                        {
-                            t.agent = None;
-                        }
-                    }
-                    (false, Some(mut a)) => {
-                        if let Some(cur) = &t.agent
-                            && cur.session_id == a.session_id
-                        {
-                            // `--resume` needs the directory the session
-                            // started in; Claude's cwd can wander since.
-                            a.cwd = cur.cwd.clone();
-                            // SessionStart doesn't carry the permission mode.
-                            if !has_mode {
-                                a.permission_mode = cur.permission_mode.clone();
-                            }
-                        }
-                        t.agent = Some(a);
-                    }
-                    (_, None) => {}
-                });
-                // The tab's icon follows the agent.
-                cx.notify();
-                self.agent_event(t.entity_id(), p, window, cx);
-                json!(null)
+                let replayed = p.get("_replayed").and_then(Value::as_bool).unwrap_or(false);
+                if replayed && !t.read(cx).attached {
+                    json!(null)
+                } else {
+                    t.update(cx, |t, _| update_agent_from_report(&mut t.agent, p));
+                    // The tab's icon follows the agent.
+                    cx.notify();
+                    self.agent_event(t.entity_id(), p, window, cx);
+                    json!(null)
+                }
             }
 
             "browser.open" => {
@@ -4928,6 +4906,55 @@ struct Build<'a> {
     address: &'a dyn Fn(&Option<String>) -> Option<String>,
 }
 
+/// Mark requests arriving over `abromux server`'s replay channel (`conn == 0`)
+/// so handlers can ignore stale state on freshly respawned terminals; strip
+/// any client-supplied `_replayed` field on normal connections.
+fn tag_replayed(req: &mut Value, replayed: bool) {
+    if replayed {
+        if !req["params"].is_object() {
+            req["params"] = json!({});
+        }
+        req["params"]["_replayed"] = json!(true);
+    } else if let Some(obj) = req["params"].as_object_mut() {
+        obj.remove("_replayed");
+    }
+}
+
+/// Apply an `agent.report` payload to a terminal's saved `Agent` state.
+fn update_agent_from_report(current: &mut Option<Agent>, p: &Value) {
+    let ended = AgentEvent::of_report(p) == Some(AgentEvent::Ended);
+    let reported = Agent::from_report(p);
+    let has_mode = p.get("permission_mode").is_some_and(|m| !m.is_null());
+    let is_start = str_param(p, "event") == Some("SessionStart");
+    match (ended, reported) {
+        // A nested `claude -p` ending mustn't drop the outer
+        // session; the outer one's next Stop reasserts it anyway.
+        (true, Some(a)) => {
+            if current
+                .as_ref()
+                .is_some_and(|cur| cur.session_id == a.session_id)
+            {
+                *current = None;
+            }
+        }
+        (false, Some(mut a)) => {
+            if let Some(cur) = current.as_ref()
+                && cur.session_id == a.session_id
+            {
+                // `--resume` needs the directory the session
+                // started in; Claude's cwd can wander since.
+                a.cwd = cur.cwd.clone();
+                // SessionStart doesn't carry the permission mode (or may report "default").
+                if !has_mode || (is_start && a.permission_mode.is_none()) {
+                    a.permission_mode = cur.permission_mode.clone();
+                }
+            }
+            *current = Some(a);
+        }
+        (_, None) => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4936,7 +4963,7 @@ mod tests {
     fn hangup_waits_for_the_caller_to_close() {
         let (app_end, caller) = UnixStream::pair().unwrap();
         let (tx, mut rx) = mpsc::unbounded();
-        let served = std::thread::spawn(move || serve(app_end, tx, None));
+        let served = std::thread::spawn(move || serve(app_end, tx, None, false));
         let mut w = caller.try_clone().unwrap();
         w.write_all(b"{\"id\":1,\"method\":\"system.ping\"}\n")
             .unwrap();
@@ -4985,5 +5012,100 @@ mod tests {
         assert!(matches!(parse_sel("2", "pane"), Ok(Sel::Index(2))));
         assert!(parse_sel("pane:x", "pane").is_err());
         assert!(parse_sel("surface:1", "pane").is_err());
+    }
+
+    #[test]
+    fn serve_tags_replayed_requests_and_strips_client_flag() {
+        for (replayed, input, want) in [
+            (
+                true,
+                "{\"id\":1,\"method\":\"agent.report\",\"params\":{\"event\":\"SessionEnd\"}}\n",
+                Some(true),
+            ),
+            (
+                false,
+                "{\"id\":2,\"method\":\"agent.report\",\"params\":{\"event\":\"SessionEnd\",\"_replayed\":true}}\n",
+                None,
+            ),
+        ] {
+            let (app_end, caller) = UnixStream::pair().unwrap();
+            let (tx, mut rx) = mpsc::unbounded();
+            let served = std::thread::spawn(move || serve(app_end, tx, None, replayed));
+            let mut w = caller.try_clone().unwrap();
+            w.write_all(input.as_bytes()).unwrap();
+            let (req, reply, _gone) = futures::executor::block_on(rx.next()).unwrap();
+            assert_eq!(
+                req["params"].get("_replayed").and_then(Value::as_bool),
+                want
+            );
+            reply.send(ipc::ok(&req["id"], json!(null))).unwrap();
+            drop(w);
+            drop(caller);
+            served.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn session_start_default_mode_preserves_existing_permission_mode() {
+        let mut current = Some(Agent {
+            kind: "claude".into(),
+            session_id: "sess-1".into(),
+            cwd: "/work/start".into(),
+            permission_mode: Some("auto".into()),
+            pid: None,
+        });
+        update_agent_from_report(
+            &mut current,
+            &json!({
+                "kind": "claude",
+                "event": "SessionStart",
+                "session_id": "sess-1",
+                "cwd": "/work/other",
+                "permission_mode": "default",
+            }),
+        );
+        let a = current.as_ref().expect("agent stays set");
+        assert_eq!(a.cwd, "/work/start");
+        assert_eq!(a.permission_mode.as_deref(), Some("auto"));
+
+        // Non-Start events carrying an explicit mode update it as expected.
+        update_agent_from_report(
+            &mut current,
+            &json!({
+                "kind": "claude",
+                "event": "UserPromptSubmit",
+                "session_id": "sess-1",
+                "cwd": "/work/other",
+                "permission_mode": "plan",
+            }),
+        );
+        assert_eq!(
+            current.as_ref().and_then(|a| a.permission_mode.as_deref()),
+            Some("plan")
+        );
+
+        // Nested session end does not drop the outer session.
+        update_agent_from_report(
+            &mut current,
+            &json!({
+                "kind": "claude",
+                "event": "SessionEnd",
+                "session_id": "nested-2",
+                "cwd": "/work/other",
+            }),
+        );
+        assert!(current.is_some());
+
+        // Matching session end clears it.
+        update_agent_from_report(
+            &mut current,
+            &json!({
+                "kind": "claude",
+                "event": "SessionEnd",
+                "session_id": "sess-1",
+                "cwd": "/work/other",
+            }),
+        );
+        assert!(current.is_none());
     }
 }

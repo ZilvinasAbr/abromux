@@ -25,6 +25,67 @@ pub struct Session {
     /// on, latest last, so it goes back when a monitor comes back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<Placement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifications: Vec<NotificationState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_unread: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<ActivityState>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NotificationState {
+    pub surface: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bell: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    Blocked,
+    Working,
+    Done,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ActivityState {
+    pub surface: usize,
+    pub who: String,
+    pub state: ActivityKind,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StatusState {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program: bool,
 }
 
 /// The window's frame (global screen points, from the primary screen's top
@@ -116,9 +177,16 @@ pub struct WorkspaceState {
     /// Its pinned tabs, in the sidebar's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<PinState>,
+    /// Its sidebar status pills (`set-status` and agent/program statuses).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status: Vec<StatusState>,
 }
 
 fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -227,6 +295,9 @@ pub enum TabState {
         /// tab, which comes back as one.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         page_in_shell: bool,
+        /// Internal surface id used to link saved notifications, activity, and status pills.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<usize>,
     },
     Browser {
         url: String,
@@ -238,6 +309,8 @@ pub enum TabState {
         /// Page zoom (⌘= / ⌘-), when not actual size.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         zoom: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<usize>,
     },
     /// A plugin's tab (the app's src/plugins.rs), with what it saved.
     Plugin {
@@ -246,6 +319,8 @@ pub enum TabState {
         state: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<usize>,
     },
 }
 
@@ -342,6 +417,7 @@ mod tests {
             plugin: "gitlab".into(),
             state: serde_json::json!({ "host": "http://gl.test" }),
             name: Some("Reviews".into()),
+            ref_id: None,
         };
         let json = serde_json::to_string(&t).unwrap();
         assert_eq!(
@@ -422,9 +498,28 @@ mod tests {
                             name: None,
                             history: None,
                             zoom: None,
+                            ref_id: Some(2),
                         }),
                         pane: Some(0),
                         index: 2,
+                    },
+                ],
+                status: vec![
+                    StatusState {
+                        key: "deploy".into(),
+                        value: "ok".into(),
+                        icon: Some("terminal".into()),
+                        color: Some(0x7fb069),
+                        owner: None,
+                        program: false,
+                    },
+                    StatusState {
+                        key: "Claude 7".into(),
+                        value: "Done".into(),
+                        icon: None,
+                        color: Some(0x7fb069),
+                        owner: Some(1),
+                        program: false,
                     },
                 ],
                 focused: 1,
@@ -458,6 +553,7 @@ mod tests {
                                 edit: Some("/tmp/main.rs".into()),
                                 page: Some("https://a.b/".into()),
                                 page_in_shell: true,
+                                ref_id: Some(1),
                             }],
                         },
                         NodeState::Pane {
@@ -467,6 +563,7 @@ mod tests {
                                 name: None,
                                 history: Some("YnBsaXN0".into()),
                                 zoom: Some(1.25),
+                                ref_id: None,
                             }],
                         },
                     ]),
@@ -485,6 +582,25 @@ mod tests {
                 width: 800.,
                 height: 600.,
             }],
+            notifications: vec![NotificationState {
+                surface: 1,
+                title: "Claude Code".into(),
+                body: "Done".into(),
+                at_ms: 1_700_000_000_000,
+                read: false,
+                bell: false,
+            }],
+            manual_unread: vec![2],
+            activity: vec![ActivityState {
+                surface: 1,
+                who: "Claude".into(),
+                state: ActivityKind::Done,
+                since_ms: 1_700_000_000_123,
+                doing: None,
+                asked: None,
+                program: false,
+                failed: false,
+            }],
         };
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Session>(&json).unwrap(), s);
@@ -500,6 +616,10 @@ mod tests {
                 && m.sidebar_width == SIDEBAR_WIDTH
                 && m.window.is_none()
                 && m.workspaces[0].name.is_none()
+                && m.notifications.is_empty()
+                && m.manual_unread.is_empty()
+                && m.activity.is_empty()
+                && m.workspaces[0].status.is_empty()
         );
     }
 }
