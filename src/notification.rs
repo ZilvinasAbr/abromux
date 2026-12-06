@@ -11,7 +11,7 @@ use gpui::{prelude::*, *};
 use std::time::{Duration, SystemTime};
 
 /// Oldest ones are dropped past this.
-const KEEP: usize = 200;
+pub(crate) const KEEP: usize = 200;
 /// Unread notifications listed in the menu-bar extra.
 const MENU_RECENT: usize = 10;
 

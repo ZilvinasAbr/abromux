@@ -1146,7 +1146,7 @@ impl AbroMux {
             host,
             resume,
         } = opts;
-        let surface = attach.as_ref().map_or(self.next_surface + 1, |(n, _)| *n);
+        let fresh_surface = self.next_surface + 1;
         let (home, ws_env) = match self.workspaces.iter().find(|w| w.id == ws) {
             Some(w) => (w.home.clone(), w.env.clone()),
             None => (self.building_home.clone(), self.building_env.clone()),
@@ -1164,6 +1164,15 @@ impl AbroMux {
                 })?
             })
             .filter(|h| !h.is_empty());
+        // A remote terminal attaches asynchronously; keep its old surface id
+        // if it has one. A local terminal that fails to attach starts a new
+        // shell with `fresh_surface` so a late/replayed hook for the old shell
+        // can't wipe the new shell's state.
+        let env_surface = if host.is_some() {
+            attach.as_ref().map_or(fresh_surface, |(n, _)| *n)
+        } else {
+            fresh_surface
+        };
         if let Some(home) = home {
             env.push((
                 "ABROMUX_WORKSPACE_DIR".into(),
@@ -1180,7 +1189,10 @@ impl AbroMux {
         }
         env.extend([
             ("ABROMUX_WORKSPACE_ID".into(), format!("workspace:{ws}")),
-            ("ABROMUX_SURFACE_ID".into(), format!("surface:{surface}")),
+            (
+                "ABROMUX_SURFACE_ID".into(),
+                format!("surface:{env_surface}"),
+            ),
         ]);
         if let Some(path) = &self.socket {
             env.push((
@@ -1191,8 +1203,11 @@ impl AbroMux {
         let held = attach.as_ref().map(|(_, a)| a.as_str());
         let term = cx
             .new(|cx| TerminalView::new(cwd, env, command, hold, held, host, resume.as_ref(), cx));
-        // Its env names `surface` even when the shell is a new one; restore
-        // reserved the numbers the last session used, so it's free.
+        let surface = if term.read(cx).attached {
+            attach.as_ref().map_or(env_surface, |(n, _)| *n)
+        } else {
+            env_surface
+        };
         self.surface_refs.insert(term.entity_id(), surface);
         self.next_surface = self.next_surface.max(surface);
         cx.subscribe_in(&term, window, |this, term, ev, window, cx| {

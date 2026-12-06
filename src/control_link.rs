@@ -490,6 +490,6 @@ fn open(target: &Target, conn: u64) {
             Target::Remote(host) => Some(host.clone()),
             Target::Local(_) => None,
         };
-        crate::server::serve(s, tx, origin);
+        crate::server::serve(s, tx, origin, conn == 0);
     }
 }

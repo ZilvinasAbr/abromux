@@ -149,6 +149,31 @@ impl AbroMux {
     /// The current state; `scrollback` adds every terminal's output, which
     /// is too costly for the periodic save.
     pub(crate) fn snapshot(&self, scrollback: bool, cx: &App) -> Session {
+        let mut needed: std::collections::HashSet<gpui::EntityId> =
+            std::collections::HashSet::new();
+        for n in &self.notifications {
+            needed.insert(n.surface);
+        }
+        needed.extend(self.manual_unread.iter().copied());
+        needed.extend(self.activity.keys().copied());
+        for ws in &self.workspaces {
+            for s in &ws.status {
+                if let Some(owner) = s.owner {
+                    needed.insert(owner);
+                }
+            }
+        }
+        let mut state_ids: std::collections::HashMap<gpui::EntityId, usize> =
+            std::collections::HashMap::new();
+        for ws in &self.workspaces {
+            for s in ws.all_surfaces() {
+                let id = s.entity_id();
+                if needed.contains(&id) && !state_ids.contains_key(&id) {
+                    let next = state_ids.len() + 1;
+                    state_ids.insert(id, next);
+                }
+            }
+        }
         let window = self.window_bounds.map(|b| WindowState {
             x: f32::from(b.origin.x),
             y: f32::from(b.origin.y),
@@ -179,12 +204,36 @@ impl AbroMux {
                         local: f.local,
                     })
                     .collect(),
-                pinned: pin_states(ws, scrollback, &self.surface_refs, cx),
+                pinned: pin_states(ws, scrollback, &self.surface_refs, &state_ids, cx),
+                status: ws
+                    .status
+                    .iter()
+                    .filter_map(|s| {
+                        let owner = match s.owner {
+                            Some(id) => Some(*state_ids.get(&id)?),
+                            None => None,
+                        };
+                        Some(StatusState {
+                            key: s.key.clone(),
+                            value: s.value.clone(),
+                            icon: s.icon.clone(),
+                            color: s.color,
+                            owner,
+                            program: s.program,
+                        })
+                    })
+                    .collect(),
                 group: ws
                     .group
                     .and_then(|g| self.groups.iter().position(|x| x.id == g)),
                 focused: tab_focus(ws, 0),
-                root: node_state(ws.tab_root(0).unwrap(), scrollback, &self.surface_refs, cx),
+                root: node_state(
+                    ws.tab_root(0).unwrap(),
+                    scrollback,
+                    &self.surface_refs,
+                    &state_ids,
+                    cx,
+                ),
                 tabs: (1..ws.tab_count())
                     .map(|i| abromux_core::session::WinTabState {
                         focused: tab_focus(ws, i),
@@ -192,6 +241,7 @@ impl AbroMux {
                             ws.tab_root(i).unwrap(),
                             scrollback,
                             &self.surface_refs,
+                            &state_ids,
                             cx,
                         ),
                     })
@@ -199,6 +249,52 @@ impl AbroMux {
                 active_tab: ws.active_tab,
             })
             .collect();
+        let to_ms = |t: std::time::SystemTime| -> u64 {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64)
+        };
+        let notifications = self
+            .notifications
+            .iter()
+            .filter_map(|n| {
+                Some(NotificationState {
+                    surface: *state_ids.get(&n.surface)?,
+                    title: n.title.clone(),
+                    body: n.body.clone(),
+                    at_ms: to_ms(n.at),
+                    read: n.read,
+                    bell: n.bell,
+                })
+            })
+            .collect();
+        let mut manual_unread: Vec<usize> = self
+            .manual_unread
+            .iter()
+            .filter_map(|id| state_ids.get(id).copied())
+            .collect();
+        manual_unread.sort_unstable();
+        manual_unread.dedup();
+        let mut activity: Vec<ActivityState> = self
+            .activity
+            .iter()
+            .filter_map(|(id, e)| {
+                Some(ActivityState {
+                    surface: *state_ids.get(id)?,
+                    who: e.who.clone(),
+                    state: match e.state {
+                        crate::activity::State::Blocked => ActivityKind::Blocked,
+                        crate::activity::State::Working => ActivityKind::Working,
+                        crate::activity::State::Done => ActivityKind::Done,
+                    },
+                    since_ms: to_ms(e.since),
+                    doing: e.doing.clone(),
+                    asked: e.asked.clone(),
+                    program: e.program,
+                    failed: e.failed,
+                })
+            })
+            .collect();
+        activity.sort_by_key(|a| a.surface);
         Session {
             version: VERSION,
             window,
@@ -217,6 +313,9 @@ impl AbroMux {
                 })
                 .collect(),
             placements: self.placements.list(),
+            notifications,
+            manual_unread,
+            activity,
         }
     }
 
@@ -229,17 +328,26 @@ impl AbroMux {
         cx: &mut Context<Self>,
     ) -> bool {
         let first = self.workspaces.len();
-        // Kept for ⌘⇧O without the terminals' output, which is the bulk
-        // of it.
+        // Kept for ⌘⇧O without the terminals' output or transient
+        // notifications/status, which shouldn't replay on reopen.
         let mut kept = session.clone();
+        kept.notifications.clear();
+        kept.manual_unread.clear();
+        kept.activity.clear();
         for w in &mut kept.workspaces {
+            w.status.clear();
             drop_scrollback(&mut w.root);
             for t in &mut w.tabs {
                 drop_scrollback(&mut t.root);
             }
         }
         let group_ids = self.new_groups(&session.groups, |_| None);
-        let ids = self.add_workspaces(session.workspaces, &group_ids, window, cx);
+        let mut restore_ctx = RestoreContext {
+            restore_state: true,
+            ..Default::default()
+        };
+        let ids =
+            self.add_workspaces_with(session.workspaces, &group_ids, &mut restore_ctx, window, cx);
         let added = ids.iter().flatten().count();
         if added == 0 {
             return false;
@@ -250,6 +358,68 @@ impl AbroMux {
             .sidebar_width
             .clamp(crate::SIDEBAR_MIN, crate::SIDEBAR_MAX);
         self.select_workspace(first + session.active.min(added - 1), window, cx);
+        if !session.notifications.is_empty() {
+            for n in session.notifications {
+                let Some(&(surface, _)) = restore_ctx.refs.get(&n.surface) else {
+                    continue;
+                };
+                self.next_notification += 1;
+                let id = self.next_notification;
+                self.notifications.push(crate::notification::Notification {
+                    id,
+                    surface,
+                    title: n.title,
+                    body: n.body,
+                    at: std::time::UNIX_EPOCH + std::time::Duration::from_millis(n.at_ms),
+                    read: n.read,
+                    bell: n.bell,
+                });
+            }
+            let excess = self
+                .notifications
+                .len()
+                .saturating_sub(crate::notification::KEEP);
+            self.notifications.drain(..excess);
+        }
+        for k in session.manual_unread {
+            if let Some(&(surface, _)) = restore_ctx.refs.get(&k) {
+                self.manual_unread.insert(surface);
+            }
+        }
+        for a in session.activity {
+            let Some(&(surface, live_attached)) = restore_ctx.refs.get(&a.surface) else {
+                continue;
+            };
+            let state = match a.state {
+                ActivityKind::Blocked => crate::activity::State::Blocked,
+                ActivityKind::Working => crate::activity::State::Working,
+                ActivityKind::Done => crate::activity::State::Done,
+            };
+            if !live_attached
+                && matches!(
+                    state,
+                    crate::activity::State::Working | crate::activity::State::Blocked
+                )
+            {
+                continue;
+            }
+            self.activity.insert(
+                surface,
+                crate::activity::Entry {
+                    who: a.who,
+                    state,
+                    since: std::time::UNIX_EPOCH + std::time::Duration::from_millis(a.since_ms),
+                    doing: a.doing,
+                    asked: a.asked,
+                    program: a.program,
+                    failed: a.failed,
+                },
+            );
+        }
+        // Keep unread notifications/marks on the active tab across restart
+        // instead of clearing them on the first render.
+        self.last_viewed = self.ws().focused_surface().map(|s| s.entity_id());
+        self.refresh_unread(cx);
         true
     }
 
@@ -285,13 +455,14 @@ impl AbroMux {
             // Another session's: by name and layout. Each open workspace
             // accounts for one saved one at most.
             None => {
+                let empty_state_ids = std::collections::HashMap::new();
                 let mut open: Vec<String> = self
                     .workspaces
                     .iter()
                     .map(|w| {
                         workspace_key(
                             w.custom_name.as_deref(),
-                            &node_state(&w.root, false, &self.surface_refs, cx),
+                            &node_state(&w.root, false, &self.surface_refs, &empty_state_ids, cx),
                         )
                     })
                     .collect();
@@ -396,6 +567,18 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Option<usize>> {
+        let mut restore_ctx = RestoreContext::default();
+        self.add_workspaces_with(states, group_ids, &mut restore_ctx, window, cx)
+    }
+
+    fn add_workspaces_with(
+        &mut self,
+        states: Vec<WorkspaceState>,
+        group_ids: &[usize],
+        restore_ctx: &mut RestoreContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Option<usize>> {
         // Held shells keep their surface numbers: leave those free.
         for ws in &states {
             self.next_surface = self.next_surface.max(ws.root.max_surface());
@@ -437,7 +620,7 @@ impl AbroMux {
                     .map(|(i, t)| (i + 1, t.root, t.focused)),
             );
             for (orig_idx, node_state, focused_idx) in saved_tabs {
-                if let Some(r) = self.build_node(node_state, id, window, cx) {
+                if let Some(r) = self.build_node(node_state, id, restore_ctx, window, cx) {
                     let panes: Vec<usize> = r.panes().map(|p| p.id).collect();
                     let focused_pane = panes
                         .get(focused_idx)
@@ -471,7 +654,9 @@ impl AbroMux {
             }
             ws.activate_tab(active_tab);
             ws.auto_title = state.auto_name;
-            ws.name_surface = state.name_surface;
+            ws.name_surface = state
+                .name_surface
+                .map(|n| restore_ctx.surface_remap.get(&n).copied().unwrap_or(n));
             ws.description = state.description;
             ws.color = state.color;
             ws.home = home;
@@ -496,7 +681,7 @@ impl AbroMux {
                         ws.pin(id);
                     }
                 } else if let Some(tab) = pin.hidden {
-                    let surface = self.build_tab(tab, id, window, cx);
+                    let surface = self.build_tab(tab, id, restore_ctx, window, cx);
                     if let Surface::Browser(b) = &surface {
                         b.update(cx, |b, cx| b.set_shown(false, cx));
                     }
@@ -512,6 +697,47 @@ impl AbroMux {
                     });
                 }
             }
+            if restore_ctx.restore_state {
+                for s in state.status {
+                    match s.owner {
+                        None => ws.status.push(crate::workspace::Status {
+                            key: s.key,
+                            value: s.value,
+                            icon: s.icon,
+                            color: s.color,
+                            owner: None,
+                            program: s.program,
+                        }),
+                        Some(ref_id) => {
+                            let Some(&(owner_id, live_attached)) = restore_ctx.refs.get(&ref_id)
+                            else {
+                                continue;
+                            };
+                            if !live_attached
+                                && matches!(
+                                    s.color,
+                                    Some(crate::status::RUNNING | crate::status::WARNING)
+                                )
+                            {
+                                continue;
+                            }
+                            let key = if !s.program {
+                                remap_status_key(&s.key, &restore_ctx.surface_remap)
+                            } else {
+                                s.key
+                            };
+                            ws.status.push(crate::workspace::Status {
+                                key,
+                                value: s.value,
+                                icon: s.icon,
+                                color: s.color,
+                                owner: Some(owner_id),
+                                program: s.program,
+                            });
+                        }
+                    }
+                }
+            }
             ws.group = state.group.and_then(|g| group_ids.get(g).copied());
             self.workspaces.push(ws);
             ids.push(Some(id));
@@ -524,6 +750,7 @@ impl AbroMux {
         &mut self,
         state: NodeState,
         ws: usize,
+        restore_ctx: &mut RestoreContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Node> {
@@ -531,7 +758,7 @@ impl AbroMux {
             NodeState::Pane { active, tabs } => {
                 let tabs: Vec<Surface> = tabs
                     .into_iter()
-                    .map(|t| self.build_tab(t, ws, window, cx))
+                    .map(|t| self.build_tab(t, ws, restore_ctx, window, cx))
                     .collect();
                 self.leaf_node(tabs, active)
             }
@@ -541,8 +768,8 @@ impl AbroMux {
                 children,
             } => {
                 let [a, b] = *children;
-                let a = self.build_node(a, ws, window, cx);
-                let b = self.build_node(b, ws, window, cx);
+                let a = self.build_node(a, ws, restore_ctx, window, cx);
+                let b = self.build_node(b, ws, restore_ctx, window, cx);
                 let axis = if vertical {
                     Axis::Vertical
                 } else {
@@ -557,10 +784,11 @@ impl AbroMux {
         &mut self,
         state: TabState,
         ws: usize,
+        restore_ctx: &mut RestoreContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Surface {
-        let (s, name) = match state {
+        let (s, name, ref_id, old_surface) = match state {
             TabState::Terminal {
                 cwd,
                 font_size,
@@ -574,6 +802,7 @@ impl AbroMux {
                 edit,
                 page,
                 page_in_shell,
+                ref_id,
             } => {
                 // A browser tab: the server's terminal-browser if it still
                 // runs (its page as it was), else one on its page, in
@@ -587,93 +816,93 @@ impl AbroMux {
                         .filter(|_| keep)
                         .and_then(|a| self.make_terminal_browser(ws, url, Some(a), window, cx))
                         .unwrap_or_else(|| self.make_browser(url, window, cx));
-                    if name.is_some() {
-                        s.set_custom_title(name, cx);
-                    }
-                    return s;
-                }
-                // A remote terminal's folder is on its host: the server
-                // checks it there.
-                let cwd = (host.is_some() || std::path::Path::new(&cwd).is_dir()).then_some(cwd);
-                // An editor whose file is still there; else a shell, as the
-                // editor exiting would have left nothing to come back to.
-                let editor = edit
-                    .map(std::path::PathBuf::from)
-                    .filter(|f| f.is_file())
-                    .and_then(|f| self.make_editor(ws, &f, cwd.clone(), window, cx).ok());
-                if let Some(s) = editor {
-                    if let (Some(size), Surface::Terminal(t)) = (font_size, &s) {
-                        t.update(cx, |t, cx| t.restore(None, Some(size), None, None, cx));
-                    }
-                    if name.is_some() {
-                        s.set_custom_title(name, cx);
-                    }
-                    return s;
-                }
-                let attach = surface.zip(held);
-                // What a new shell runs: the command a program here reported
-                // (OSC 7577), else the agent's. One program comes back in
-                // the shell's foreground, so the nearest the shell wins: the
-                // agent when the program ran under it, else the program (the
-                // agent ran under it, or was a stopped job beside it).
-                let agent_restart = agent.as_ref().and_then(|a| a.restart());
-                let program = resume
-                    .as_ref()
-                    .and_then(|r| r.best())
-                    .filter(|r| !(r.under_agent && agent_restart.is_some()))
-                    .map(abromux_core::program_resume::Restart::from);
-                // A terminal-browser started in it opens its page again, in
-                // front of whatever ran under it.
-                let browser = page
-                    .as_deref()
-                    .filter(|_| page_in_shell)
-                    .and_then(crate::terminal_browser::reopen);
-                let restart = browser.clone().or(program.clone()).or(agent_restart);
-                let opts = crate::TerminalOpts {
-                    cwd,
-                    attach,
-                    host,
-                    resume: restart.clone(),
-                    ..Default::default()
-                };
-                let s = self.make_terminal(ws, opts, window, cx);
-                if let Surface::Terminal(t) = &s {
-                    t.update(cx, |t, cx| {
-                        if t.attached {
-                            // It ran on: its screen, agent and records are
-                            // still there.
-                            t.restore(None, font_size, None, None, cx);
-                            t.agent = agent;
-                            if let Some(r) = resume {
-                                t.load_resume(r, cx);
-                            }
-                        } else {
-                            let agent = agent.filter(|_| program.is_none() && browser.is_none());
-                            t.restore(
-                                scrollback.as_deref(),
-                                font_size,
-                                agent,
-                                restart.as_ref(),
-                                cx,
-                            )
+                    (s, name, ref_id, surface)
+                } else {
+                    // A remote terminal's folder is on its host: the server
+                    // checks it there.
+                    let cwd =
+                        (host.is_some() || std::path::Path::new(&cwd).is_dir()).then_some(cwd);
+                    // An editor whose file is still there; else a shell, as the
+                    // editor exiting would have left nothing to come back to.
+                    let editor = edit
+                        .map(std::path::PathBuf::from)
+                        .filter(|f| f.is_file())
+                        .and_then(|f| self.make_editor(ws, &f, cwd.clone(), window, cx).ok());
+                    if let Some(s) = editor {
+                        if let (Some(size), Surface::Terminal(t)) = (font_size, &s) {
+                            t.update(cx, |t, cx| t.restore(None, Some(size), None, None, cx));
                         }
-                    });
+                        (s, name, ref_id, None)
+                    } else {
+                        let attach = surface.zip(held);
+                        // What a new shell runs: the command a program here reported
+                        // (OSC 7577), else the agent's. One program comes back in
+                        // the shell's foreground, so the nearest the shell wins: the
+                        // agent when the program ran under it, else the program (the
+                        // agent ran under it, or was a stopped job beside it).
+                        let agent_restart = agent.as_ref().and_then(|a| a.restart());
+                        let program = resume
+                            .as_ref()
+                            .and_then(|r| r.best())
+                            .filter(|r| !(r.under_agent && agent_restart.is_some()))
+                            .map(abromux_core::program_resume::Restart::from);
+                        // A terminal-browser started in it opens its page again, in
+                        // front of whatever ran under it.
+                        let browser = page
+                            .as_deref()
+                            .filter(|_| page_in_shell)
+                            .and_then(crate::terminal_browser::reopen);
+                        let restart = browser.clone().or(program.clone()).or(agent_restart);
+                        let opts = crate::TerminalOpts {
+                            cwd,
+                            attach,
+                            host,
+                            resume: restart.clone(),
+                            ..Default::default()
+                        };
+                        let s = self.make_terminal(ws, opts, window, cx);
+                        if let Surface::Terminal(t) = &s {
+                            t.update(cx, |t, cx| {
+                                if t.attached {
+                                    // It ran on: its screen, agent and records are
+                                    // still there.
+                                    t.restore(None, font_size, None, None, cx);
+                                    t.agent = agent;
+                                    if let Some(r) = resume {
+                                        t.load_resume(r, cx);
+                                    }
+                                } else {
+                                    let agent =
+                                        agent.filter(|_| program.is_none() && browser.is_none());
+                                    t.restore(
+                                        scrollback.as_deref(),
+                                        font_size,
+                                        agent,
+                                        restart.as_ref(),
+                                        cx,
+                                    )
+                                }
+                            });
+                        }
+                        (s, name, ref_id, surface)
+                    }
                 }
-                (s, name)
             }
             // terminal-browser can't take the built-in browser's history.
-            TabState::Browser { url, name, .. }
-                if crate::settings::terminal_browser(&url, cx)
-                    && !crate::markdown::is_markdown_url(&url)
-                    && !crate::claude_chat::is_chat_url(&url) =>
+            TabState::Browser {
+                url, name, ref_id, ..
+            } if crate::settings::terminal_browser(&url, cx)
+                && !crate::markdown::is_markdown_url(&url)
+                && !crate::claude_chat::is_chat_url(&url) =>
             {
-                (self.make_browser(&url, window, cx), name)
+                (self.make_browser(&url, window, cx), name, ref_id, None)
             }
             TabState::Browser {
                 url,
                 name,
                 history,
                 zoom,
+                ref_id,
             } => {
                 let s = match history {
                     Some(h) => {
@@ -701,28 +930,58 @@ impl AbroMux {
                 if let (Some(zoom), Surface::Browser(b)) = (zoom, &s) {
                     b.update(cx, |b, cx| b.set_zoom(zoom, cx));
                 }
-                (s, name)
+                (s, name, ref_id, None)
             }
             TabState::Plugin {
                 plugin,
                 state,
                 name,
+                ref_id,
             } => match self.make_plugin(&plugin, &state, window, cx) {
-                Ok(s) => (s, name),
+                Ok(s) => (s, name, ref_id, None),
                 // Not built in any more, or it can't open what it saved: keep
                 // the pane, with a terminal that says why.
                 Err(e) => {
                     eprintln!("restoring a {plugin} tab: {e:#}");
                     let s = self.make_terminal(ws, crate::TerminalOpts::default(), window, cx);
-                    (s, Some(format!("{plugin} (not restored)")))
+                    (s, Some(format!("{plugin} (not restored)")), ref_id, None)
                 }
             },
         };
+        if let Some(k) = ref_id {
+            let live_attached = matches!(&s, Surface::Terminal(t) if t.read(cx).attached);
+            restore_ctx.refs.insert(k, (s.entity_id(), live_attached));
+        }
+        if let Some(old) = old_surface
+            && let Some(&actual) = self.surface_refs.get(&s.entity_id())
+            && actual != old
+        {
+            restore_ctx.surface_remap.insert(old, actual);
+        }
         if name.is_some() {
             s.set_custom_title(name, cx);
         }
         s
     }
+}
+
+#[derive(Default)]
+struct RestoreContext {
+    restore_state: bool,
+    refs: std::collections::HashMap<usize, (gpui::EntityId, bool)>,
+    surface_remap: std::collections::HashMap<usize, usize>,
+}
+
+/// Update the `"<label> <surface>"` suffix of an agent pill key when an
+/// unattached restored terminal got a new surface number.
+fn remap_status_key(key: &str, remap: &std::collections::HashMap<usize, usize>) -> String {
+    if let Some((prefix, num)) = key.rsplit_once(' ')
+        && let Ok(old) = num.parse::<usize>()
+        && let Some(&new) = remap.get(&old)
+    {
+        return format!("{prefix} {new}");
+    }
+    key.to_string()
 }
 
 type Refs = std::collections::HashMap<gpui::EntityId, usize>;
@@ -733,6 +992,7 @@ fn pin_states(
     ws: &crate::workspace::Workspace,
     scrollback: bool,
     refs: &Refs,
+    state_ids: &Refs,
     cx: &App,
 ) -> Vec<abromux_core::session::PinState> {
     use abromux_core::session::PinState;
@@ -743,7 +1003,7 @@ fn pin_states(
             if let Some(h) = ws.hidden.iter().find(|h| h.surface.entity_id() == id) {
                 return Some(PinState {
                     at: None,
-                    hidden: Some(tab_state(&h.surface, scrollback, refs, cx)),
+                    hidden: Some(tab_state(&h.surface, scrollback, refs, state_ids, cx)),
                     pane: panes.iter().position(|p| p.id == h.pane),
                     index: h.index.min(u32::MAX as usize),
                 });
@@ -761,14 +1021,14 @@ fn pin_states(
         .collect()
 }
 
-fn node_state(node: &Node, scrollback: bool, refs: &Refs, cx: &App) -> NodeState {
+fn node_state(node: &Node, scrollback: bool, refs: &Refs, state_ids: &Refs, cx: &App) -> NodeState {
     match node {
         Node::Leaf(p) => NodeState::Pane {
             active: p.active,
             tabs: p
                 .tabs
                 .iter()
-                .map(|s| tab_state(s, scrollback, refs, cx))
+                .map(|s| tab_state(s, scrollback, refs, state_ids, cx))
                 .collect(),
         },
         Node::Split {
@@ -780,14 +1040,15 @@ fn node_state(node: &Node, scrollback: bool, refs: &Refs, cx: &App) -> NodeState
             vertical: *axis == Axis::Vertical,
             ratio: *ratio,
             children: Box::new([
-                node_state(&children[0], scrollback, refs, cx),
-                node_state(&children[1], scrollback, refs, cx),
+                node_state(&children[0], scrollback, refs, state_ids, cx),
+                node_state(&children[1], scrollback, refs, state_ids, cx),
             ]),
         },
     }
 }
 
-fn tab_state(s: &Surface, scrollback: bool, refs: &Refs, cx: &App) -> TabState {
+fn tab_state(s: &Surface, scrollback: bool, refs: &Refs, state_ids: &Refs, cx: &App) -> TabState {
+    let ref_id = state_ids.get(&s.entity_id()).copied();
     match s {
         Surface::Terminal(t) => {
             let surface = refs.get(&t.entity_id()).copied();
@@ -808,6 +1069,7 @@ fn tab_state(s: &Surface, scrollback: bool, refs: &Refs, cx: &App) -> TabState {
                     name: t.custom_title.clone(),
                     history: None,
                     zoom: None,
+                    ref_id,
                 };
             }
             let edit = t
@@ -815,6 +1077,29 @@ fn tab_state(s: &Surface, scrollback: bool, refs: &Refs, cx: &App) -> TabState {
                 .as_ref()
                 .and_then(|a| a.edits())
                 .map(|f| f.to_string_lossy().into_owned());
+            let agent = t
+                .agent
+                .clone()
+                .filter(crate::agent::Agent::alive)
+                .or_else(|| {
+                    (scrollback && t.host.is_none())
+                        .then(|| {
+                            t.shell_pid().and_then(|pid| {
+                                crate::claude_chat::running_under(
+                                    pid,
+                                    crate::settings::claude_config_dir(cx).as_deref(),
+                                )
+                            })
+                        })
+                        .flatten()
+                        .map(|r| abromux_core::agent::Agent {
+                            kind: abromux_core::agent::Kind::Claude.as_str().into(),
+                            session_id: r.session,
+                            cwd: r.cwd.to_string_lossy().into_owned(),
+                            permission_mode: None,
+                            pid: None,
+                        })
+                });
             TabState::Terminal {
                 surface: surface.filter(|_| held.is_some()),
                 held,
@@ -830,9 +1115,10 @@ fn tab_state(s: &Surface, scrollback: bool, refs: &Refs, cx: &App) -> TabState {
                 edit,
                 page,
                 page_in_shell,
-                agent: t.agent.clone().filter(crate::agent::Agent::alive),
+                agent,
                 resume: t.saved_resume(),
                 name: t.custom_title.clone(),
+                ref_id,
             }
         }
         Surface::Browser(b) => TabState::Browser {
@@ -840,11 +1126,13 @@ fn tab_state(s: &Surface, scrollback: bool, refs: &Refs, cx: &App) -> TabState {
             name: b.read(cx).custom_title.clone(),
             history: scrollback.then(|| b.read(cx).history_state(cx)).flatten(),
             zoom: Some(b.read(cx).zoom()).filter(|&z| z != 1.0),
+            ref_id,
         },
         Surface::Plugin(p) => TabState::Plugin {
             plugin: p.plugin().into(),
             state: p.save(cx),
             name: p.custom_title(),
+            ref_id,
         },
     }
 }
