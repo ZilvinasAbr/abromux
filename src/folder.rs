@@ -20,14 +20,57 @@ pub fn root(s: &Settings) -> PathBuf {
     )
 }
 
-/// The user's own copy of a folder template: `<config dir>/workspace/<file>`.
-fn own(file: &str) -> Option<String> {
-    let path = crate::settings::path()
+/// Where the user's own copy of a folder template goes:
+/// `<config dir>/workspace/<file>`.
+pub fn template_path(file: &str) -> PathBuf {
+    crate::settings::path()
         .with_file_name("workspace")
-        .join(file);
-    std::fs::read_to_string(path)
+        .join(file)
+}
+
+/// The user's own copy of a folder template, if it has text.
+fn own(file: &str) -> Option<String> {
+    std::fs::read_to_string(template_path(file))
         .ok()
         .filter(|t| !t.trim().is_empty())
+}
+
+/// Whether the user has their own copy of `file`.
+pub fn is_own_template(file: &str) -> bool {
+    own(file).is_some()
+}
+
+/// The built-in text of a folder template.
+fn built_in(file: &str) -> &'static str {
+    match file {
+        "cleanup.md" => folder::CLEANUP_MD,
+        _ => folder::AGENTS_MD,
+    }
+}
+
+/// The user's own copy of `file`, made from the built-in text if there's
+/// none yet, to open in an editor.
+pub fn own_template(file: &str) -> Result<PathBuf, String> {
+    let path = template_path(file);
+    if !is_own_template(file) {
+        let err = |e: std::io::Error| format!("{}: {e}", path.display());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(err)?;
+        }
+        std::fs::write(&path, built_in(file)).map_err(err)?;
+    }
+    Ok(path)
+}
+
+/// Go back to the built-in `file`: the user's copy is kept beside it as
+/// `<file>.bak`, in case they want it back.
+pub fn reset_template(file: &str) -> Result<(), String> {
+    let path = template_path(file);
+    if !path.exists() {
+        return Ok(());
+    }
+    let bak = path.with_file_name(format!("{file}.bak"));
+    std::fs::rename(&path, &bak).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The AGENTS.md a new folder gets.

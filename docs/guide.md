@@ -240,7 +240,7 @@ A workspace folder is a workspace with a folder of its own, a scoped place for a
 
 **New Workspace Folder…** (⇧⌘I, also in the File menu) asks for a name; Enter with nothing typed takes a made-up one (like `quiet-amber-falcon`), which the workspace's first agent then renames ([auto-naming](#sidebar)), and Esc cancels. The folder goes under `~/.abromux/ws/` (`~/.abromux/ws-nightly[-<name>]/` for a nightly), or `app.workspaceFoldersDirectory` (Settings › New Workspaces › Workspace folders; `~` works); `$ABROMUX_WORKSPACES_DIR` overrides both. `abromux folder new [<name>]` does the same from a shell (socket method `folder.create`, `abromux.folder.create{name = …}` in Lua). The phone app's New Workspace runs it too. Renaming the workspace later doesn't move the folder, since shells and worktrees point into it.
 
-The folder holds `.abromux/workspace.json` (its name and what was checked out) and an `AGENTS.md` (with a `CLAUDE.md` that imports it) telling the agent to bring projects in rather than edit them in place. To write your own `AGENTS.md`, put it in a `workspace` folder next to `config.json` (`workspace/AGENTS.md`); new folders get it instead. Its shells get `$ABROMUX_WORKSPACE_DIR` and `COMPOSE_PROJECT_NAME=<folder>`, and the workspace keeps its folder and those across restarts.
+The folder holds `.abromux/workspace.json` (its name and what was checked out) and an `AGENTS.md` (with a `CLAUDE.md` that imports it) telling the agent to bring projects in rather than edit them in place. To write your own `AGENTS.md`, use **Edit** on Settings › Workspace AGENTS.md: it copies the built-in text to `workspace/AGENTS.md` next to `config.json` and opens it, and new folders get yours instead. The row's reset arrow goes back to the built-in text (yours is kept as `AGENTS.md.bak`). Cleanup instructions has the same for `workspace/cleanup.md`. Its shells get `$ABROMUX_WORKSPACE_DIR` and `COMPOSE_PROJECT_NAME=<folder>`, and the workspace keeps its folder and those across restarts.
 
 `abromux folder` works from any shell inside a workspace folder, with or without the app running (only `folder new` needs it):
 
@@ -248,6 +248,8 @@ The folder holds `.abromux/workspace.json` (its name and what was checked out) a
 - `abromux folder` prints the folder, `folder list` its checkouts, `folder all [--closed]` every workspace folder, `folder repos` the git repos right under `~/repos`, `~/src`, `~/code`, `~/projects`, `~/dev` and `~/Developer`, and `folder root` where the folders live.
 
 Closing the workspace keeps its folder.
+
+Each checked-out repo's own `AGENTS.md` / `CLAUDE.md` and skills don't load for an agent started at the workspace folder's root, so the folder's `AGENTS.md` tells it to hand repo work to a subagent per repo that reads that repo's rules first and runs its commands from the repo's folder.
 
 ### Cleaning up
 

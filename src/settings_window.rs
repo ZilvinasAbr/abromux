@@ -519,6 +519,67 @@ fn folder_row(title: &'static str, description: impl Into<SharedString>, key: Ke
     )
 }
 
+/// A workspace folder template (`AGENTS.md`, `cleanup.md`): Edit opens the
+/// user's own copy (made from the built-in text the first time), and the
+/// reset arrow goes back to the built-in one, after asking.
+fn template_row(
+    title: &'static str,
+    description: impl Into<SharedString>,
+    file: &'static str,
+) -> Row {
+    Row::Setting {
+        title: title.into(),
+        description: description.into(),
+        is_default: Rc::new(move |_| !crate::folder::is_own_template(file)),
+        reset: Rc::new(move |window, cx| {
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                &format!("Use the built-in {file}?"),
+                Some(&format!(
+                    "New workspace folders get the built-in text again. Yours is kept as \
+                     {file}.bak next to it."
+                )),
+                &["Use Built-in", "Cancel"],
+                cx,
+            );
+            window
+                .spawn(cx, async move |cx| {
+                    if answer.await != Ok(0) {
+                        return;
+                    }
+                    let _ = cx.update(|window, cx| match crate::folder::reset_template(file) {
+                        Ok(()) => window.refresh(),
+                        Err(e) => template_error(e, window, cx),
+                    });
+                })
+                .detach();
+        }),
+        control: Rc::new(move |_, _| {
+            button(file, "Edit")
+                .on_click(
+                    move |_, window, cx| match crate::folder::own_template(file) {
+                        Ok(path) => {
+                            cx.open_with_system(&path);
+                            window.refresh();
+                        }
+                        Err(e) => template_error(e, window, cx),
+                    },
+                )
+                .into_any_element()
+        }),
+    }
+}
+
+fn template_error(e: String, window: &mut Window, cx: &mut App) {
+    window.push_notification(
+        Notification::error(e)
+            .id::<SettingsView>()
+            .title("Couldn't open the file")
+            .autohide(false),
+        cx,
+    );
+}
+
 /// A row with no setting behind it: text, and `control` on the right.
 fn info_row(
     title: impl Into<SharedString>,
@@ -1285,9 +1346,26 @@ fn general_page() -> Page {
                     ),
                     folder_row(
                         "Workspace folders",
-                        "Where New Workspace Folder… (the workspace folders script in \
-                         init.lua) makes a workspace's own folder.",
+                        format!(
+                            "Where New Workspace Folder… ({}) makes a workspace's own folder.",
+                            crate::keymap::default_label("newFolderWorkspace")
+                        ),
                         &["app", "workspaceFoldersDirectory"],
+                    ),
+                    template_row(
+                        "Workspace AGENTS.md",
+                        "What agents in a new workspace folder are told. Edit makes your \
+                         own copy; folders made before keep theirs.",
+                        "AGENTS.md",
+                    ),
+                    template_row(
+                        "Cleanup instructions",
+                        format!(
+                            "What the cleanup agent follows when a workspace folder is \
+                             cleaned up ({}).",
+                            crate::keymap::default_label("cleanUpWorkspaceFolder")
+                        ),
+                        "cleanup.md",
                     ),
                 ],
             ),
