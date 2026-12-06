@@ -165,13 +165,89 @@ impl AbroMux {
             .any(|(s, e)| e.state == State::Blocked && self.workspaces.iter().any(|w| w.owns(*s)))
     }
 
+    /// The Activity view's rows in the order it shows them: each one's
+    /// terminal, and whether it opens floating (a blocked agent, to answer
+    /// and go back). Blocked, then unread notifications, Working, Done.
+    fn activity_order(&self) -> Vec<(EntityId, bool)> {
+        let in_ws = |s: EntityId| self.workspaces.iter().any(|w| w.owns(s));
+        let mut out = vec![];
+        for state in State::ALL {
+            let mut entries: Vec<(EntityId, &Entry)> = self
+                .activity
+                .iter()
+                .filter(|(s, e)| e.state == state && in_ws(**s))
+                .map(|(s, e)| (*s, e))
+                .collect();
+            entries.sort_by_key(|e| std::cmp::Reverse(e.1.since));
+            out.extend(
+                entries
+                    .into_iter()
+                    .map(|(s, _)| (s, state == State::Blocked)),
+            );
+            if state == State::Blocked {
+                let mut seen = std::collections::HashSet::new();
+                out.extend(
+                    self.notifications
+                        .iter()
+                        .rev()
+                        .filter(|n| !n.read && !self.activity.contains_key(&n.surface))
+                        .filter(|n| seen.insert(n.surface) && in_ws(n.surface))
+                        .map(|n| (n.surface, false)),
+                );
+            }
+        }
+        out
+    }
+
+    /// ⌘1–⌘8 (⌘9 the last) while the Activity view is open: go to its row
+    /// with that digit, as clicking it would.
+    pub(crate) fn open_activity_row(
+        &mut self,
+        digit: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.activity_order();
+        let row = if digit == 9 {
+            rows.last()
+        } else {
+            rows.get(digit - 1)
+        };
+        match row.copied() {
+            Some((surface, true)) => {
+                self.open_float(surface, window, cx);
+            }
+            Some((surface, false)) => {
+                self.open_surface(surface, window, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Whether ⌘1–⌘9 pick Activity rows rather than workspaces.
+    pub(crate) fn activity_shown(&self) -> bool {
+        self.activity_open && self.sidebar
+    }
+
     /// The list that replaces the workspaces in the sidebar, in their look:
     /// a row per terminal, the one on screen filled like the selected
     /// workspace.
     pub(crate) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
         let now = SystemTime::now();
         let look = Look::new(cx);
-        let unread_rows = self.render_unread_rows(now, &look, cx);
+        // Holding ⌘ shows each row's digit shortcut where its age goes.
+        let digits: HashMap<EntityId, usize> = if self.hints == Some(crate::Hints::Command) {
+            let order = self.activity_order();
+            let count = order.len();
+            order
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (s, _))| crate::shortcut_digit(i, count).map(|d| (s, d)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let unread_rows = self.render_unread_rows(now, &look, &digits, cx);
         let any_unread =
             self.notifications.iter().any(|n| !n.read) || !self.manual_unread.is_empty();
         let groups: Vec<(State, Vec<(EntityId, &Entry)>)> = State::ALL
@@ -225,7 +301,9 @@ impl AbroMux {
         for (state, entries) in groups {
             let rows: Vec<AnyElement> = entries
                 .into_iter()
-                .map(|(s, e)| self.render_activity_row(s, e, now, &look, cx))
+                .map(|(s, e)| {
+                    self.render_activity_row(s, e, now, &look, digits.get(&s).copied(), cx)
+                })
                 .collect();
             let action = (mark_on == Some(state)).then(|| mark_read_button(cx));
             sections.extend(section(
@@ -295,6 +373,7 @@ impl AbroMux {
         e: &Entry,
         now: SystemTime,
         look: &Look,
+        digit: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let z = look.z;
@@ -417,6 +496,7 @@ impl AbroMux {
             detail,
             unread,
             e.state == State::Working,
+            digit,
         )
         .on_click(cx.listener(move |this, _, window, cx| {
             if blocked {
@@ -435,6 +515,7 @@ impl AbroMux {
         &self,
         now: SystemTime,
         look: &Look,
+        digits: &HashMap<EntityId, usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let z = look.z;
@@ -479,6 +560,7 @@ impl AbroMux {
                         body,
                         false,
                         false,
+                        digits.get(&surface).copied(),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_surface(surface, window, cx);
@@ -528,7 +610,10 @@ impl AbroMux {
     /// or turned off, the key goes on to the next binding that has it
     /// (Reset Font Size in a terminal, Actual Size in a browser).
     pub(crate) fn open_top_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let on = cx.global::<crate::settings::Settings>().sidebar.show_attention_tray;
+        let on = cx
+            .global::<crate::settings::Settings>()
+            .sidebar
+            .show_attention_tray;
         match self.attention_items().into_iter().next().filter(|_| on) {
             Some(top) => self.open_attention(top.surface, top.why, window, cx),
             None => cx.propagate(),
@@ -789,7 +874,8 @@ impl Look {
     /// A row as a workspace's: its colour as a rail on the left, the
     /// selected one filled, then `lead` and the title, with
     /// the workspace and age under them and `detail` below. A `busy` one
-    /// has dots running after its title.
+    /// has dots running after its title. A `digit` shows its ⌘-digit
+    /// shortcut in place of the age.
     #[allow(clippy::too_many_arguments)]
     fn row(
         &self,
@@ -804,6 +890,7 @@ impl Look {
         detail: Option<AnyElement>,
         unread: bool,
         busy: bool,
+        digit: Option<usize>,
     ) -> Stateful<Div> {
         let z = self.z;
         let c = self.colors(selected);
@@ -888,7 +975,12 @@ impl Look {
                     .text_color(c.sub)
                     .child(div().flex_1().min_w_0().truncate().child(place))
                     .children(flag)
-                    .child(div().flex_none().child(age)),
+                    .child(match digit {
+                        Some(d) => {
+                            crate::hint_pill(crate::keymap::default_label(&format!("workspace{d}")))
+                        }
+                        None => div().flex_none().child(age),
+                    }),
             )
             .children(detail)
     }
