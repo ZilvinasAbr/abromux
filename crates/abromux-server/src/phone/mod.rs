@@ -806,6 +806,15 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
     let inputs: Arc<alone::Inputs> = Arc::default();
     let done = Arc::new(AtomicBool::new(false));
     let mut uploads = upload::Uploads::default();
+    let typing = {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    };
     {
         // Pings keep proxies and the phone's network from timing it out,
         // and notice a phone that went away without closing.
@@ -878,17 +887,23 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
             p.insert("client".into(), json!(client));
         }
         let (writer, subs) = (writer.clone(), subs.clone());
+        // Typing goes in the order it was typed: one after another, on the
+        // connection's own thread. The rest each on a thread of its own.
+        let ordered = matches!(method, "surface.send_text" | "surface.send_key");
         // No app on this machine: the server's terminals, streamed here.
-        if !local_app() && alone::METHODS.contains(&method) {
+        let job: Box<dyn FnOnce() + Send> = if !local_app() && alone::METHODS.contains(&method) {
             let (method, inputs) = (method.to_string(), inputs.clone());
-            std::thread::spawn(move || {
-                alone::relay(&method, &params, &id, &writer, &subs, &inputs)
-            });
-            continue;
+            Box::new(move || alone::relay(&method, &params, &id, &writer, &subs, &inputs))
+        } else {
+            let req = json!({ "id": 1, "method": method, "params": params });
+            let sub = matches!(method, "events.subscribe" | "surface.stream");
+            Box::new(move || relay(req, id, sub, &writer, &subs))
+        };
+        if ordered {
+            let _ = typing.send(job);
+        } else {
+            std::thread::spawn(job);
         }
-        let req = json!({ "id": 1, "method": method, "params": params });
-        let sub = matches!(method, "events.subscribe" | "surface.stream");
-        std::thread::spawn(move || relay(req, id, sub, &writer, &subs));
     }
     done.store(true, Ordering::Relaxed);
     if visible.load(Ordering::Relaxed) {

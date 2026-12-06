@@ -334,6 +334,18 @@ fn with_no_app_the_server_answers_the_phone() {
         }
         String::from_utf8_lossy(&seen).contains("from-the-phone-42")
     });
+    // Keys typed fast, each its own call without waiting: they arrive in
+    // the order they were typed.
+    for (i, ch) in "echo in-order-$((2*3))\r".chars().enumerate() {
+        ws.send(&json!({ "id": 9000 + i, "method": "surface.send_text",
+                         "params": { "surface": surface, "text": ch.to_string(), "raw": true } }));
+    }
+    until(&mut ws, stream, |d| {
+        if let Some(o) = d["output"].as_str() {
+            seen.extend(b64.decode(o).unwrap());
+        }
+        String::from_utf8_lossy(&seen).contains("in-order-6")
+    });
 
     // Tabs [first, b, c] with b active: closing the first keeps b active.
     let b = ws.call("surface.create", json!({ "workspace": wref, "type": "terminal" }));
