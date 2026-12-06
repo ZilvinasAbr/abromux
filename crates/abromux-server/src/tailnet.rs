@@ -1,6 +1,6 @@
 //! `--tailnet [PORT]` (docs/server-plan.md, phase 6): the server on this
 //! machine's Tailscale addresses (port 7297 by default), for clients that
-//! can't run ssh, a phone's browser above all.
+//! can't run ssh.
 //!
 //! As in Rex, the network and who's asking are Tailscale's job: the server
 //! listens only on the tailnet addresses (`tailscale ip`), and asks
@@ -8,8 +8,9 @@
 //! own Tailscale user gets in, and the logins (or `tag:` names) given with
 //! `--tailnet-allow`. Tagged devices never count as a person.
 //!
-//! A connection that starts with an HTTP request gets the web client
-//! ([`crate::web`]); anything else speaks the server's own protocol, as an
+//! A connection that starts with an HTTP request is sent on to the phone
+//! app's address ([`crate::phone`], HTTPS through `tailscale serve`);
+//! anything else speaks the server's own protocol, as an
 //! app at `tailnet://host:7297` does, and is handed to the server's socket.
 
 use serde_json::Value;
@@ -152,14 +153,14 @@ pub fn listen(
         std::thread::spawn(move || {
             let (cfg, owner, socket) = &*shared;
             let Ok(peer) = conn.peer_addr() else { return };
-            let caller = match who(peer) {
+            let _caller = match who(peer) {
                 Ok(w) if allowed(&w, owner, &cfg.allow) => w,
                 Ok(w) => return refuse(conn, &format!("{} isn't let in here", w.login)),
                 Err(e) => return refuse(conn, &format!("can't tell who you are: {e}")),
             };
             let http = starts_with_get(&conn);
             if http {
-                crate::web::serve(conn, socket, &caller);
+                crate::phone::tailnet_page(&conn);
             } else {
                 let _ = proxy(conn, socket);
             }

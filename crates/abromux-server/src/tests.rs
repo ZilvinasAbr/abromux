@@ -907,6 +907,100 @@ fn a_client_changes_the_model_and_the_app_follows() {
     assert_eq!(applied["applied"][0]["workspace"]["name"], "from a phone");
 }
 
+/// A phone's new tab, with no app here to make it: not in a workspace on
+/// another machine (a shell here would only look like it's there), but in
+/// one this server's terminals are in, whatever host an app names it.
+#[test]
+fn a_phone_tab_isnt_started_here_for_another_machine() {
+    let (sock, control) = server_with_control("hosted");
+    let phone = |method: &str, mut p: Value| {
+        p["client"] = json!("phone:t");
+        ctl(&control, method, p)
+    };
+    let (mut link, mut lw) = app_link(&sock);
+    let made = phone("workspace.create", json!({ "focus": false }));
+    let here = made["result"]["ref"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+    // The app names this server's host on its workspace, and has one on
+    // another host in this server's model too.
+    writeln!(lw, "{}", json!({ "op": "sync" })).unwrap();
+    let mut m = next_msg(&mut link, "model")["model"].clone();
+    m["workspaces"][0]["host"] = json!("vps");
+    let mut there = m["workspaces"][0].clone();
+    there["id"] = json!(50);
+    there["host"] = json!("other");
+    there["layout"] = json!({ "kind": "pane", "id": 50, "tabs": [{ "surface": 50, "kind": "terminal", "title": "sh", "held": "not-here" }], "active": 0 });
+    m["workspaces"].as_array_mut().unwrap().push(there);
+    writeln!(lw, "{}", json!({ "op": "model", "model": m })).unwrap();
+    writeln!(lw, "{}", json!({ "op": "sync" })).unwrap();
+    let now = next_msg(&mut link, "model");
+    assert_eq!(now["model"]["workspaces"][1]["id"], 50, "{now}");
+
+    let refused = phone("surface.create", json!({ "workspace": "workspace:50" }));
+    assert!(refused["error"].as_str().is_some_and(|e| e.contains("another machine")), "{refused}");
+    let ok = phone("surface.create", json!({ "workspace": here, "focus": false }));
+    assert_eq!(ok["ok"], true, "{ok}");
+}
+
+/// An app that says what it followed (`acks`): a client's change it went
+/// without following is the next app's, as the model has it then; once
+/// one says it followed it, it's no one's.
+#[test]
+fn a_change_the_app_didnt_follow_goes_to_the_next_one() {
+    use abromux_model::{Event, Node, Workspace};
+    let (sock, _control) = server_with_control("followed");
+    let attach = || {
+        for _ in 0..200 {
+            let (reply, mut r, w) = request(&sock, json!({ "op": "app", "acks": true }));
+            if reply["ok"] == true {
+                next_msg(&mut r, "model");
+                return (r, w);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no app attached");
+    };
+    let named = |name: &str| Event::Workspace {
+        index: 0,
+        workspace: Box::new(Workspace {
+            id: 7,
+            name: name.into(),
+            layout: Node::default(),
+            ..Default::default()
+        }),
+    };
+
+    let (mut link, mut lw) = attach();
+    let (ok, ..) = request(&sock, json!({ "op": "change", "events": [named("from a phone")] }));
+    assert_eq!(ok["ok"], true, "{ok}");
+    let seq = next_msg(&mut link, "applied")["applied"][0]["seq"].as_u64().unwrap();
+    // The app changes it too, then ends without saying it followed.
+    writeln!(lw, "{}", json!({ "op": "change", "events": [named("by the app")], "base": seq })).unwrap();
+    assert_eq!(next_msg(&mut link, "applied")["from"], "app");
+    drop((link, lw));
+
+    // The next app has it, as it is now.
+    let (mut link, mut lw) = attach();
+    let replay = next_msg(&mut link, "applied");
+    assert_eq!(replay["from"], "client");
+    assert_eq!(replay["applied"].as_array().unwrap().len(), 1, "{replay}");
+    assert_eq!(replay["applied"][0]["seq"].as_u64(), Some(seq));
+    assert_eq!(replay["applied"][0]["workspace"]["name"], "by the app");
+    writeln!(lw, "{}", json!({ "op": "followed", "seq": seq })).unwrap();
+    // A round trip after it, so the server has taken it.
+    writeln!(lw, "{}", json!({ "op": "sync" })).unwrap();
+    next_msg(&mut link, "model");
+    drop((link, lw));
+
+    // Followed: the next app has nothing to replay.
+    let (mut link, _lw) = attach();
+    link.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let mut line = String::new();
+    while matches!(link.read_line(&mut line), Ok(n) if n > 0) {
+        assert!(!line.contains("\"applied\""), "replayed again: {line}");
+        line.clear();
+    }
+}
+
 /// The app's proposals are merged with what changed since the model they
 /// were made against: another client's change to a workspace stands; what
 /// the server owns (a status) is kept, with the app's layout.

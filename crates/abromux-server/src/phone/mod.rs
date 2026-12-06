@@ -1,73 +1,158 @@
-//! Phone access: control abromux on this Mac from a phone, over Tailscale
-//! (Settings › Phone Access, or `abromux remote enable`). As Rex does with
-//! `tailscale serve`, the network and who's asking are Tailscale's job:
+//! Phone access: the phone app (`web/`, a web app to add to the Home
+//! Screen), served by every abromux server the same way, the Mac app's own
+//! and `abromux-server` on a Linux host alike, so a phone connects to
+//! either (docs/server-plan.md, phase 7). As Rex does with `tailscale
+//! serve`, the network and who's asking are Tailscale's job:
 //!
-//! - The app listens on a loopback port only (`port`, 7298; the nightly
-//!   7299). `tailscale serve` puts it on the tailnet at
-//!   `https://<this mac>.<tailnet>.ts.net:8443` (the nightly 10000), with
+//! - The server listens on a loopback port only (`port`, 7298; the
+//!   nightly's 7299). `tailscale serve` puts it on the tailnet at
+//!   `https://<machine>.<tailnet>.ts.net:8443` (the nightly's 10000), with
 //!   Tailscale's certificate, and adds `Tailscale-User-Login` to every
-//!   request: the tailnet user the phone is signed in as. The app sets that
-//!   up itself while phone access is on, and takes it down when it's turned
-//!   off.
-//! - A request is served only when that login is the Mac's own Tailscale
-//!   user or in `allow`. Without the header (anything that isn't `tailscale
-//!   serve`) nothing is. WebSockets and POSTs must also come from the page's
-//!   own origin, so another site open on the phone can't use it.
+//!   request: the tailnet user the phone is signed in as. The server sets
+//!   that up itself while phone access is on, and takes it down when it's
+//!   turned off.
+//! - A request is served only when that login is the machine's own
+//!   Tailscale user or in `allow`. Without the header (anything that isn't
+//!   `tailscale serve`) nothing is. WebSockets and POSTs must also come from
+//!   the page's own origin, so another site open on the phone can't use it.
 //!
-//! What it serves: the phone app (`web/`, a web app to add to the Home
-//! Screen), and `/api/ws`, a WebSocket that relays calls to the control
-//! socket, as `abromux` does: `{"id":1,"method":"workspace.tree"}` →
-//! `{"id":1,"ok":true,"result":…}`. Subscriptions (`events.subscribe`,
-//! `surface.stream`) answer the same way and then carry `{"sub":id,
-//! "data":…}` per line until `{"cancel":id}`. Only some methods pass
-//! (`allowed`): no browser automation (your logged-in browser), files,
-//! quitting or agent reports.
+//! What it serves: the phone app, and `/api/ws`, a WebSocket that relays
+//! calls to the server's control socket, as `abromux` does:
+//! `{"id":1,"method":"workspace.tree"}` → `{"id":1,"ok":true,"result":…}`.
+//! Subscriptions (`events.subscribe`, `surface.stream`) answer the same way
+//! and then carry `{"sub":id,"data":…}` per line until `{"cancel":id}`.
+//! Only some methods pass (`allowed`): no browser automation (your
+//! logged-in browser), files, quitting or agent reports.
 //!
-//! While it runs, a watcher follows the app's notifications and sends them
-//! to the phones that turned notifications on (push.rs), when no phone has
-//! the app open and you're away from the Mac, and keeps the Mac from
-//! sleeping while an agent is working (`keep_awake`).
+//! While it runs, a watcher follows the notifications and sends them to the
+//! phones that turned notifications on (push.rs), when no phone has the app
+//! open and nobody is using the machine, and keeps a Mac from sleeping
+//! while an agent is working (`keep_awake`).
 //!
-//! The settings are `"remote"` in the config file (`crate::settings`); the
-//! push keys and the phones that subscribed are `push.json` in the support
-//! folder.
+//! The settings are `phone.json` beside the server's socket, changed with
+//! `phone.*` methods: `abromux remote …`, and on a Mac the app's Settings ›
+//! Phone Access, which sends its settings (`phone.configure`) at launch and
+//! whenever they change. The push keys and the phones that subscribed are
+//! `push.json` beside it.
 
-// HTTP and WebSocket, shared with the server's web client (abromux_server).
-use abromux_server::http;
-mod push;
+mod alone;
+pub mod push;
 pub mod tailscale;
 mod web;
-use abromux_server::ws;
 
-use crate::ipc;
-use crate::settings::RemoteSettings;
-use serde::Serialize;
+use crate::{http, ws};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
-pub use push::{clear as push_clear, send_all as push_all, subscriptions as push_subscriptions};
+/// The server serving phones: what it's called, and where its files are.
+#[derive(Clone, Debug)]
+pub struct Host {
+    /// What the phone app and its notifications call it: `AbroMux`,
+    /// `AbroMux Nightly`, `abromux server`.
+    pub name: String,
+    /// The program's version, as `abromux version` prints it.
+    pub version: String,
+    /// The nightly's ports and icons.
+    pub nightly: bool,
+    /// Its folder: `phone.json` and `push.json` go here.
+    pub dir: PathBuf,
+    /// Its control socket, which the phone's calls go to.
+    pub control: PathBuf,
+    /// Its own socket: streaming terminals with no app here (`alone`).
+    pub socket: PathBuf,
+}
 
-/// The `"remote"` settings, with this app's ports filled in.
+static HOST: OnceLock<Host> = OnceLock::new();
+
+/// The server serving phones (a stand-in before `init`, for tests).
+pub fn host() -> &'static Host {
+    HOST.get_or_init(|| Host {
+        name: "abromux".into(),
+        version: String::new(),
+        nightly: false,
+        dir: std::env::temp_dir().join("abromux-phone"),
+        control: std::env::temp_dir().join("abromux-phone/abromux.sock"),
+        socket: std::env::temp_dir().join("abromux-phone/server.sock"),
+    })
+}
+
+/// The server started: serve phones as `phone.json` says.
+pub fn init(h: Host) {
+    // Something asked for `host()` before this (it shouldn't): this one
+    // can't take its place, so phone access would serve as the stand-in.
+    if HOST.set(h).is_err() {
+        eprintln!("abromux phone: started before the server named itself; not serving phones");
+        return;
+    }
+    start_with(Config::from(&load()));
+}
+
+/// What `phone.json` keeps (camelCase, as the Mac's config file's
+/// `"remote"` is).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    /// Serve the phone app on this machine's tailnet address.
+    pub enabled: bool,
+    /// Tailscale logins let in besides this machine's own user, who always is.
+    pub allow: Vec<String>,
+    /// Let phones call every method, browser automation and files too.
+    pub all_methods: bool,
+    /// Keep the machine awake (a Mac's: not the display) while an agent is
+    /// working.
+    pub keep_awake: bool,
+    /// Notify phones only after this long without keyboard or mouse use on
+    /// the machine (seconds); 0: always. A Mac's only.
+    pub push_when_idle: u64,
+    /// Show a notification's text on the phone, not just its title.
+    pub push_preview: bool,
+    /// The loopback port the server listens on. None: 7298 (the nightly's
+    /// 7299).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// The tailnet HTTPS port `tailscale serve` uses: 443, 8443 or 10000.
+    /// None: 8443 (the nightly's 10000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub https_port: Option<u16>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow: Vec::new(),
+            all_methods: false,
+            keep_awake: true,
+            push_when_idle: 60,
+            push_preview: true,
+            port: None,
+            https_port: None,
+        }
+    }
+}
+
+/// The settings, with this server's ports filled in.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub enabled: bool,
-    /// The loopback port the app listens on.
+    /// The loopback port the server listens on.
     pub port: u16,
     /// The tailnet HTTPS port `tailscale serve` uses (443, 8443 or 10000).
     pub https_port: u16,
-    /// Tailscale logins let in besides this Mac's own user.
+    /// Tailscale logins let in besides this machine's own user.
     pub allow: Vec<String>,
     pub all_methods: bool,
     pub keep_awake: bool,
@@ -77,13 +162,13 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self::from(&RemoteSettings::default())
+        Self::from(&Settings::default())
     }
 }
 
-impl From<&RemoteSettings> for Config {
-    fn from(r: &RemoteSettings) -> Self {
-        let nightly = crate::channel::nightly();
+impl From<&Settings> for Config {
+    fn from(r: &Settings) -> Self {
+        let nightly = host().nightly;
         Self {
             enabled: r.enabled,
             port: r.port.unwrap_or(if nightly { 7299 } else { 7298 }),
@@ -98,7 +183,7 @@ impl From<&RemoteSettings> for Config {
 }
 
 impl Config {
-    /// The phone app's address, once this Mac's tailnet name is known.
+    /// The phone app's address, once this machine's tailnet name is known.
     pub fn url(&self) -> Option<String> {
         let (host, _) = tailnet()?;
         Some(if self.https_port == 443 {
@@ -108,7 +193,7 @@ impl Config {
         })
     }
 
-    /// The Mac's own Tailscale user, or one of `allow`.
+    /// The machine's own Tailscale user, or one of `allow`.
     fn allows(&self, login: &str) -> bool {
         self.allow.iter().any(|a| a.eq_ignore_ascii_case(login))
             || tailnet().is_some_and(|(_, owner)| owner.eq_ignore_ascii_case(login))
@@ -119,12 +204,24 @@ impl Config {
     }
 }
 
-/// The settings in the config file (for the CLI; the app has its own copy).
-pub fn load() -> Result<Config, String> {
-    crate::settings::load().map(|s| Config::from(&s.remote))
+fn settings_path() -> PathBuf {
+    host().dir.join("phone.json")
 }
 
-/// This Mac on the tailnet, `(MagicDNS name, owner's login)`: asked of
+/// The settings in `phone.json` (the defaults without one).
+pub fn load() -> Settings {
+    std::fs::read(settings_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save(s: &Settings) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
+    write_private(&settings_path(), &bytes).map_err(|e| format!("{e:#}"))
+}
+
+/// This machine on the tailnet, `(MagicDNS name, owner's login)`: asked of
 /// `tailscale status` until it answers, then kept.
 static TAILNET: Mutex<Option<(String, String)>> = Mutex::new(None);
 
@@ -155,7 +252,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Have `tailscale serve` put this app on the tailnet, unless it already
+/// Have `tailscale serve` put this server on the tailnet, unless it already
 /// does. Says why not when the port serves something else, or Tailscale
 /// can't (not installed, signed out, HTTPS off for the tailnet…).
 pub fn ensure_served(cfg: &Config) -> Result<(), String> {
@@ -163,7 +260,7 @@ pub fn ensure_served(cfg: &Config) -> Result<(), String> {
     match tailscale::serving(cfg.https_port).map_err(|e| format!("{e:#}"))? {
         Some(to) if to == ours => Ok(()),
         Some(to) => Err(format!(
-            "Port {} of this Mac's tailnet address already serves {to}. \
+            "Port {} of this machine's tailnet address already serves {to}. \
              Pick another HTTPS port (443, 8443 or 10000).",
             cfg.https_port
         )),
@@ -171,7 +268,7 @@ pub fn ensure_served(cfg: &Config) -> Result<(), String> {
     }
 }
 
-/// Stop `tailscale serve` on this app's port, if it's this app it serves.
+/// Stop `tailscale serve` on this server's port, if it's this server it serves.
 pub fn unserve(cfg: &Config) -> Result<(), String> {
     match tailscale::serving(cfg.https_port) {
         Ok(Some(to)) if to == cfg.proxy_target() => {
@@ -181,9 +278,9 @@ pub fn unserve(cfg: &Config) -> Result<(), String> {
     }
 }
 
-// ---- in the app ------------------------------------------------------------
+// ---- serving ---------------------------------------------------------------
 
-/// Bumped by each `start`: threads of an older one wind down.
+/// Bumped by each `start_with`: threads of an older one wind down.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Phone app connections, and how many have the app on screen.
 static CLIENTS: AtomicUsize = AtomicUsize::new(0);
@@ -191,10 +288,11 @@ static VISIBLE: AtomicUsize = AtomicUsize::new(0);
 /// Numbers each phone connection, for the `client` its requests carry.
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(0);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
-/// The settings serving now, once the app has started serving at all.
+/// The settings serving now, once serving started at all.
 static APPLIED: Mutex<Option<Config>> = Mutex::new(None);
-/// Bumped whenever what `status` says changes, for the Settings page.
-static CHANGED: AtomicU64 = AtomicU64::new(0);
+/// Taking the old address off the tailnet: None while it runs (or never
+/// did), then how it went. `abromux remote disable` waits for it.
+static UNSERVED: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
 struct Running {
     port: u16,
@@ -204,53 +302,155 @@ struct Running {
     serve: Option<Result<(), String>>,
 }
 
+/// The app attached is this machine's: it answers the phone's calls.
+/// Without one, the server does (`alone`, and crate::alone).
+static LOCAL_APP: AtomicBool = AtomicBool::new(false);
+
+pub fn set_local_app(on: bool) {
+    LOCAL_APP.store(on, Ordering::Relaxed);
+}
+
+pub fn local_app() -> bool {
+    LOCAL_APP.load(Ordering::Relaxed)
+}
+
+/// Phone access is on (the server stays up for it).
+pub fn serving() -> bool {
+    APPLIED.lock().unwrap().as_ref().is_some_and(|c| c.enabled)
+}
+
 fn current(generation: u64) -> bool {
     GENERATION.load(Ordering::SeqCst) == generation
 }
 
-/// Counts changes to `status`, so a view can redraw when it moves.
-pub fn changes() -> u64 {
-    CHANGED.load(Ordering::Relaxed)
+/// The methods the server answers for phone access itself ([`call`]).
+pub const METHODS: &[&str] = &[
+    "phone.status",
+    "phone.configure",
+    "phone.set",
+    "phone.retry",
+    "phone.push",
+];
+
+/// The keys of `Settings` as `phone.json` has them, which `phone.set` takes.
+const SETTING_KEYS: &[&str] = &[
+    "enabled",
+    "allow",
+    "allMethods",
+    "keepAwake",
+    "pushWhenIdle",
+    "pushPreview",
+    "port",
+    "httpsPort",
+];
+
+/// The `phone.*` methods (and `remote.status`, their old name), which the
+/// server answers itself, whether an app is attached or not. They run on
+/// the server's loop, so whatever is slow (`tailscale`, sending pushes)
+/// goes on a thread.
+pub fn call(method: &str, params: &Value) -> Option<Result<Value, String>> {
+    Some(match method {
+        "phone.status" | "remote.status" => Ok(status()),
+        // The whole settings, from the app (its Settings › Phone Access).
+        "phone.configure" => serde_json::from_value::<Settings>(params.clone())
+            .map_err(|e| format!("phone.configure: {e}"))
+            .and_then(|s| apply(s).map(|()| status())),
+        // One setting, from `abromux remote …`; null puts back its default.
+        "phone.set" => (|| {
+            let key = params["key"].as_str().ok_or("phone.set: missing key")?;
+            // A misspelt key would be dropped and the call look done.
+            if !SETTING_KEYS.contains(&key) {
+                return Err(format!(
+                    "phone.set: no setting {key:?} ({})",
+                    SETTING_KEYS.join(", ")
+                ));
+            }
+            let mut v = serde_json::to_value(load()).map_err(|e| e.to_string())?;
+            let value = params.get("value").cloned().unwrap_or(Value::Null);
+            if value.is_null() {
+                let defaults = serde_json::to_value(Settings::default()).unwrap();
+                v[key] = defaults.get(key).cloned().unwrap_or(Value::Null);
+            } else {
+                v[key] = value;
+            }
+            let s: Settings =
+                serde_json::from_value(v).map_err(|e| format!("phone.set {key}: {e}"))?;
+            if s.https_port.is_some_and(|p| ![443, 8443, 10000].contains(&p)) {
+                return Err("tailscale serve takes HTTPS port 443, 8443 or 10000".into());
+            }
+            apply(s).map(|()| status())
+        })(),
+        // Set up `tailscale serve` again (after fixing what was wrong).
+        "phone.retry" => {
+            let cfg = APPLIED.lock().unwrap().clone();
+            if let Some(cfg) = cfg {
+                *TAILNET.lock().unwrap() = None;
+                start_with(cfg);
+            }
+            Ok(status())
+        }
+        "phone.push" => match params["action"].as_str().unwrap_or("list") {
+            "list" => Ok(json!(
+                push::subscriptions()
+                    .iter()
+                    .map(|s| json!({
+                        "endpoint": s.endpoint.split('/').take(3).collect::<Vec<_>>().join("/"),
+                        "added": s.added,
+                    }))
+                    .collect::<Vec<_>>()
+            )),
+            "test" => {
+                let n = push::subscriptions().len();
+                let body = params["body"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Notifications from {} work.", machine()));
+                std::thread::spawn(move || {
+                    push::send_all(&json!({ "title": host().name, "body": body }))
+                });
+                Ok(json!({ "sending": n }))
+            }
+            "clear" => push::clear()
+                .map(|n| json!({ "forgot": n }))
+                .map_err(|e| format!("{e:#}")),
+            a => Err(format!("phone.push: unknown action {a:?} (list, test, clear)")),
+        },
+        _ => return None,
+    })
 }
 
-fn changed() {
-    CHANGED.fetch_add(1, Ordering::Relaxed);
-}
-
-/// The settings changed (Settings, a reload, `abromux remote …`): serve as
-/// they now say, if that's different. Before the app has started serving
-/// (its control socket isn't up yet) this does nothing.
-pub fn apply(r: &RemoteSettings) {
-    let cfg = Config::from(r);
-    let same = match &*APPLIED.lock().unwrap() {
-        None => return,
-        Some(old) => *old == cfg,
-    };
-    if !same {
-        start(r);
+/// Save the settings and serve as they now say, if that's different.
+fn apply(s: Settings) -> Result<(), String> {
+    if load() != s {
+        save(&s)?;
     }
-}
-
-/// Serve phones as the settings say: stop what ran before, and listen
-/// again if it's enabled. At launch, and from `apply`.
-pub fn start(r: &RemoteSettings) {
-    start_with(Config::from(r));
-}
-
-/// Set up `tailscale serve` again, as the settings are (Settings' "Try
-/// Again" after fixing what was wrong).
-pub fn retry() {
-    let cfg = APPLIED.lock().unwrap().clone();
-    if let Some(cfg) = cfg {
-        *TAILNET.lock().unwrap() = None;
+    let cfg = Config::from(&s);
+    let same = APPLIED.lock().unwrap().as_ref() == Some(&cfg);
+    if !same {
         start_with(cfg);
     }
+    Ok(())
 }
 
+/// What this machine is called in messages: `this Mac`, or its tailnet name.
+fn machine() -> String {
+    if cfg!(target_os = "macos") {
+        "this Mac".into()
+    } else {
+        TAILNET
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(h, _)| h.split('.').next().unwrap_or(h).to_string())
+            .unwrap_or_else(|| "this server".into())
+    }
+}
+
+/// Serve phones as `cfg` says: stop what ran before, and listen again if
+/// it's enabled.
 fn start_with(cfg: Config) {
     let old = APPLIED.lock().unwrap().replace(cfg.clone());
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    changed();
     // Wake the old listener so it sees it's done.
     if let Some(old) = RUNNING.lock().unwrap().take() {
         let _ = TcpStream::connect(("127.0.0.1", old.port));
@@ -260,20 +460,36 @@ fn start_with(cfg: Config) {
     if let Some(old) = old.filter(|o| {
         o.enabled && (!cfg.enabled || o.port != cfg.port || o.https_port != cfg.https_port)
     }) {
+        *UNSERVED.lock().unwrap() = None;
         std::thread::spawn(move || {
-            if let Err(e) = unserve(&old) {
-                eprintln!("abromux remote: {e}");
+            let r = unserve(&old);
+            if let Err(e) = &r {
+                eprintln!("abromux phone: {e}");
             }
+            *UNSERVED.lock().unwrap() = Some(r);
         });
     }
     if !cfg.enabled {
         return;
     }
-    let listener = match TcpListener::bind(("127.0.0.1", cfg.port)) {
+    // The old listener may not have let go of the port yet: a moment for it.
+    let bind = || {
+        let mut tries = 0;
+        loop {
+            match TcpListener::bind(("127.0.0.1", cfg.port)) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
+    };
+    let listener = match bind() {
         Ok(l) => l,
         Err(e) => {
             let error = format!("can't listen on 127.0.0.1:{}: {e}", cfg.port);
-            eprintln!("abromux remote: {error}");
+            eprintln!("abromux phone: {error}");
             *RUNNING.lock().unwrap() = Some(Running {
                 port: cfg.port,
                 since: Instant::now(),
@@ -303,40 +519,62 @@ fn start_with(cfg: Config) {
             }
         });
     }
-    // On the tailnet: this Mac's name and owner, and `tailscale serve`.
+    // On the tailnet: this machine's name and owner, and `tailscale serve`.
     {
         let cfg = cfg.clone();
         std::thread::spawn(move || {
             let result = match tailscale::me() {
                 Ok(me) => {
                     *TAILNET.lock().unwrap() = Some((me.host, me.login));
-                    ensure_served(&cfg)
+                    ensure_served(&cfg).map_err(|e| operator_hint(&e))
                 }
                 Err(e) => Err(format!("{e:#}")),
             };
             if let Err(e) = &result {
-                eprintln!("abromux remote: {e}");
+                eprintln!("abromux phone: {e}");
             }
             if current(generation)
                 && let Some(r) = RUNNING.lock().unwrap().as_mut()
             {
                 r.serve = Some(result);
             }
-            changed();
         });
     }
     std::thread::spawn(move || watch(&cfg, generation));
 }
 
-/// `remote.status`: whether it's listening, and who's connected.
+/// On Linux, `tailscale serve` is root's unless the user is the
+/// operator: say how.
+fn operator_hint(e: &str) -> String {
+    if cfg!(target_os = "linux") && (e.contains("Access denied") || e.contains("permission")) {
+        let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
+        format!("{e}. Let this user set up tailscale serve: sudo tailscale set --operator={user}")
+    } else {
+        e.to_string()
+    }
+}
+
+/// `phone.status`: the settings, whether it's serving, and who's connected.
 pub fn status() -> Value {
     let cfg = APPLIED.lock().unwrap().clone().unwrap_or_default();
     let running = RUNNING.lock().unwrap();
     let serve = running.as_ref().and_then(|r| r.serve.clone());
+    let tailnet = TAILNET.lock().unwrap().clone();
+    let url = tailnet.as_ref().map(|(host, _)| {
+        if cfg.https_port == 443 {
+            format!("https://{host}/")
+        } else {
+            format!("https://{host}:{}/", cfg.https_port)
+        }
+    });
     json!({
+        "name": host().name,
+        "settings": load(),
         "enabled": cfg.enabled,
-        "url": cfg.enabled.then(|| cfg.url()).flatten(),
-        "owner": TAILNET.lock().unwrap().as_ref().map(|(_, login)| login.clone()),
+        "port": cfg.port,
+        "https_port": cfg.https_port,
+        "url": url.filter(|_| cfg.enabled),
+        "owner": tailnet.map(|(_, login)| login),
         "listening": running.as_ref().filter(|r| r.error.is_none()).map(|r| format!("127.0.0.1:{}", r.port)),
         "error": running.as_ref().and_then(|r| r.error.clone()),
         "serve": match &serve {
@@ -352,7 +590,38 @@ pub fn status() -> Value {
         "keep_awake": cfg.keep_awake,
         "awake": awake::held(),
         "push_subscriptions": push::subscriptions().len(),
+        "unserved": match &*UNSERVED.lock().unwrap() {
+            None => Value::Null,
+            Some(Ok(())) => json!(true),
+            Some(Err(e)) => json!(e),
+        },
     })
+}
+
+/// An HTTP request on the `--tailnet` listener (apps' port, 7297): the
+/// phone app is at its own address; send the browser there.
+pub fn tailnet_page(conn: &TcpStream) {
+    if http::read(conn).is_err() {
+        return;
+    }
+    // Before `init` (the listener starts first) there's nothing to send
+    // it to, and nothing here may install the stand-in `host()`.
+    let enabled = APPLIED.lock().unwrap().as_ref().is_some_and(|c| c.enabled);
+    let url = enabled.then(|| status()["url"].as_str().map(String::from)).flatten();
+    let _ = match url {
+        Some(url) => http::respond(
+            conn,
+            302,
+            "text/plain; charset=utf-8",
+            &[("Location", &url)],
+            format!("The phone app is at {url}\n").as_bytes(),
+        ),
+        None => http::refuse(
+            conn,
+            404,
+            "Phone access is off on this server. Turn it on with `abromux remote enable`.",
+        ),
+    };
 }
 
 /// One HTTP request (or WebSocket) from `tailscale serve`.
@@ -374,7 +643,7 @@ fn route(
             &format!(
                 "Open {} on a device signed in to your tailnet.",
                 cfg.url()
-                    .unwrap_or_else(|| "this Mac's Tailscale address".into())
+                    .unwrap_or_else(|| "this machine's Tailscale address".into())
             ),
         );
     };
@@ -383,7 +652,8 @@ fn route(
             &stream,
             403,
             &format!(
-                "{login} isn't allowed. On the Mac: Settings › Phone Access, or abromux remote allow {login}"
+                "{login} isn't allowed. On {}: abromux remote allow {login}",
+                machine()
             ),
         );
     }
@@ -408,8 +678,8 @@ fn route(
             &stream,
             200,
             &json!({
-                "app": crate::channel::app_name(),
-                "version": env!("ABROMUX_VERSION"),
+                "app": host().name,
+                "version": host().version,
                 "host": tailnet().map(|(host, _)| host),
                 "login": login,
                 "push_key": push::public_key().ok(),
@@ -433,8 +703,8 @@ fn route(
         }
         ("POST", "/api/push/test") => {
             let sent = push::send_all(&json!({
-                "title": crate::channel::app_name(),
-                "body": "Notifications from this Mac work.",
+                "title": host().name,
+                "body": format!("Notifications from {} work.", machine()),
             }));
             http::json(&stream, 200, &json!({ "ok": sent > 0, "sent": sent }))
         }
@@ -456,7 +726,7 @@ fn route(
 }
 
 /// The request's `Origin` is this page: `https://` and the host it was
-/// asked for (or this Mac's tailnet name).
+/// asked for (or this machine's tailnet name).
 fn same_origin(req: &http::Request) -> bool {
     let Some(origin) = req.header("origin") else {
         return false;
@@ -475,7 +745,8 @@ fn same_origin(req: &http::Request) -> bool {
 
 /// Whether a phone may call `method`.
 pub fn allowed(method: &str, all: bool) -> bool {
-    if method.starts_with("remote.") || method == "agent.report" {
+    if method.starts_with("remote.") || method.starts_with("phone.") || method == "agent.report"
+    {
         return false;
     }
     if all {
@@ -501,7 +772,7 @@ pub fn allowed(method: &str, all: bool) -> bool {
     PREFIXES.iter().any(|p| method.starts_with(p)) || METHODS.contains(&method)
 }
 
-/// A WebSocket from the phone app, until it closes or `start` runs again.
+/// A WebSocket from the phone app, until it closes or serving restarts.
 fn session(stream: TcpStream, cfg: &Config, generation: u64) {
     let Ok(write_half) = stream.try_clone() else {
         return;
@@ -509,12 +780,12 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
     let writer = ws::Writer::new(write_half);
     let mut reader = ws::Reader::new(BufReader::new(stream), writer.clone());
     CLIENTS.fetch_add(1, Ordering::Relaxed);
-    changed();
-    // Who this phone is to the terminals it sizes (size_owner.rs). Set
-    // here on every request, so a phone can't speak for another.
+    // Who this phone is to the terminals it sizes. Set here on every
+    // request, so a phone can't speak for another.
     let client = format!("phone:{}", NEXT_CLIENT.fetch_add(1, Ordering::Relaxed) + 1);
     let visible = Arc::new(AtomicBool::new(false));
     let subs: Arc<Mutex<HashMap<u64, UnixStream>>> = Arc::default();
+    let inputs: Arc<alone::Inputs> = Arc::default();
     let done = Arc::new(AtomicBool::new(false));
     {
         // Pings keep proxies and the phone's network from timing it out,
@@ -569,8 +840,16 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
         if let Some(p) = params.as_object_mut() {
             p.insert("client".into(), json!(client));
         }
-        let req = json!({ "id": 1, "method": method, "params": params });
         let (writer, subs) = (writer.clone(), subs.clone());
+        // No app on this machine: the server's terminals, streamed here.
+        if !local_app() && alone::METHODS.contains(&method) {
+            let (method, inputs) = (method.to_string(), inputs.clone());
+            std::thread::spawn(move || {
+                alone::relay(&method, &params, &id, &writer, &subs, &inputs)
+            });
+            continue;
+        }
+        let req = json!({ "id": 1, "method": method, "params": params });
         let sub = matches!(method, "events.subscribe" | "surface.stream");
         std::thread::spawn(move || relay(req, id, sub, &writer, &subs));
     }
@@ -579,7 +858,6 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
         VISIBLE.fetch_sub(1, Ordering::Relaxed);
     }
     CLIENTS.fetch_sub(1, Ordering::Relaxed);
-    changed();
     for (_, s) in subs.lock().unwrap().drain() {
         let _ = s.shutdown(std::net::Shutdown::Both);
     }
@@ -598,7 +876,7 @@ fn relay(
     let fail = |e: String| {
         let _ = writer.text(&json!({ "id": id, "ok": false, "error": e }).to_string());
     };
-    let mut conn = match UnixStream::connect(ipc::socket_path()) {
+    let mut conn = match UnixStream::connect(&host().control) {
         Ok(c) => c,
         Err(e) => return fail(format!("abromux isn't answering: {e}")),
     };
@@ -639,12 +917,53 @@ fn relay(
     }
 }
 
-/// While serving: notifications to phones, and the Mac kept awake while
-/// agents work.
+/// One request on the control socket: its result.
+fn control_call(method: &str, params: Value) -> Result<Value, String> {
+    let mut conn = UnixStream::connect(&host().control).map_err(|e| e.to_string())?;
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+    writeln!(conn, "{}", json!({ "id": 1, "method": method, "params": params }))
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(conn)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if v["ok"] == true {
+        Ok(v["result"].clone())
+    } else {
+        Err(v["error"].as_str().unwrap_or("failed").to_string())
+    }
+}
+
+/// The settings serving now, for what the server tells phones itself.
+fn applied() -> Option<Config> {
+    APPLIED.lock().unwrap().clone().filter(|c| c.enabled)
+}
+
+/// A notification the server took itself (no app on this machine to
+/// show it): to the phones. `ev` is as the app's `notification` event is
+/// (`title`, `body`, `surface`, `workspace`). Called on the server's loop,
+/// so the work (naming the workspace asks the control socket) is a thread's.
+pub fn notified(ev: Value) {
+    if local_app() {
+        return;
+    }
+    let Some(cfg) = applied() else { return };
+    std::thread::spawn(move || notify(&cfg, &ev));
+}
+
+/// While serving: the app's notifications to phones, and a Mac kept awake
+/// while agents work. Only an app on this machine has events to follow;
+/// without one, the server sends what it takes itself (`notified`).
 fn watch(cfg: &Config, generation: u64) {
     let mut last_check = Instant::now() - Duration::from_secs(3600);
     while current(generation) {
-        let Ok(mut conn) = UnixStream::connect(ipc::socket_path()) else {
+        if !local_app() {
+            awake::set(false);
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let Ok(mut conn) = UnixStream::connect(&host().control) else {
             std::thread::sleep(Duration::from_secs(2));
             continue;
         };
@@ -656,10 +975,26 @@ fn watch(cfg: &Config, generation: u64) {
         let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
         let mut reader = BufReader::new(conn);
         let mut line = String::new();
+        // Its answer first: refused (the app went in between), try again.
+        match reader.read_line(&mut line) {
+            Ok(n) if n > 0 => {}
+            _ => {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        }
+        if serde_json::from_str::<Value>(&line).map_or(true, |v| v["ok"] != true) {
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
         loop {
             if !current(generation) {
                 awake::set(false);
                 return;
+            }
+            // The app left (or another took its place): start over.
+            if !local_app() {
+                break;
             }
             if cfg.keep_awake && last_check.elapsed() >= Duration::from_secs(30) {
                 last_check = Instant::now();
@@ -702,7 +1037,7 @@ fn watch(cfg: &Config, generation: u64) {
 
 /// Some agent is working: a workspace shows a "Running" agent pill.
 fn agent_working() -> bool {
-    ipc::call("workspace.list", json!({}))
+    control_call("workspace.list", json!({}))
         .ok()
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
@@ -711,7 +1046,7 @@ fn agent_working() -> bool {
         .any(|s| s["value"] == "Running")
 }
 
-/// A notification in the app, to the phones, if nobody's looking at either.
+/// A notification, to the phones, if nobody's looking at either.
 fn notify(cfg: &Config, ev: &Value) {
     if VISIBLE.load(Ordering::Relaxed) > 0 {
         return;
@@ -720,7 +1055,7 @@ fn notify(cfg: &Config, ev: &Value) {
         return;
     }
     let workspace = ev["workspace"].as_str().unwrap_or_default();
-    let name = ipc::call("workspace.list", json!({}))
+    let name = control_call("workspace.list", json!({}))
         .ok()
         .and_then(|v| {
             v.as_array()?
@@ -758,13 +1093,14 @@ fn idle_secs() -> Option<u64> {
     Some(ns / 1_000_000_000)
 }
 
+/// A headless host has nobody at its keyboard.
 #[cfg(not(target_os = "macos"))]
 fn idle_secs() -> Option<u64> {
     None
 }
 
-/// Keeping the Mac from idle sleep: `caffeinate -i` for as long as it's
-/// held, tied to the app (`-w`), so it can't outlive it.
+/// Keeping a Mac from idle sleep: `caffeinate -i` for as long as it's held,
+/// tied to the server (`-w`), so it can't outlive it.
 mod awake {
     use std::{process::Child, sync::Mutex};
 
@@ -805,220 +1141,27 @@ mod awake {
     }
 }
 
-// ---- the CLI ---------------------------------------------------------------
-
-/// `abromux remote …`.
-pub fn cli(
-    pos: &[String],
-    opts: &serde_json::Map<String, Value>,
-    as_json: bool,
-) -> Result<(), String> {
-    let sub = pos.first().map(String::as_str).unwrap_or("status");
-    let arg = pos.get(1).map(String::as_str);
-    let port = |name: &str| -> Result<Option<u16>, String> {
-        match opts.get(name) {
-            Some(Value::String(p)) => p
-                .parse()
-                .map(Some)
-                .map_err(|_| format!("--{name} needs a port number")),
-            _ => Ok(None),
-        }
-    };
-    // A change to the config file, then the running app told to apply it.
-    let edit = |key: &[&str], value: Option<Value>| -> Result<Config, String> {
-        let s = crate::settings::edit(key, value)?;
-        let _ = ipc::call("remote.reload", json!({}));
-        Ok(Config::from(&s.remote))
-    };
-    let mut cfg = load()?;
-    match sub {
-        "status" => {
-            let app = ipc::call("remote.status", json!({})).ok();
-            let serving = tailscale::serving(cfg.https_port);
-            if as_json {
-                let v = json!({
-                    "config": cfg,
-                    "url": cfg.url(),
-                    "app": app,
-                    "serve": serving.as_ref().ok().cloned().flatten(),
-                    "serve_error": serving.as_ref().err().map(|e| e.to_string()),
-                });
-                println!("{}", serde_json::to_string_pretty(&v).unwrap());
-                return Ok(());
-            }
-            if !cfg.enabled {
-                println!(
-                    "Phone access is off. Turn it on in Settings › Phone Access, or with `abromux remote enable`."
-                );
-                return Ok(());
-            }
-            println!("Phone access: on");
-            match cfg.url() {
-                Some(url) => println!("  URL:     {url}"),
-                None => println!("  URL:     unknown (is Tailscale running?)"),
-            }
-            let owner = tailnet().map(|(_, login)| login);
-            println!(
-                "  allowed: {}",
-                owner
-                    .iter()
-                    .chain(&cfg.allow)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            match &serving {
-                Ok(Some(to)) if *to == cfg.proxy_target() => {
-                    println!("  tailscale serve: :{} → {to}", cfg.https_port)
-                }
-                Ok(Some(to)) => println!(
-                    "  tailscale serve: :{} goes to {to}, not abromux",
-                    cfg.https_port
-                ),
-                Ok(None) => println!(
-                    "  tailscale serve: not serving :{} (the app sets it up when it starts)",
-                    cfg.https_port
-                ),
-                Err(e) => println!("  tailscale serve: {e}"),
-            }
-            match app {
-                Some(a) if a["error"].is_string() => {
-                    println!("  app:     {}", a["error"].as_str().unwrap())
-                }
-                Some(a) => println!(
-                    "  app:     listening on {}, {} phone(s) connected{}",
-                    a["listening"].as_str().unwrap_or("?"),
-                    a["clients"],
-                    if a["awake"] == true {
-                        ", keeping the Mac awake (an agent is working)"
-                    } else {
-                        ""
-                    }
-                ),
-                None => println!("  app:     {} isn't running", crate::channel::app_name()),
-            }
-            println!("  notifications: {} phone(s)", push::subscriptions().len());
-            Ok(())
-        }
-        "enable" | "on" => {
-            tailscale::me().map_err(|e| format!("{e:#}"))?;
-            if let Some(p) = port("port")? {
-                cfg = edit(&["remote", "port"], Some(json!(p)))?;
-            }
-            if let Some(p) = port("https-port")? {
-                if ![443, 8443, 10000].contains(&p) {
-                    return Err("--https-port: tailscale serve takes 443, 8443 or 10000".into());
-                }
-                cfg = edit(&["remote", "httpsPort"], Some(json!(p)))?;
-            }
-            ensure_served(&cfg)?;
-            cfg = edit(&["remote", "enabled"], Some(json!(true)))?;
-            pair(&cfg);
-            Ok(())
-        }
-        "disable" | "off" => {
-            unserve(&cfg)?;
-            edit(&["remote", "enabled"], None)?;
-            println!("Phone access is off.");
-            Ok(())
-        }
-        "pair" | "qr" | "url" => {
-            if !cfg.enabled {
-                return Err("phone access is off; turn it on with `abromux remote enable`".into());
-            }
-            pair(&cfg);
-            Ok(())
-        }
-        "allow" | "deny" => {
-            let login = arg.ok_or_else(|| format!("remote {sub}: missing <login>"))?;
-            let mut allow = cfg.allow.clone();
-            allow.retain(|a| !a.eq_ignore_ascii_case(login));
-            if sub == "allow" {
-                allow.push(login.to_string());
-            }
-            cfg = edit(
-                &["remote", "allow"],
-                (!allow.is_empty()).then(|| json!(allow)),
-            )?;
-            let owner = tailnet().map(|(_, login)| login);
-            println!(
-                "Allowed: {}",
-                owner
-                    .iter()
-                    .chain(&cfg.allow)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            Ok(())
-        }
-        "push" => match arg.unwrap_or("list") {
-            "test" => {
-                let sent = push::send_all(&json!({
-                    "title": crate::channel::app_name(),
-                    "body": "Notifications from this Mac work.",
-                }));
-                println!("Sent to {sent} phone(s).");
-                Ok(())
-            }
-            "clear" => {
-                let n = push::clear().map_err(|e| format!("{e:#}"))?;
-                println!("Forgot {n} phone(s).");
-                Ok(())
-            }
-            "list" => {
-                for s in push::subscriptions() {
-                    println!(
-                        "{}",
-                        s.endpoint.split('/').take(3).collect::<Vec<_>>().join("/")
-                    );
-                }
-                Ok(())
-            }
-            s => Err(format!("remote push: unknown {s:?} (list, test, clear)")),
-        },
-        s => Err(format!(
-            "remote: unknown subcommand {s:?} (status, enable, disable, pair, allow, deny, push)"
-        )),
-    }
-}
-
-/// The URL, as text and as a QR code to scan with the phone's camera.
-fn pair(cfg: &Config) {
-    let Some(url) = cfg.url() else {
-        println!(
-            "Phone access is on, but this Mac's tailnet name is unknown: is Tailscale running?"
-        );
-        return;
-    };
-    if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
-        let art = code
-            .render::<qrcode::render::unicode::Dense1x2>()
-            .dark_color(qrcode::render::unicode::Dense1x2::Light)
-            .light_color(qrcode::render::unicode::Dense1x2::Dark)
-            .quiet_zone(true)
-            .build();
-        println!("{art}");
-    }
-    println!("Phone access is on: {url}");
-    println!();
-    let who: Vec<String> = tailnet()
-        .map(|(_, login)| login)
-        .into_iter()
-        .chain(cfg.allow.iter().cloned())
-        .collect();
-    println!(
-        "On the phone (signed in to Tailscale as {}):",
-        who.join(" or ")
-    );
-    println!("  1. Scan the code, or open the URL in Safari.");
-    println!("  2. Share → Add to Home Screen, then open abromux from there.");
-    println!("  3. Open Notifications in the app and tap Turn On Alerts.");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `phone.set` takes every setting, and only those.
+    #[test]
+    fn setting_keys_are_the_settings() {
+        let all = Settings {
+            port: Some(1),
+            https_port: Some(443),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(all).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut want = SETTING_KEYS.to_vec();
+        keys.sort();
+        want.sort();
+        assert_eq!(keys, want);
+        let r = call("phone.set", &json!({ "key": "pushWhenIdel", "value": 5 }));
+        assert!(r.unwrap().unwrap_err().contains("no setting"));
+    }
 
     fn req(headers: &[(&str, &str)]) -> http::Request {
         http::Request {
@@ -1054,12 +1197,14 @@ mod tests {
             "app.quit",
             "agent.report",
             "remote.reload",
+            "phone.set",
             "debug.input",
         ] {
             assert!(!allowed(m, false), "{m}");
         }
         assert!(allowed("browser.eval", true));
         assert!(!allowed("remote.reload", true));
+        assert!(!allowed("phone.configure", true));
     }
 
     #[test]
@@ -1098,15 +1243,26 @@ mod tests {
     }
 
     #[test]
-    fn ports_default_per_app() {
+    fn ports_default_per_channel() {
         let cfg = Config::default();
         assert!(!cfg.enabled);
         assert!([7298, 7299].contains(&cfg.port));
-        let set = Config::from(&RemoteSettings {
+        let set = Config::from(&Settings {
             port: Some(9000),
             https_port: Some(443),
-            ..RemoteSettings::default()
+            ..Settings::default()
         });
         assert_eq!((set.port, set.https_port), (9000, 443));
+    }
+
+    #[test]
+    fn settings_read_the_macs_remote_section() {
+        // The app sends its config file's "remote" as it is.
+        let s: Settings = serde_json::from_value(json!({
+            "enabled": true, "allow": ["a@b.c"], "pushWhenIdle": 0, "httpsPort": 443
+        }))
+        .unwrap();
+        assert!(s.enabled && s.keep_awake && s.push_preview);
+        assert_eq!((s.push_when_idle, s.https_port), (0, Some(443)));
     }
 }

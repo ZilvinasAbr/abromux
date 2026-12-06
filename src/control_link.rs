@@ -149,6 +149,12 @@ impl Link {
         self.proposed.lock().unwrap().clear();
     }
 
+    /// The views followed the client changes up to `seq`: the server
+    /// needn't keep them for the next app any more.
+    pub fn followed(&self, seq: u64) {
+        self.send(&json!({ "op": "followed", "seq": seq }));
+    }
+
     pub fn is_up(&self) -> bool {
         self.up.load(Ordering::Relaxed)
     }
@@ -355,7 +361,16 @@ fn connect(target: &Target) -> Result<(BufReader<UnixStream>, UnixStream), Strin
         }
         _ => {}
     }
-    let app = ask(json!({ "op": "app", "owner": abromux_term::remote::owner() }))?;
+    // `local`: this machine's server (the phone's calls are this app's to
+    // answer there), not one reached over ssh or the tailnet.
+    let local = matches!(target, Target::Local(_));
+    // `acks`: it says which client changes its views followed (`followed`).
+    let app = ask(json!({
+        "op": "app",
+        "owner": abromux_term::remote::owner(),
+        "local": local,
+        "acks": true,
+    }))?;
     if app["ok"] != true {
         return Err(app["error"].as_str().unwrap_or("refused").to_string());
     }
