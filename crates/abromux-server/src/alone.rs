@@ -32,6 +32,8 @@ pub const METHODS: &[&str] = &[
     "notification.clear",
     "action.list",
     "action.run",
+    "folder.create",
+    "folder.clean_up",
     "surface.chat",
     "phone.term",
 ];
@@ -43,7 +45,7 @@ pub fn from_phone(params: &Value) -> bool {
         .is_some_and(|c| c.starts_with("phone:"))
 }
 
-fn num(r: &str, kind: &str) -> Option<u64> {
+pub(crate) fn num(r: &str, kind: &str) -> Option<u64> {
     r.strip_prefix(kind)?.strip_prefix(':')?.parse().ok()
 }
 
@@ -119,8 +121,26 @@ impl Server {
             // The server keeps notifications as they came; read or not is
             // the app's to track.
             "notification.mark_read" | "notification.clear" => Ok(json!({ "ok": true })),
-            // init.lua's actions are the app's.
-            "action.list" => Ok(json!([])),
+            // init.lua's actions are the app's; workspace folders are the
+            // server's commands (commands.rs), listed as the app lists
+            // its built-in ones.
+            "action.list" => Ok(json!([
+                { "name": "new_workspace_folder", "builtin": true },
+                { "name": "clean_up_workspace_folder", "builtin": true },
+            ])),
+            "folder.create" => self.command(
+                "command.run",
+                &json!({
+                    "command": "workspace.folder.new",
+                    "input": p["name"].as_str().map(String::from)
+                        .unwrap_or_else(abromux_core::folder::random_name),
+                    "focus": p["focus"],
+                }),
+            ),
+            "folder.clean_up" => self.command(
+                "command.run",
+                &json!({ "command": "workspace.folder.clean_up", "workspace": p["workspace"] }),
+            ),
             "action.run" | "surface.chat" => Err(NEEDS_APP.into()),
             "workspace.create" => self.new_workspace(p),
             "surface.create" => self.new_tab(p),
@@ -275,7 +295,7 @@ impl Server {
         (w, s, p)
     }
 
-    fn change(&mut self, events: Vec<Event>) {
+    pub(crate) fn change(&mut self, events: Vec<Event>) {
         let stamped = self.state.commit(events, Source::Client);
         self.publish(&stamped);
         // An app linked from another machine follows, as it does a client's;
@@ -337,7 +357,7 @@ impl Server {
     }
 
     /// `workspace.create`: a workspace on this server, with a shell.
-    fn new_workspace(&mut self, p: &Value) -> Result<Value, String> {
+    pub(crate) fn new_workspace(&mut self, p: &Value) -> Result<Value, String> {
         let (wid, sid, pid) = self.next_ids();
         let cwd = p["cwd"]
             .as_str()
@@ -388,7 +408,7 @@ impl Server {
 
     /// `surface.create`: a terminal tab (`claude`: one running Claude Code)
     /// in a workspace's pane.
-    fn new_tab(&mut self, p: &Value) -> Result<Value, String> {
+    pub(crate) fn new_tab(&mut self, p: &Value) -> Result<Value, String> {
         let kind = p["type"].as_str().unwrap_or("terminal");
         let command = match kind {
             "terminal" => p["command"].as_str().map(String::from),
@@ -420,7 +440,10 @@ impl Server {
             return Err("that workspace is on another machine: a tab there needs the AbroMux app".into());
         }
         let wid = w.id;
-        let cwd = w.cwd.clone();
+        let cwd = p["cwd"]
+            .as_str()
+            .map(String::from)
+            .or_else(|| w.cwd.clone());
         let id = self.new_term(wid, sid, cwd.as_deref(), command.as_deref())?;
         let mut w = self.state.model.workspaces[wi].clone();
         let tab = Tab {
@@ -467,7 +490,7 @@ impl Server {
 
     /// `surface.close`: its terminal ends, and the tab goes (the workspace
     /// too, with its last tab).
-    fn close_tab(&mut self, p: &Value) -> Result<Value, String> {
+    pub(crate) fn close_tab(&mut self, p: &Value) -> Result<Value, String> {
         let s = p["surface"].as_str().ok_or("missing surface")?;
         let (_, tab) = self.find_tab(s).ok_or_else(|| format!("no surface {s}"))?;
         if let Some(id) = &tab.held

@@ -1113,3 +1113,138 @@ fn an_ending_program_doesnt_hold_the_server_up() {
         }
     }
 }
+
+/// The palette's commands are the server's: listed for where the caller
+/// is and run here, with no app; workspace folders among them (a phone's
+/// New Workspace Folder and Clean Up on a host with no app).
+#[test]
+fn the_server_runs_the_palettes_commands() {
+    let root = std::env::temp_dir().join(format!("abx-cmd-ws-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    // SAFETY: only this test reads it.
+    unsafe { std::env::set_var("ABROMUX_WORKSPACES_DIR", &root) };
+    let (_sock, control) = server_with_control("commands");
+    let phone = |method: &str, mut p: Value| {
+        p["client"] = json!("phone:t");
+        ctl(&control, method, p)
+    };
+    let ids = |list: &Value| -> Vec<String> {
+        list["result"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list}"))
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let none = phone("command.list", json!({}));
+    assert!(ids(&none).contains(&"workspace.new".to_string()), "{none}");
+    assert!(!ids(&none).contains(&"tab.close".to_string()), "{none}");
+
+    let made = phone(
+        "command.run",
+        json!({ "command": "workspace.new", "focus": false }),
+    );
+    let w = made["result"]["ref"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{made}"))
+        .to_string();
+    let s = made["result"]["surface"].as_str().unwrap().to_string();
+    let here = phone("command.list", json!({ "workspace": w, "surface": s }));
+    for want in ["workspace.rename", "tab.new", "tab.close", "terminal.clear"] {
+        assert!(ids(&here).contains(&want.to_string()), "{want}: {here}");
+    }
+    // What needs input says so, and doesn't run without it.
+    let refused = phone(
+        "command.run",
+        json!({ "command": "workspace.rename", "workspace": w }),
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+    let ok = phone(
+        "command.run",
+        json!({ "command": "workspace.rename", "workspace": w, "input": "Renamed" }),
+    );
+    assert_eq!(ok["ok"], true, "{ok}");
+    let ok = phone(
+        "command.run",
+        json!({ "command": "workspace.group", "workspace": w, "input": "Mine" }),
+    );
+    assert_eq!(ok["ok"], true, "{ok}");
+    let tree = phone("workspace.tree", json!({ "workspace": w }));
+    assert_eq!(tree["result"][0]["name"], "Renamed", "{tree}");
+    assert_eq!(tree["result"][0]["group"], "group:1", "{tree}");
+    let unknown = phone("command.run", json!({ "command": "nope" }));
+    assert_eq!(unknown["ok"], false, "{unknown}");
+
+    // A workspace folder, made and cleaned up from the phone's calls.
+    let listed = phone("action.list", json!({}));
+    assert!(
+        listed.to_string().contains("new_workspace_folder"),
+        "{listed}"
+    );
+    let f = phone(
+        "folder.create",
+        json!({ "name": "fix login", "focus": false }),
+    );
+    let fw = f["result"]["ref"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{f}"))
+        .to_string();
+    let tree = phone("workspace.tree", json!({ "workspace": fw }));
+    let home = tree["result"][0]["home"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{tree}"))
+        .to_string();
+    assert!(Path::new(&home).starts_with(&root), "{home}");
+    assert!(Path::new(&home).join("AGENTS.md").is_file());
+    let listed = phone("command.list", json!({ "workspace": fw }));
+    assert!(
+        ids(&listed).contains(&"workspace.folder.clean_up".to_string()),
+        "{listed}"
+    );
+    let c = phone("folder.clean_up", json!({ "workspace": fw }));
+    assert_eq!(c["ok"], true, "{c}");
+    assert!(Path::new(&home).join(".abromux/cleanup.md").is_file());
+    let tree = phone("workspace.tree", json!({ "workspace": fw }));
+    let tabs = &tree["result"][0]["panes"][0]["surfaces"];
+    assert_eq!(tabs.as_array().map(Vec::len), Some(2), "{tree}");
+
+    let gone = phone(
+        "command.run",
+        json!({ "command": "workspace.close", "workspace": w }),
+    );
+    assert_eq!(gone["ok"], true, "{gone}");
+    let all = phone("workspace.tree", json!({ "all": true }));
+    assert!(!all.to_string().contains("Renamed"), "{all}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// With the app attached, a command still runs in the server, and the app
+/// follows what it changed.
+#[test]
+fn the_app_follows_a_command() {
+    let (sock, control) = server_with_control("cmd-app");
+    let made = ctl(
+        &control,
+        "command.run",
+        json!({ "command": "workspace.new", "focus": false, "client": "phone:t" }),
+    );
+    let w = made["result"]["ref"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{made}"))
+        .to_string();
+    let (mut link, _lw) = app_link(&sock);
+    let ok = ctl(
+        &control,
+        "command.run",
+        json!({ "command": "workspace.rename", "workspace": w, "input": "From the phone" }),
+    );
+    assert_eq!(ok["ok"], true, "{ok}");
+    // (What the server made before it attached comes first, replayed.)
+    let applied = loop {
+        let a = next_msg(&mut link, "applied");
+        if a.to_string().contains("From the phone") {
+            break a;
+        }
+    };
+    assert_eq!(applied["from"], "client", "{applied}");
+}

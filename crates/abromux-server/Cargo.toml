@@ -29,8 +29,8 @@ portable-pty = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Phone access (src/phone/): Web Push's P-256, HKDF and AES-128-GCM
-# (RFC 8291/8292).
-p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "std"] }
+# (RFC 8291/8292), and APNs' ES256 provider token from a .p8 key.
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "std", "pkcs8", "pem"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"

@@ -334,6 +334,18 @@ fn with_no_app_the_server_answers_the_phone() {
         }
         String::from_utf8_lossy(&seen).contains("from-the-phone-42")
     });
+    // Keys typed fast, each its own call without waiting: they arrive in
+    // the order they were typed.
+    for (i, ch) in "echo in-order-$((2*3))\r".chars().enumerate() {
+        ws.send(&json!({ "id": 9000 + i, "method": "surface.send_text",
+                         "params": { "surface": surface, "text": ch.to_string(), "raw": true } }));
+    }
+    until(&mut ws, stream, |d| {
+        if let Some(o) = d["output"].as_str() {
+            seen.extend(b64.decode(o).unwrap());
+        }
+        String::from_utf8_lossy(&seen).contains("in-order-6")
+    });
 
     // Tabs [first, b, c] with b active: closing the first keeps b active.
     let b = ws.call("surface.create", json!({ "workspace": wref, "type": "terminal" }));
@@ -361,8 +373,28 @@ fn with_no_app_the_server_answers_the_phone() {
     let tree = ws.call("workspace.tree", json!({ "workspace": wref }));
     assert_eq!(tree["result"][0]["panes"][0]["surfaces"].as_array().unwrap().len(), 1, "{tree}");
 
-    // What only the app does says so.
-    assert_eq!(ws.call("action.list", json!({}))["result"], json!([]));
+    // Workspace folders are the server's (its commands); init.lua's
+    // actions aren't.
+    let names: Vec<Value> = ws.call("action.list", json!({}))["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].clone())
+        .collect();
+    assert_eq!(
+        names,
+        vec![json!("new_workspace_folder"), json!("clean_up_workspace_folder")]
+    );
+    // The palette's commands, from the phone.
+    let list = ws.call("command.list", json!({ "workspace": wref }));
+    assert!(list.to_string().contains("\"tab.new\""), "{list}");
+    let renamed = ws.call(
+        "command.run",
+        json!({ "command": "workspace.rename", "workspace": wref, "input": "Phone named" }),
+    );
+    assert_eq!(renamed["ok"], true, "{renamed}");
+    let tree = ws.call("workspace.tree", json!({ "workspace": wref }));
+    assert_eq!(tree["result"][0]["name"], "Phone named", "{tree}");
     let browser = ws.call("surface.create", json!({ "workspace": wref, "type": "browser" }));
     assert!(browser["error"].as_str().unwrap().contains("AbroMux app"), "{browser}");
 

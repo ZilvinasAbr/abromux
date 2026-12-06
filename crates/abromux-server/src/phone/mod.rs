@@ -36,8 +36,10 @@
 //! `push.json` beside it.
 
 mod alone;
+pub mod apns;
 pub mod push;
 pub mod tailscale;
+mod upload;
 mod web;
 
 use crate::{http, ws};
@@ -405,15 +407,22 @@ pub fn call(method: &str, params: &Value) -> Option<Result<Value, String>> {
                     .as_str()
                     .map(String::from)
                     .unwrap_or_else(|| format!("Notifications from {} work.", machine()));
+                let n = n + apns::status()["devices"].as_u64().unwrap_or(0) as usize;
                 std::thread::spawn(move || {
-                    push::send_all(&json!({ "title": host().name, "body": body }))
+                    let alert = json!({ "title": host().name, "body": body });
+                    push::send_all(&alert);
+                    apns::send_all(&alert);
                 });
                 Ok(json!({ "sending": n }))
             }
             "clear" => push::clear()
-                .map(|n| json!({ "forgot": n }))
+                .map(|n| json!({ "forgot": n + apns::clear() }))
                 .map_err(|e| format!("{e:#}")),
-            a => Err(format!("phone.push: unknown action {a:?} (list, test, clear)")),
+            // The iPhone app's: the APNs key that signs its pushes.
+            "apns" => apns::set_key(params),
+            a => Err(format!(
+                "phone.push: unknown action {a:?} (list, test, clear, apns)"
+            )),
         },
         _ => return None,
     })
@@ -590,6 +599,7 @@ pub fn status() -> Value {
         "keep_awake": cfg.keep_awake,
         "awake": awake::held(),
         "push_subscriptions": push::subscriptions().len(),
+        "apns": apns::status(),
         "unserved": match &*UNSERVED.lock().unwrap() {
             None => Value::Null,
             Some(Ok(())) => json!(true),
@@ -752,7 +762,15 @@ pub fn allowed(method: &str, all: bool) -> bool {
     if all {
         return true;
     }
-    const PREFIXES: &[&str] = &["workspace.", "pane.", "surface.", "tab.", "notification."];
+    const PREFIXES: &[&str] = &[
+        "workspace.",
+        "pane.",
+        "surface.",
+        "tab.",
+        "notification.",
+        // The server's palette (commands.rs).
+        "command.",
+    ];
     const METHODS: &[&str] = &[
         "system.ping",
         "system.identify",
@@ -787,6 +805,16 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
     let subs: Arc<Mutex<HashMap<u64, UnixStream>>> = Arc::default();
     let inputs: Arc<alone::Inputs> = Arc::default();
     let done = Arc::new(AtomicBool::new(false));
+    let mut uploads = upload::Uploads::default();
+    let typing = {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    };
     {
         // Pings keep proxies and the phone's network from timing it out,
         // and notice a phone that went away without closing.
@@ -828,6 +856,24 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
             continue;
         };
         let id = msg["id"].clone();
+        // A file for this machine's terminals (upload.rs), and the iPhone
+        // app's notifications (apns.rs): this connection's own.
+        let own = match method {
+            "file.upload" => Some(uploads.call(msg.get("params").unwrap_or(&Value::Null))),
+            "push.register" | "push.unregister" => Some(apns::call(
+                method,
+                msg.get("params").unwrap_or(&Value::Null),
+            )),
+            _ => None,
+        };
+        if let Some(r) = own {
+            let reply = match r {
+                Ok(v) => json!({ "id": id, "ok": true, "result": v }),
+                Err(e) => json!({ "id": id, "ok": false, "error": e }),
+            };
+            let _ = writer.text(&reply.to_string());
+            continue;
+        }
         if !allowed(method, cfg.all_methods) {
             let _ = writer.text(
                 &json!({ "id": id, "ok": false,
@@ -841,17 +887,23 @@ fn session(stream: TcpStream, cfg: &Config, generation: u64) {
             p.insert("client".into(), json!(client));
         }
         let (writer, subs) = (writer.clone(), subs.clone());
+        // Typing goes in the order it was typed: one after another, on the
+        // connection's own thread. The rest each on a thread of its own.
+        let ordered = matches!(method, "surface.send_text" | "surface.send_key");
         // No app on this machine: the server's terminals, streamed here.
-        if !local_app() && alone::METHODS.contains(&method) {
+        let job: Box<dyn FnOnce() + Send> = if !local_app() && alone::METHODS.contains(&method) {
             let (method, inputs) = (method.to_string(), inputs.clone());
-            std::thread::spawn(move || {
-                alone::relay(&method, &params, &id, &writer, &subs, &inputs)
-            });
-            continue;
+            Box::new(move || alone::relay(&method, &params, &id, &writer, &subs, &inputs))
+        } else {
+            let req = json!({ "id": 1, "method": method, "params": params });
+            let sub = matches!(method, "events.subscribe" | "surface.stream");
+            Box::new(move || relay(req, id, sub, &writer, &subs))
+        };
+        if ordered {
+            let _ = typing.send(job);
+        } else {
+            std::thread::spawn(job);
         }
-        let req = json!({ "id": 1, "method": method, "params": params });
-        let sub = matches!(method, "events.subscribe" | "surface.stream");
-        std::thread::spawn(move || relay(req, id, sub, &writer, &subs));
     }
     done.store(true, Ordering::Relaxed);
     if visible.load(Ordering::Relaxed) {
@@ -1071,13 +1123,15 @@ fn notify(cfg: &Config, ev: &Value) {
     } else {
         String::new()
     };
-    push::send_all(&json!({
+    let alert = json!({
         "title": if name.is_empty() { title.to_string() } else { format!("{title} · {name}") },
         "body": body,
         "surface": ev["surface"],
         "workspace": ev["workspace"],
         "tag": ev["surface"].as_str().unwrap_or("abromux"),
-    }));
+    });
+    push::send_all(&alert);
+    apns::send_all(&alert);
 }
 
 /// Seconds since the last keyboard or mouse use on this Mac.
