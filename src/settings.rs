@@ -961,6 +961,30 @@ pub struct Panes {
     /// Where a terminal's ⌘-clicked link (a web page or Markdown file)
     /// opens.
     pub open_links_in: OpenLinksIn,
+    /// How a workspace's tabs and splits nest.
+    pub layout: Layout,
+}
+
+/// `panes.layout`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Layout {
+    /// A workspace is split into panes, and each pane has its own tabs.
+    #[default]
+    TabsInPanes,
+    /// A workspace has tabs along the top, and each tab is split into
+    /// panes (as Ghostty, iTerm or tmux windows).
+    PanesInTabs,
+}
+
+impl Layout {
+    /// Its value in the config file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Layout::TabsInPanes => "tabsInPanes",
+            Layout::PanesInTabs => "panesInTabs",
+        }
+    }
 }
 
 /// `panes.openLinksIn`.
@@ -999,6 +1023,7 @@ impl Default for Panes {
             divider_color: None,
             focus_border_color: None,
             open_links_in: OpenLinksIn::SamePane,
+            layout: Layout::TabsInPanes,
         }
     }
 }
@@ -1592,7 +1617,7 @@ pub(crate) mod tests {
         let text = r#"{
   "panes": {
     "resizeStep": 30,
-    "layout": "panesInTabs"
+    "newFeature": true
   },
   "commands": [
     { "title": "A", "run": "true" },
@@ -1606,7 +1631,7 @@ pub(crate) mod tests {
         assert_eq!(s.commands.len(), 2);
         assert_eq!(
             s.ignored,
-            ["panes.layout", "commands.1.newThing", "fut\"ure"]
+            ["panes.newFeature", "commands.1.newThing", "fut\"ure"]
         );
     }
 
@@ -1737,6 +1762,7 @@ pub(crate) mod tests {
         assert_eq!(Panes::default().focus_border_color, None);
         assert_eq!(s.panes.open_links_in, OpenLinksIn::NewPane);
         assert_eq!(Panes::default().open_links_in, OpenLinksIn::SamePane);
+        assert_eq!(Panes::default().layout, Layout::TabsInPanes);
     }
 
     #[test]

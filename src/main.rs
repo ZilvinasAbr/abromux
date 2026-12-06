@@ -113,6 +113,7 @@ actions!(
         CloseTab,
         CloseAndUnpinTab,
         MoveTabToNewWorkspace,
+        TogglePaneLayout,
         NextTab,
         PrevTab,
         ToggleSidebar,
@@ -453,6 +454,8 @@ struct AbroMux {
     naming: HashMap<usize, naming::Naming>,
     /// A task is redrawing the window while Claude's logo turns somewhere.
     spinning: bool,
+    /// Last applied `panes.layout`, to migrate open workspaces when it changes.
+    last_layout: settings::Layout,
 }
 
 impl AbroMux {
@@ -533,6 +536,7 @@ impl AbroMux {
             launch_session: None,
             naming: HashMap::new(),
             spinning: false,
+            last_layout: cx.global::<settings::Settings>().panes.layout,
         };
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -544,6 +548,10 @@ impl AbroMux {
         .detach();
         cx.observe(&update::entity(cx), |_, _, cx| cx.notify())
             .detach();
+        cx.observe_global_in::<settings::Settings>(window, |this, window, cx| {
+            this.migrate_layout(window, cx);
+        })
+        .detach();
         let mut menubar_picks = abromux_platform::tray::init();
         cx.spawn_in(window, async move |this, cx| {
             while let Some(pick) = menubar_picks.next().await {
@@ -898,7 +906,11 @@ impl AbroMux {
             ws.group.hash(&mut h);
             ws.host.hash(&mut h);
             ws.home.hash(&mut h);
+            ws.active_tab.hash(&mut h);
             hash_node(&ws.root, &mut h, cx);
+            for t in ws.win_tabs.iter().flatten() {
+                hash_node(&t.root, &mut h, cx);
+            }
         }
         h.finish()
     }
@@ -1877,6 +1889,7 @@ impl AbroMux {
                 if let Some(p) = ws.pane_mut(pane) {
                     p.active = tab;
                 }
+                ws.reveal_focus();
                 if wi == self.active {
                     cx.notify();
                 }
@@ -2412,9 +2425,113 @@ impl AbroMux {
         self.ws().cwd(cx)
     }
 
+    /// Whether workspaces use the `panesInTabs` layout (`panes.layout`).
+    fn panes_in_tabs(cx: &App) -> bool {
+        cx.global::<settings::Settings>().panes.layout == settings::Layout::PanesInTabs
+    }
+
+    /// A new tab: a window tab (as Ghostty's ⌘T) holding `surface` alone, or
+    /// in the tabs-inside-panes layout one in the focused pane.
     fn add_tab(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.ws().focused_pane;
-        self.add_tab_to(self.active, pane, surface, true, window, cx);
+        if !Self::panes_in_tabs(cx) {
+            let pane = self.ws().focused_pane;
+            self.add_tab_to(self.active, pane, surface, true, window, cx);
+            return;
+        }
+        let pane = Pane {
+            id: self.pane_id(),
+            tabs: vec![surface],
+            active: 0,
+        };
+        self.workspaces[self.active].new_tab(pane);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Switch `panes.layout` between tabs inside panes and panes inside
+    /// tabs, saved to the config file as Settings would.
+    fn toggle_pane_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to = if Self::panes_in_tabs(cx) {
+            settings::Layout::TabsInPanes
+        } else {
+            settings::Layout::PanesInTabs
+        };
+        let value = (to != settings::Layout::default()).then(|| serde_json::json!(to.key()));
+        match settings_window::save_key(&["panes", "layout"], value, cx) {
+            Ok(()) => {
+                self.migrate_layout(window, cx);
+                window.push_notification(
+                    Notification::info(match to {
+                        settings::Layout::TabsInPanes => "Layout: tabs inside panes",
+                        settings::Layout::PanesInTabs => "Layout: panes inside tabs",
+                    }),
+                    cx,
+                );
+            }
+            Err(e) => {
+                window.push_notification(Notification::error(e).title("Layout not changed"), cx)
+            }
+        }
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Migrate open workspaces when `panes.layout` changes (`tabsInPanes` <->
+    /// `panesInTabs`), preserving active screens and pane focus.
+    fn migrate_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = cx.global::<settings::Settings>().panes.layout;
+        if layout == self.last_layout {
+            return;
+        }
+        self.last_layout = layout;
+        match layout {
+            settings::Layout::TabsInPanes => {
+                for ws in &mut self.workspaces {
+                    ws.collapse_win_tabs();
+                }
+            }
+            settings::Layout::PanesInTabs => {
+                let next_pane = &mut self.next_pane;
+                for ws in &mut self.workspaces {
+                    ws.unpack_to_win_tabs(|| {
+                        *next_pane += 1;
+                        *next_pane
+                    });
+                }
+            }
+        }
+        self.tab_drop = None;
+        self.anim.focus = None;
+        self.anim.zoom = None;
+        self.anim.opening.clear();
+        self.anim.closing.clear();
+        self.sync_webviews(cx);
+        self.focus_active(window, cx);
+        self.persist(window, cx);
+        cx.notify();
+    }
+
+    /// Show window tab `i` of the selected workspace.
+    fn select_win_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspaces[self.active].activate_tab(i) {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Close window tab `i`: every tab in its panes, confirming as ⌘W does.
+    fn close_win_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = &self.workspaces[self.active];
+        let Some(root) = ws.tab_root(i) else {
+            return;
+        };
+        let ids: Vec<EntityId> = root
+            .panes()
+            .flat_map(|p| p.tabs.iter().map(Surface::entity_id))
+            .collect();
+        for id in ids {
+            self.request_close_surface(id, window, cx);
+        }
     }
 
     /// Insert `surface` after the active tab of pane `pane_id` in workspace `wi`.
@@ -2476,9 +2593,11 @@ impl AbroMux {
         };
         let (new_id, split_id) = (pane.id, self.id());
         let ws = &mut self.workspaces[wi];
-        ws.root.split(pane_id, axis, before, pane, split_id).ok()?;
+        ws.split_pane_node(pane_id, axis, before, pane, split_id)
+            .ok()?;
         if focus {
             ws.focused_pane = new_id;
+            ws.reveal_focus();
             if wi == self.active {
                 self.focus_active(window, cx);
             }
@@ -2527,18 +2646,24 @@ impl AbroMux {
             }
         };
         let m = self.main_bounds.get();
-        // The top band starts below the top row's tab bars.
+        // The top band starts below the top row's tab bars when the hovered
+        // pane shows one.
+        let has_bar =
+            !Self::panes_in_tabs(cx) || ws.pane(pane_id).is_some_and(|p| p.tabs.len() > 1);
         let edge = [
             (Dir::Left, f32::from(pos.x - m.left())),
             (Dir::Right, f32::from(m.right() - pos.x)),
-            (Dir::Up, f32::from(pos.y - m.top()) - TABBAR_H),
+            (
+                Dir::Up,
+                f32::from(pos.y - m.top()) - if has_bar { TABBAR_H } else { 0. },
+            ),
             (Dir::Down, f32::from(m.bottom() - pos.y)),
         ]
         .into_iter()
         .filter(|&(_, d)| d < DROP_EDGE)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(dir, _)| dir)
-        .filter(|&dir| ws.panes().count() > 1 && ws.accepts(id, TabDrop::Edge(dir)));
+        .filter(|&dir| ws.shown_panes().count() > 1 && ws.accepts(id, TabDrop::Edge(dir)));
         let target = if let Some(dir) = edge {
             Some((TabDrop::Edge(dir), half(m, dir)))
         } else {
@@ -2572,7 +2697,14 @@ impl AbroMux {
     }
 
     fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs_mode = Self::panes_in_tabs(cx);
         let ws = &mut self.workspaces[self.active];
+        let n = ws.tab_count();
+        if n > 1 && tabs_mode {
+            let to = (ws.active_tab as isize + delta).rem_euclid(n as isize) as usize;
+            self.select_win_tab(to, window, cx);
+            return;
+        }
         if let Some(p) = ws.pane_mut(ws.focused_pane)
             && !p.tabs.is_empty()
         {
@@ -2584,7 +2716,16 @@ impl AbroMux {
 
     /// ⌃1–8 select that tab of the focused pane, ⌃9 the last one.
     fn select_tab(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs_mode = Self::panes_in_tabs(cx);
         let ws = &mut self.workspaces[self.active];
+        let n = ws.tab_count();
+        if n > 1 && tabs_mode {
+            let i = index.unwrap_or(n - 1);
+            if i < n {
+                self.select_win_tab(i, window, cx);
+            }
+            return;
+        }
         let Some(p) = ws.pane_mut(ws.focused_pane) else {
             return;
         };
@@ -2921,8 +3062,8 @@ impl AbroMux {
             let ws = self.ws();
             let fades = prev.0 == focus.0
                 && ws.zoom.is_none()
-                && ws.panes().count() > 1
-                && ws.panes().any(|p| p.id == prev.1);
+                && ws.shown_panes().count() > 1
+                && ws.shown_panes().any(|p| p.id == prev.1);
             if let Some(m) = motion::current(motion::Kind::Focus, cx).filter(|_| fades) {
                 let n = self.anim.next();
                 self.anim.focus = Some(FocusFade {
@@ -3021,8 +3162,8 @@ impl AbroMux {
             self.anim.zoom = None;
             let pane = zoom.1.or(prev.1);
             let animates = prev.0 == zoom.0
-                && self.ws().panes().count() > 1
-                && pane.is_some_and(|id| self.ws().panes().any(|p| p.id == id));
+                && self.ws().shown_panes().count() > 1
+                && pane.is_some_and(|id| self.ws().shown_panes().any(|p| p.id == id));
             if let Some((pane, m)) = pane
                 .zip(motion::current(motion::Kind::Split, cx))
                 .filter(|_| animates)
@@ -3241,8 +3382,9 @@ impl AbroMux {
             for p in ws.panes() {
                 for (ti, s) in p.tabs.iter().enumerate() {
                     if let Surface::Browser(b) = s {
-                        let shown =
-                            wi == self.active && ti == p.active && (ws.shows(p.id) || zooming);
+                        let shown = wi == self.active
+                            && ti == p.active
+                            && (ws.shows(p.id) || (zooming && ws.root.has_pane(p.id)));
                         b.update(cx, |b, cx| b.set_visibility(shown, covered, cx));
                     }
                 }
@@ -3260,7 +3402,8 @@ impl AbroMux {
         for (wi, ws) in self.workspaces.iter().enumerate() {
             let zooming = self.anim.zoom.is_some_and(|z| z.ws == ws.id);
             let in_panes = ws.panes().flat_map(|p| {
-                let pane_shown = wi == self.active && (ws.shows(p.id) || zooming);
+                let pane_shown =
+                    wi == self.active && (ws.shows(p.id) || (zooming && ws.root.has_pane(p.id)));
                 p.tabs
                     .iter()
                     .enumerate()
@@ -3941,7 +4084,9 @@ impl AbroMux {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| focus_pane(this, cx)),
             )
-            .child(tab_bar)
+            .when(tab_count > 1 || !Self::panes_in_tabs(cx), |d| {
+                d.child(tab_bar)
+            })
             .child(
                 div()
                     .flex_1()
@@ -4050,6 +4195,296 @@ impl AbroMux {
                 },
             )
             .into_any_element()
+    }
+
+    /// The selected workspace's window tabs, as Ghostty's tab bar: each
+    /// shows its focused pane's tab, with a count when it has splits.
+    fn render_win_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ws = self.ws();
+        let n = ws.tab_count();
+        let hints = self.hints == Some(Hints::Control);
+        let items: Vec<AnyElement> = (0..n)
+            .filter_map(|i| {
+                let root = ws.tab_root(i)?;
+                let fp = ws.tab_focused_pane(i)?;
+                let pane = root
+                    .panes()
+                    .find(|p| p.id == fp)
+                    .or_else(|| root.panes().next())?;
+                let s = pane.active_surface()?.clone();
+                let panes = root.panes().count();
+                let active = i == ws.active_tab;
+                let unread = root
+                    .panes()
+                    .any(|p| p.tabs.iter().any(|t| self.surface_unread(t.entity_id())));
+                let running = root
+                    .panes()
+                    .any(|p| p.tabs.iter().any(|t| t.claude_running(cx)));
+                let hint = shortcut_digit(i, n).filter(|_| hints);
+                let group: SharedString = format!("wintab-{i}").into();
+                let sid = s.entity_id();
+                let rename_here = pane.tabs.len() <= 1 && Self::panes_in_tabs(cx);
+                let renaming = self
+                    .renaming_tab
+                    .as_ref()
+                    .filter(|(id, _)| rename_here && *id == sid);
+                Some(
+                    div()
+                        .id(("wintab", i))
+                        .group(group.clone())
+                        .h_full()
+                        .flex_1()
+                        .max_w(px(260.))
+                        .min_w(px(90.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .border_r_1()
+                        .border_color(rgb(pal().border))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .when(active, |d| {
+                            d.bg(rgb(pal().pane_bg))
+                                .text_color(rgb(pal().text))
+                                .relative()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .w_full()
+                                        .h(px(2.))
+                                        .bg(rgb(pal().accent)),
+                                )
+                        })
+                        .when(!active, |d| {
+                            d.text_color(rgb(pal().muted))
+                                .hover(|d| d.bg(rgba(pal().hover)))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                this.select_win_tab(i, window, cx);
+                                if ev.click_count >= 2 {
+                                    this.start_tab_rename(sid, window, cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, window, cx| {
+                                this.close_win_tab(i, window, cx)
+                            }),
+                        )
+                        // Drag a single-pane tab onto another's panes, or
+                        // reorder a split window tab in the strip.
+                        .when(panes == 1, |d| {
+                            d.on_drag(
+                                DraggedTab {
+                                    sid,
+                                    icon: s.icon(cx),
+                                    title: s.title(cx).into(),
+                                },
+                                |d, _, _, cx| cx.new(|_| d.clone()),
+                            )
+                        })
+                        .when(panes > 1, |d| {
+                            d.on_drag(
+                                DraggedWinTab {
+                                    index: i,
+                                    icon: s.icon(cx),
+                                    title: s.title(cx).into(),
+                                },
+                                |d, _, _, cx| cx.new(|_| d.clone()),
+                            )
+                        })
+                        // Hovering a dragged tab over a window tab shows it,
+                        // so the tab can be dropped into its panes.
+                        .drag_over::<DraggedTab>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                        .on_drag_move(cx.listener(
+                            move |this, ev: &DragMoveEvent<DraggedTab>, window, cx| {
+                                if ev.bounds.contains(&ev.event.position)
+                                    && this.ws().active_tab != i
+                                {
+                                    this.select_win_tab(i, window, cx);
+                                }
+                            },
+                        ))
+                        .drag_over::<DraggedWinTab>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                        .on_drop(cx.listener(move |this, d: &DraggedWinTab, _, cx| {
+                            if this.workspaces[this.active].move_win_tab(d.index, i) {
+                                cx.notify();
+                            }
+                        }))
+                        .when(unread, |d| {
+                            d.text_color(rgb(pal().text)).child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(rgb(pal().accent_bright)),
+                            )
+                        })
+                        .child(if running {
+                            claude_spinner(px(12.)).into_any_element()
+                        } else {
+                            icon(s.icon(cx))
+                                .size(px(12.))
+                                .text_color(icon_color(s.icon(cx), active || unread))
+                                .into_any_element()
+                        })
+                        .child(match renaming {
+                            Some((_, input)) => div()
+                                .flex_1()
+                                .min_w(px(60.))
+                                .h(px(20.))
+                                .px(px(4.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.))
+                                .bg(rgba(pal().field_bg))
+                                .border_1()
+                                .border_color(rgb(pal().accent))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Left, select_all_on_double_click)
+                                .capture_key_down(cx.listener(
+                                    |this, ev: &KeyDownEvent, window, cx| {
+                                        if ev.keystroke.key == "escape" {
+                                            this.renaming_tab = None;
+                                            this.focus_active(window, cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    Input::new(input)
+                                        .appearance(false)
+                                        .text_size(px(12.))
+                                        .h_full()
+                                        .px_0()
+                                        .py_0(),
+                                )
+                                .into_any_element(),
+                            None => div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(s.title(cx))
+                                .into_any_element(),
+                        })
+                        .when(panes > 1, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .rounded(px(3.))
+                                    .bg(tint(0x14))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(pal().muted))
+                                    .child(format!("{panes}")),
+                            )
+                        })
+                        .when_some(hint, |d, k| {
+                            d.child(hint_pill(keymap::default_label(&format!("tab{k}"))))
+                        })
+                        .when(hint.is_none() && renaming.is_none(), |d| {
+                            d.child(
+                                div()
+                                    .id(("wintab-close", i))
+                                    .flex_none()
+                                    .rounded(px(3.))
+                                    .p(px(2.))
+                                    .when(!active, |d| {
+                                        d.invisible().group_hover(group.clone(), |d| d.visible())
+                                    })
+                                    .hover(|d| d.bg(tint(0x18)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_win_tab(i, window, cx)
+                                    }))
+                                    .child(icon("x").size(px(10.)).text_color(rgb(pal().muted))),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect();
+        div()
+            .id("wintabs")
+            .h(px(TABBAR_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(rgb(pal().tabbar_bg))
+            .border_b_1()
+            .border_color(rgb(pal().border))
+            .child(
+                div()
+                    .id("wintabs-list")
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .overflow_x_scroll()
+                    .children(items),
+            )
+            .child(
+                div()
+                    .id("wintab-new")
+                    .flex_none()
+                    .h_full()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgba(pal().hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let cwd = this.focused_cwd(cx);
+                        let ws = this.ws().id;
+                        let s = this.make_terminal(ws, TerminalOpts::cwd(cwd), window, cx);
+                        this.add_tab(s, window, cx)
+                    }))
+                    // Dropping a pane's tab here gives it a window tab of its own.
+                    .drag_over::<DraggedTab>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
+                    .on_drop(cx.listener(|this, d: &DraggedTab, window, cx| {
+                        this.tab_to_win_tab(d.sid, window, cx)
+                    }))
+                    .child(icon("plus").size(px(12.)).text_color(rgb(pal().muted))),
+            )
+            .child(
+                div()
+                    .w(px(40.))
+                    .h_full()
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                        titlebar::drag_or_zoom(ev, window)
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Move tab `id` of the selected workspace into a new window tab.
+    fn tab_to_win_tab(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = &mut self.workspaces[self.active];
+        let Some((_, _, count)) = ws.tab_position(id) else {
+            return;
+        };
+        let alone_in_tab = count == 1
+            && ws
+                .tab_of_pane(ws.tab_position(id).unwrap().0)
+                .and_then(|t| ws.tab_root(t))
+                .is_some_and(|r| r.panes().count() == 1);
+        if alone_in_tab {
+            return;
+        }
+        let Some((surface, _)) = ws.detach_tab(id) else {
+            return;
+        };
+        self.add_tab(surface, window, cx);
     }
 }
 
@@ -4244,7 +4679,7 @@ impl Render for AbroMux {
             window.request_animation_frame();
         }
         let ws = self.ws();
-        let multi = ws.panes().count() > 1;
+        let multi = ws.shown_panes().count() > 1;
         // The pane area's corners that are the window's: the top ones sit
         // under the titlebar row when the sidebar is hidden, the left ones
         // next to the sidebar when it's shown. Full screen has none.
@@ -4255,13 +4690,18 @@ impl Render for AbroMux {
             bottom_right: rounded,
             bottom_left: rounded && !self.sidebar,
         };
+        // Shown in the panes-inside-tabs layout, or while a workspace still
+        // has window tabs from it.
+        let win_tabs =
+            (Self::panes_in_tabs(cx) || ws.tab_count() > 1).then(|| self.render_win_tabs(cx));
+        let ws = self.ws();
         let zooming = self
             .anim
             .zoom
-            .filter(|z| z.ws == ws.id && multi && ws.panes().any(|p| p.id == z.pane));
+            .filter(|z| z.ws == ws.id && multi && ws.shown_panes().any(|p| p.id == z.pane));
         let main = match (
             zooming,
-            ws.zoom.and_then(|z| ws.panes().find(|p| p.id == z)),
+            ws.zoom.and_then(|z| ws.shown_panes().find(|p| p.id == z)),
         ) {
             (None, Some(p)) => self.render_pane(p, multi, corners, cx),
             _ => self.render_node(&ws.root, multi, corners, cx),
@@ -4521,6 +4961,9 @@ impl Render for AbroMux {
                     this.flash_pane(this.ws().focused_pane, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &TogglePaneLayout, window, cx| {
+                this.toggle_pane_layout(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &MoveTabToNewWorkspace, window, cx| {
                 if let Some(id) = this.ws().focused_surface().map(|s| s.entity_id())
                     && let Err(e) = this.tab_to_new_workspace(id, None, true, window, cx)
@@ -4721,6 +5164,7 @@ impl Render for AbroMux {
                                 ),
                         )
                     })
+                    .children(win_tabs)
                     .child({
                         let (bounds, origin) =
                             (self.main_bounds.clone(), self.main_bounds.get().origin);
@@ -4790,28 +5234,46 @@ struct DraggedTab {
 
 impl Render for DraggedTab {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .h(px(TABBAR_H))
-            .max_w(px(220.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(rgb(pal().accent))
-            .bg(rgb(pal().pane_bg))
-            .opacity(0.9)
-            .text_size(px(12.))
-            .text_color(rgb(pal().text))
-            .font_family(abromux_platform::fonts::ui())
-            .child(
-                icon(self.icon)
-                    .size(px(12.))
-                    .text_color(icon_color(self.icon, true)),
-            )
-            .child(div().min_w_0().truncate().child(self.title.clone()))
+        render_drag_chip(self.icon, self.title.clone())
     }
+}
+
+/// A multi-pane window tab being dragged to reorder it in the strip.
+#[derive(Clone)]
+struct DraggedWinTab {
+    index: usize,
+    icon: &'static str,
+    title: SharedString,
+}
+
+impl Render for DraggedWinTab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        render_drag_chip(self.icon, self.title.clone())
+    }
+}
+
+fn render_drag_chip(icon_name: &'static str, title: SharedString) -> Div {
+    div()
+        .h(px(TABBAR_H))
+        .max_w(px(220.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(rgb(pal().accent))
+        .bg(rgb(pal().pane_bg))
+        .opacity(0.9)
+        .text_size(px(12.))
+        .text_color(rgb(pal().text))
+        .font_family(abromux_platform::fonts::ui())
+        .child(
+            icon(icon_name)
+                .size(px(12.))
+                .text_color(icon_color(icon_name, true)),
+        )
+        .child(div().min_w_0().truncate().child(title))
 }
 
 /// A name typed into a single-line field: a newline that slipped in would

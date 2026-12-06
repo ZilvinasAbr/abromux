@@ -2107,6 +2107,18 @@ fn panes_page() -> Page {
                     &[("samePane", "Same pane"), ("newPane", "New pane beside")],
                     |s| s.panes.open_links_in.key(),
                 ),
+                choice(
+                    "Layout",
+                    "Tabs inside panes: a workspace is split into panes, each with its own \
+                     tabs. Panes inside tabs: a workspace has tabs along the top, each split \
+                     into its own panes, and ⌘T opens a new one.",
+                    &["panes", "layout"],
+                    &[
+                        ("tabsInPanes", "Tabs inside panes"),
+                        ("panesInTabs", "Panes inside tabs"),
+                    ],
+                    |s| s.panes.layout.key(),
+                ),
             ],
         )],
     }

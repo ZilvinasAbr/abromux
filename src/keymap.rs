@@ -95,6 +95,8 @@ pub const ACTIONS: &[Act] = {
         "newClaudeChat", Some("New Claude Tab"), NewClaudeChat, [(None, ["cmd-shift-t"])];
         "toggleClaudeView", Some("Switch Claude Code: Terminal ↔ Claude Tab"), ToggleClaudeView,
             [(None, ["alt-cmd-y"])];
+        "togglePaneLayout", Some("Toggle Layout: Tabs in Panes ↔ Panes in Tabs"),
+            TogglePaneLayout, [(None, [])];
         "splitRight", Some("Split Right"), SplitRight, [(None, ["cmd-d"])];
         "splitDown", Some("Split Down"), SplitDown, [(None, ["cmd-shift-d"])];
         "renameTab", Some("Rename Tab…"), RenameTab, [(None, ["cmd-r"])];

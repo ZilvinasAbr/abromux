@@ -79,7 +79,14 @@ pub struct WorkspaceState {
     /// Index of the focused pane in tree order.
     #[serde(default)]
     pub focused: usize,
+    /// Its first window tab's panes.
     pub root: NodeState,
+    /// Its other window tabs, after the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<WinTabState>,
+    /// The window tab shown.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub active_tab: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_name: Option<String>,
     /// The app's `Workspace::name_surface`.
@@ -109,6 +116,19 @@ pub struct WorkspaceState {
     /// Its pinned tabs, in the sidebar's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<PinState>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// A window tab of a workspace, past its first.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct WinTabState {
+    /// Index of its focused pane in tree order.
+    #[serde(default)]
+    pub focused: usize,
+    pub root: NodeState,
 }
 
 /// A forwarded port of a workspace.
@@ -408,6 +428,8 @@ mod tests {
                     },
                 ],
                 focused: 1,
+                tabs: vec![],
+                active_tab: 0,
                 root: NodeState::Split {
                     vertical: false,
                     ratio: 0.3,
