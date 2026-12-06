@@ -11,7 +11,7 @@ use crate::settings::RemoteSettings;
 use serde_json::{Value, json};
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 static SENT: Mutex<Option<Value>> = Mutex::new(None);
 /// The settings to send: tried again until the server takes them.
 static WANT: Mutex<Option<RemoteSettings>> = Mutex::new(None);
+/// A thread is sending them: one at a time, so they arrive in order.
+static SENDING: AtomicBool = AtomicBool::new(false);
 
 /// The settings as `phone.json` has them.
 fn settings_json(r: &RemoteSettings) -> Value {
@@ -81,14 +83,42 @@ pub fn start(r: &RemoteSettings) {
 /// them, if they're different.
 pub fn apply(r: &RemoteSettings) {
     *WANT.lock().unwrap() = Some(r.clone());
-    let v = settings_json(r);
-    if SENT.lock().unwrap().as_ref() == Some(&v) {
+    send();
+}
+
+/// Whether the server has the settings last wanted.
+fn sent() -> bool {
+    let want = WANT.lock().unwrap().as_ref().map(settings_json);
+    want.is_none() || *SENT.lock().unwrap() == want
+}
+
+/// Send the settings last wanted, on a thread: one at a time, each time
+/// the latest, until the server has them. A change made while one is on
+/// its way (on, then off again at once) goes after it, not lost.
+fn send() {
+    if sent() || SENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let r = r.clone();
-    std::thread::spawn(move || {
-        if let Err(e) = configure(&r) {
-            eprintln!("abromux remote: {e}");
+    std::thread::spawn(|| {
+        loop {
+            let mut ok = true;
+            while !sent() {
+                let Some(r) = WANT.lock().unwrap().clone() else {
+                    break;
+                };
+                if let Err(e) = configure(&r) {
+                    // Again from `follow`, in a few seconds.
+                    eprintln!("abromux remote: {e}");
+                    ok = false;
+                    break;
+                }
+            }
+            SENDING.store(false, Ordering::SeqCst);
+            // Changed after the last look, before letting go: this
+            // thread sends it, unless another took over.
+            if !ok || sent() || SENDING.swap(true, Ordering::SeqCst) {
+                return;
+            }
         }
     });
 }
@@ -154,14 +184,10 @@ fn follow() {
             .unwrap()
             .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         // Not taken yet (an older server, or none yet): again, every few seconds.
-        let unsent = SENT.lock().unwrap().is_none();
-        if unsent && last.elapsed() >= Duration::from_secs(5) {
-            let want = WANT.lock().unwrap().clone();
-            if let Some(r) = want {
-                last = Instant::now();
-                let _ = configure(&r);
-                continue;
-            }
+        if !sent() && last.elapsed() >= Duration::from_secs(5) {
+            last = Instant::now();
+            send();
+            continue;
         }
         if !watched && last.elapsed() < Duration::from_secs(60) {
             continue;

@@ -429,6 +429,7 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
         app: None,
         app_owner: None,
         app_local: None,
+        app_acks: false,
         host_id: host_id(&path.with_file_name("host-id")),
         held_dir: path.with_file_name("held"),
         ports: None,
@@ -620,6 +621,9 @@ struct Server {
     /// Whether it's linked from this machine, as it says (`local`; an older
     /// app doesn't say).
     app_local: Option<bool>,
+    /// It says which client changes its views followed (`followed`): what
+    /// it hasn't said is kept for the next app. An older app doesn't.
+    app_acks: bool,
     /// This machine, as `hello` says: made once, kept beside the socket.
     host_id: String,
     /// Terminals whose output ended before their program was reaped: the
@@ -687,7 +691,7 @@ impl Server {
 
     /// The app attached (`{"op":"app"}`): connections waiting on an older
     /// link are offered again, and what was kept meanwhile is replayed.
-    fn attach_app(&mut self, cid: u64) {
+    fn attach_app(&mut self, cid: u64, req: &Value) {
         // One app at a time: a second one (another instance) is refused,
         // as it was when the app owned the socket.
         if let Some(other) = self
@@ -701,6 +705,9 @@ impl Server {
             return self.flush(cid);
         }
         self.app = Some(cid);
+        self.app_owner = req["owner"].as_str().map(String::from);
+        self.app_local = req["local"].as_bool();
+        self.app_acks = req["acks"] == true;
         self.note_app();
         let pending: Vec<u64> = self
             .clients
@@ -709,14 +716,20 @@ impl Server {
             .map(|(id, _)| *id)
             .collect();
         let model = json!({ "model": self.state.model });
+        // What clients changed while it was away (or the last app didn't
+        // say it followed): kept until this one says it did, if it says.
+        let replay = (!self.away.is_empty()).then(|| self.replay());
+        if !self.app_acks {
+            self.away.clear();
+        }
         let c = self.clients.get_mut(&cid).unwrap();
         c.mode = Mode::App;
         c.reply(json!({ "ok": true }));
         // The server's model is where the app's copy starts; what clients
         // changed while it was away, its views follow.
         c.reply(model);
-        if !self.away.is_empty() {
-            c.reply(json!({ "applied": std::mem::take(&mut self.away), "from": "client" }));
+        if let Some(replay) = replay {
+            c.reply(json!({ "applied": replay, "from": "client" }));
         }
         for p in pending {
             c.reply(json!({ "open": p }));
@@ -923,6 +936,12 @@ impl Server {
                                 let c = self.clients.get_mut(&cid).unwrap();
                                 c.reply(json!({ "applied": done, "from": "app" }));
                                 self.flush(cid);
+                            } else if msg["op"] == "followed" {
+                                // Its views followed the client changes up
+                                // to `seq`: no need to keep them any more.
+                                if let Some(seq) = msg["seq"].as_u64() {
+                                    self.away.retain(|s| s.seq > seq);
+                                }
                             } else if msg["op"] == "done" {
                                 self.exec_done(cid, &msg);
                             } else if msg["op"] == "watch-ports" {
@@ -1077,11 +1096,7 @@ impl Server {
                 c.reply(reply);
                 self.flush(cid);
             }
-            Some("app") => {
-                self.app_owner = req["owner"].as_str().map(String::from);
-                self.app_local = req["local"].as_bool();
-                self.attach_app(cid)
-            }
+            Some("app") => self.attach_app(cid, req),
             // The app's model as the replica has it (abromux_model).
             Some("model") => {
                 c.reply(json!({ "ok": true, "model": self.state.model }));
@@ -1092,11 +1107,11 @@ impl Server {
             // tells every subscriber, and has the app's views follow. The
             // app makes views, so it has to be there.
             Some("change") => {
-                let Some(app) = self.app else {
+                if self.app.is_none() {
                     let c = self.clients.get_mut(&cid).unwrap();
                     c.reply(json!({ "ok": false, "error": "the abromux app isn't running", "code": "app_closed" }));
                     return self.flush(cid);
-                };
+                }
                 let events: Vec<abromux_model::Event> =
                     match serde_json::from_value(req["events"].clone()) {
                         Ok(e) => e,
@@ -1107,10 +1122,7 @@ impl Server {
                     };
                 let stamped = self.state.commit(events, control::Source::Client);
                 self.publish(&stamped);
-                if let Some(a) = self.clients.get_mut(&app) {
-                    a.reply(json!({ "applied": stamped, "from": "client" }));
-                }
-                self.flush(app);
+                self.tell_app(&stamped);
                 let c = self.clients.get_mut(&cid).unwrap();
                 c.reply(json!({ "ok": true, "seq": self.state.model.seq }));
                 self.flush(cid);

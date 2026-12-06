@@ -67,6 +67,15 @@ pub fn run(pos: &[String], opts: &Map<String, Value>, as_json: bool) -> Result<(
                 let _ = set("enabled", None);
                 return Err(format!("phone access couldn't start: {e}"));
             }
+            // Still setting up after all that time: no pairing steps for
+            // what may not work yet. It stays on, and may yet come up.
+            if !st["serve"].is_string() {
+                return Err(
+                    "phone access is on, but tailscale serve isn't set up after 20 seconds; \
+                     see `abromux remote status`"
+                        .into(),
+                );
+            }
             pair(&st);
             Ok(())
         }

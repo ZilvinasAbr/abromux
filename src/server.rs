@@ -1160,6 +1160,9 @@ impl AbroMux {
                 }
                 if let Some(l) = link {
                     l.apply_replica(&events);
+                    if follow && let Some(seq) = events.iter().map(|e| e.seq).max() {
+                        l.followed(seq);
+                    }
                 }
                 if follow {
                     self.propose_soon(cx);

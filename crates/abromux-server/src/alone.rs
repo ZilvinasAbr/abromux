@@ -14,7 +14,7 @@
 
 use crate::control::Source;
 use crate::{Server, Term, phone, set_nonblocking, spawn};
-use abromux_model::{Event, Node, Tab, Workspace};
+use abromux_model::{Event, Node, Stamped, Tab, Workspace};
 use serde_json::{Value, json};
 
 /// What only the app does, said instead of an error about the method.
@@ -61,6 +61,15 @@ fn max_pane(n: &Node) -> u64 {
     let mut v = vec![];
     panes(n, &mut v);
     v.iter().map(|p| p.0).max().unwrap_or(0)
+}
+
+/// The workspace a change is to (None: the selection).
+fn changed(e: &Event) -> Option<u64> {
+    match e {
+        Event::Workspace { workspace, .. } => Some(workspace.id),
+        Event::Removed { id } => Some(*id),
+        Event::Selected { .. } => None,
+    }
 }
 
 /// The group refs: `group:N` by first appearance of each name.
@@ -271,33 +280,60 @@ impl Server {
         self.publish(&stamped);
         // An app linked from another machine follows, as it does a client's;
         // one that attaches later follows them then.
-        match self.app.filter(|a| self.clients.contains_key(a)) {
-            Some(app) => {
-                if let Some(a) = self.clients.get_mut(&app) {
-                    a.reply(json!({ "applied": stamped, "from": "client" }));
-                }
-                self.flush(app);
-            }
-            None => {
-                // Kept for the next app: only the last change to each
-                // workspace matters, so a host no app comes to doesn't keep
-                // every one.
-                for s in stamped {
-                    let id = match &s.event {
-                        Event::Workspace { workspace, .. } => Some(workspace.id),
-                        Event::Removed { id } => Some(*id),
-                        Event::Selected { .. } => None,
-                    };
-                    self.away.retain(|k| match (&k.event, id) {
-                        (Event::Workspace { workspace, .. }, Some(i)) => workspace.id != i,
-                        (Event::Removed { id: r }, Some(i)) => *r != i,
-                        (Event::Selected { .. }, None) => false,
-                        _ => true,
-                    });
-                    self.away.push(s);
-                }
-            }
+        self.tell_app(&stamped);
+    }
+
+    /// Client changes for the app's views to follow: to the app, if one is
+    /// attached, and kept for the next app while none is, or until this one
+    /// says it followed them (`followed`): an app that ends before its
+    /// views did would leave the next one without them.
+    pub(crate) fn tell_app(&mut self, stamped: &[Stamped]) {
+        let app = self.app.filter(|a| self.clients.contains_key(a));
+        if app.is_none() || self.app_acks {
+            self.keep_away(stamped);
         }
+        if let Some(app) = app {
+            if let Some(a) = self.clients.get_mut(&app) {
+                a.reply(json!({ "applied": stamped, "from": "client" }));
+            }
+            self.flush(app);
+        }
+    }
+
+    /// Kept for the next app: only the last change to each workspace
+    /// matters, so a host no app comes to doesn't keep every one.
+    fn keep_away(&mut self, stamped: &[Stamped]) {
+        for s in stamped {
+            let id = changed(&s.event);
+            self.away.retain(|k| match (&k.event, id) {
+                (Event::Selected { .. }, None) => false,
+                (e, Some(i)) => changed(e) != Some(i),
+                _ => true,
+            });
+            self.away.push(s.clone());
+        }
+    }
+
+    /// What was kept for the app, as the model has it now: the app that
+    /// replays it may come after others changed the same workspaces.
+    pub(crate) fn replay(&self) -> Vec<Stamped> {
+        let m = &self.state.model;
+        self.away
+            .iter()
+            .map(|s| {
+                let event = match changed(&s.event) {
+                    None => Event::Selected { id: m.selected },
+                    Some(id) => match m.workspaces.iter().position(|w| w.id == id) {
+                        Some(index) => Event::Workspace {
+                            index,
+                            workspace: Box::new(m.workspaces[index].clone()),
+                        },
+                        None => Event::Removed { id },
+                    },
+                };
+                Stamped { seq: s.seq, event }
+            })
+            .collect()
     }
 
     /// `workspace.create`: a workspace on this server, with a shell.
@@ -370,6 +406,19 @@ impl Server {
         let want_pane = p["pane"].as_str().and_then(|r| num(r, "pane"));
         let (_, sid, _) = self.next_ids();
         let w = &self.state.model.workspaces[wi];
+        // A workspace on another machine (a Mac's server has the app's
+        // workspaces on its hosts too): a shell here would only look like
+        // it's there. One with a host whose terminals are here is this
+        // machine's (an app names this server's host on what it makes here).
+        if w.host.is_some()
+            && !w
+                .layout
+                .tabs()
+                .iter()
+                .any(|t| t.held.as_ref().is_some_and(|h| self.terms.contains_key(h)))
+        {
+            return Err("that workspace is on another machine: a tab there needs the AbroMux app".into());
+        }
         let wid = w.id;
         let cwd = w.cwd.clone();
         let id = self.new_term(wid, sid, cwd.as_deref(), command.as_deref())?;

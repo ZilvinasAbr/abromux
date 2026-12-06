@@ -283,10 +283,15 @@ impl Model {
 pub fn diff(old: &Model, new: &Model) -> Vec<Event> {
     let mut out = vec![];
     let mut cur: Vec<&Workspace> = old.workspaces.iter().collect();
+    // The selection as the events leave it: removing a workspace clears it.
+    let mut selected = old.selected;
     for w in &old.workspaces {
         if new.workspace(w.id).is_none() {
             out.push(Event::Removed { id: w.id });
             cur.retain(|x| x.id != w.id);
+            if selected == Some(w.id) {
+                selected = None;
+            }
         }
     }
     for (i, w) in new.workspaces.iter().enumerate() {
@@ -300,7 +305,7 @@ pub fn diff(old: &Model, new: &Model) -> Vec<Event> {
             cur.insert(i.min(cur.len()), w);
         }
     }
-    if old.selected != new.selected {
+    if selected != new.selected {
         out.push(Event::Selected { id: new.selected });
     }
     out
@@ -396,6 +401,16 @@ mod tests {
         check(&c, &Model::default());
         check(&Model::default(), &a);
         assert!(diff(&a, &a).is_empty());
+        // A selection that stays though its workspace here goes (the app
+        // selected one with that id on another server).
+        let d = Model {
+            seq: 2,
+            workspaces: vec![ws(63, "gone", &[1]), ws(64, "kept", &[2])],
+            selected: Some(63),
+        };
+        let mut e = d.clone();
+        e.workspaces.remove(0);
+        check(&d, &e);
     }
 
     #[test]

@@ -174,9 +174,12 @@ pub fn relay(
             let cols = params["cols"].as_u64().ok_or("missing cols")?.clamp(2, 1000) as u16;
             let rows = params["rows"].as_u64().ok_or("missing rows")?.clamp(2, 1000) as u16;
             let take = params["take"] != false;
-            let owner = owner_of(&tid);
             // With no app here, the phone that asks last sets the size.
-            if take || owner.as_deref() == Some(client.as_str()) {
+            // Deciding, resizing and noting the owner are one step: a
+            // phone keeping its size can't undo another one's taking it.
+            let mut guard = OWNERS.lock().unwrap();
+            let owners = guard.get_or_insert_default();
+            if take || owners.get(&tid) == Some(&client) {
                 let size = Size {
                     cols,
                     rows,
@@ -184,17 +187,15 @@ pub fn relay(
                     height: 0,
                 };
                 inputs.send(&tid, &client, &wire::frame(wire::RESIZE, &size.encode()))?;
-                let was = OWNERS
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_default()
-                    .insert(tid.clone(), client.clone());
+                let was = owners.insert(tid.clone(), client.clone());
                 tell(&tid, json!({ "resize": [cols, rows] }));
                 if was.as_deref() != Some(client.as_str()) {
                     tell(&tid, json!({ "owner": client }));
                 }
             }
-            Ok(json!({ "owner": owner_of(&tid), "cols": cols, "rows": rows }))
+            let owner = owners.get(&tid).cloned();
+            drop(guard);
+            Ok(json!({ "owner": owner, "cols": cols, "rows": rows }))
         })()),
         "events.subscribe" => {
             if let Err(e) = events(id, writer, subs) {

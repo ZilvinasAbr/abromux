@@ -90,7 +90,12 @@ pub fn host() -> &'static Host {
 
 /// The server started: serve phones as `phone.json` says.
 pub fn init(h: Host) {
-    let _ = HOST.set(h);
+    // Something asked for `host()` before this (it shouldn't): this one
+    // can't take its place, so phone access would serve as the stand-in.
+    if HOST.set(h).is_err() {
+        eprintln!("abromux phone: started before the server named itself; not serving phones");
+        return;
+    }
     start_with(Config::from(&load()));
 }
 
@@ -327,6 +332,18 @@ pub const METHODS: &[&str] = &[
     "phone.push",
 ];
 
+/// The keys of `Settings` as `phone.json` has them, which `phone.set` takes.
+const SETTING_KEYS: &[&str] = &[
+    "enabled",
+    "allow",
+    "allMethods",
+    "keepAwake",
+    "pushWhenIdle",
+    "pushPreview",
+    "port",
+    "httpsPort",
+];
+
 /// The `phone.*` methods (and `remote.status`, their old name), which the
 /// server answers itself, whether an app is attached or not. They run on
 /// the server's loop, so whatever is slow (`tailscale`, sending pushes)
@@ -341,6 +358,13 @@ pub fn call(method: &str, params: &Value) -> Option<Result<Value, String>> {
         // One setting, from `abromux remote …`; null puts back its default.
         "phone.set" => (|| {
             let key = params["key"].as_str().ok_or("phone.set: missing key")?;
+            // A misspelt key would be dropped and the call look done.
+            if !SETTING_KEYS.contains(&key) {
+                return Err(format!(
+                    "phone.set: no setting {key:?} ({})",
+                    SETTING_KEYS.join(", ")
+                ));
+            }
             let mut v = serde_json::to_value(load()).map_err(|e| e.to_string())?;
             let value = params.get("value").cloned().unwrap_or(Value::Null);
             if value.is_null() {
@@ -580,9 +604,11 @@ pub fn tailnet_page(conn: &TcpStream) {
     if http::read(conn).is_err() {
         return;
     }
-    let cfg = APPLIED.lock().unwrap().clone().unwrap_or_default();
-    let url = status()["url"].as_str().map(String::from);
-    let _ = match url.filter(|_| cfg.enabled) {
+    // Before `init` (the listener starts first) there's nothing to send
+    // it to, and nothing here may install the stand-in `host()`.
+    let enabled = APPLIED.lock().unwrap().as_ref().is_some_and(|c| c.enabled);
+    let url = enabled.then(|| status()["url"].as_str().map(String::from)).flatten();
+    let _ = match url {
         Some(url) => http::respond(
             conn,
             302,
@@ -1118,6 +1144,24 @@ mod awake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `phone.set` takes every setting, and only those.
+    #[test]
+    fn setting_keys_are_the_settings() {
+        let all = Settings {
+            port: Some(1),
+            https_port: Some(443),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(all).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut want = SETTING_KEYS.to_vec();
+        keys.sort();
+        want.sort();
+        assert_eq!(keys, want);
+        let r = call("phone.set", &json!({ "key": "pushWhenIdel", "value": 5 }));
+        assert!(r.unwrap().unwrap_err().contains("no setting"));
+    }
 
     fn req(headers: &[(&str, &str)]) -> http::Request {
         http::Request {
