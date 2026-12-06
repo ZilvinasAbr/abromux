@@ -2327,6 +2327,18 @@ impl AbroMux {
         self.navigating = false;
     }
 
+    /// ⌘1–⌘8, ⌘9 for the last: the workspace with that digit, or the
+    /// Activity view's row while it's open.
+    fn select_digit(&mut self, digit: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.activity_shown() {
+            self.open_activity_row(digit, window, cx);
+        } else if digit == 9 {
+            self.select_workspace(self.workspaces.len().saturating_sub(1), window, cx);
+        } else {
+            self.select_workspace(digit - 1, window, cx);
+        }
+    }
+
     fn select_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.workspaces.len() {
             if index != self.active {
@@ -4927,18 +4939,15 @@ impl Render for AbroMux {
                     BrowserView::focus_address(b, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &Ws1, w, cx| this.select_workspace(0, w, cx)))
-            .on_action(cx.listener(|this, _: &Ws2, w, cx| this.select_workspace(1, w, cx)))
-            .on_action(cx.listener(|this, _: &Ws3, w, cx| this.select_workspace(2, w, cx)))
-            .on_action(cx.listener(|this, _: &Ws4, w, cx| this.select_workspace(3, w, cx)))
-            .on_action(cx.listener(|this, _: &Ws5, w, cx| this.select_workspace(4, w, cx)))
-            .on_action(cx.listener(|this, _: &Ws6, w, cx| this.select_workspace(5, w, cx)))
-            .on_action(cx.listener(|this, _: &Ws7, w, cx| this.select_workspace(6, w, cx)))
-            .on_action(cx.listener(|this, _: &Ws8, w, cx| this.select_workspace(7, w, cx)))
-            .on_action(cx.listener(|this, _: &Ws9, w, cx| {
-                let last = this.workspaces.len() - 1;
-                this.select_workspace(last, w, cx)
-            }))
+            .on_action(cx.listener(|this, _: &Ws1, w, cx| this.select_digit(1, w, cx)))
+            .on_action(cx.listener(|this, _: &Ws2, w, cx| this.select_digit(2, w, cx)))
+            .on_action(cx.listener(|this, _: &Ws3, w, cx| this.select_digit(3, w, cx)))
+            .on_action(cx.listener(|this, _: &Ws4, w, cx| this.select_digit(4, w, cx)))
+            .on_action(cx.listener(|this, _: &Ws5, w, cx| this.select_digit(5, w, cx)))
+            .on_action(cx.listener(|this, _: &Ws6, w, cx| this.select_digit(6, w, cx)))
+            .on_action(cx.listener(|this, _: &Ws7, w, cx| this.select_digit(7, w, cx)))
+            .on_action(cx.listener(|this, _: &Ws8, w, cx| this.select_digit(8, w, cx)))
+            .on_action(cx.listener(|this, _: &Ws9, w, cx| this.select_digit(9, w, cx)))
             .on_action(cx.listener(|this, _: &Tab1, w, cx| this.select_tab(Some(0), w, cx)))
             .on_action(cx.listener(|this, _: &Tab2, w, cx| this.select_tab(Some(1), w, cx)))
             .on_action(cx.listener(|this, _: &Tab3, w, cx| this.select_tab(Some(2), w, cx)))
