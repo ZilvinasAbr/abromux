@@ -1590,7 +1590,9 @@ impl AbroMux {
     fn render_workspace_row(&self, i: usize, ws: &Workspace, cx: &mut Context<Self>) -> AnyElement {
         let settings = cx.global::<Settings>();
         let sb = settings.sidebar.clone();
-        let colors = &settings.workspace_colors;
+        let colors_selection = settings.workspace_colors.selection_color;
+        let solid = settings.workspace_colors.indicator_style == IndicatorStyle::SolidFill;
+        let unselected_fill_opacity = settings.workspace_colors.unselected_fill_opacity;
         let z = sb.font_size / 12.5;
         let details = !sb.hide_all_details;
         let active = i == self.active;
@@ -1606,11 +1608,29 @@ impl AbroMux {
             .map(|s| s.title(cx))
             .unwrap_or_default();
         let cwd = ws.cwd(cx);
-        // Only a folder on this machine has a branch to look up here.
-        let branch = ws.local_cwd(cx).as_deref().and_then(|c| self.branch(c));
-        let path = cwd
+        let local_cwd = ws.local_cwd(cx);
+        // A workspace folder shows the repos checked out in it, not its
+        // `~/.abromux/ws/…` path. Only a folder on this machine has a branch
+        // to look up here.
+        let checkouts: Vec<String> = ws
+            .home
             .as_deref()
-            .map(|c| short_path(c, sb.path_last_segment_only));
+            .map(crate::gitlab::checkout_names)
+            .unwrap_or_default();
+        let branch = local_cwd.as_deref().and_then(|c| self.branch(c));
+        let path = if ws.home.is_some() && !checkouts.is_empty() {
+            Some(if checkouts.len() == 1 {
+                checkouts[0].clone()
+            } else {
+                format!("{} +{}", checkouts[0], checkouts.len() - 1)
+            })
+        } else if ws.home.is_some() {
+            // Workspace folder with no checkouts yet: skip redundant `~/.ab...`.
+            None
+        } else {
+            cwd.as_deref()
+                .map(|c| short_path(c, sb.path_last_segment_only))
+        };
         let meta: Vec<(bool, String)> = match (&branch, &path) {
             (Some(b), Some(p)) if sb.stack_branch_directory => {
                 vec![(true, b.clone()), (false, p.clone())]
@@ -1626,13 +1646,12 @@ impl AbroMux {
         // selected.
         let selection = sb
             .selection_color
-            .or(colors.selection_color)
+            .or(colors_selection)
             .unwrap_or(rgb(pal().accent));
-        let solid = colors.indicator_style == IndicatorStyle::SolidFill;
         let bg = match (ws.color, solid, active) {
             (Some(c), true, true) => Some(rgb(c)),
             (Some(c), true, false) => Some(Rgba {
-                a: colors.unselected_fill_opacity,
+                a: unselected_fill_opacity,
                 ..rgb(c)
             }),
             (_, _, true) => Some(selection),
@@ -1681,7 +1700,7 @@ impl AbroMux {
         // A notification, or a tab marked unread by hand.
         let dot = self.ws_unread(ws);
         let status = details
-            .then(|| self.render_ws_status(ws, filled, &sb))
+            .then(|| self.render_ws_status(ws, filled, &sb, cx))
             .flatten();
         // A workspace on another machine says which.
         let host = ws.host.as_deref().map(crate::servers::label);
@@ -1875,7 +1894,7 @@ impl AbroMux {
                                 if sb.wrap_workspace_titles {
                                     d
                                 } else {
-                                    d.truncate()
+                                    d.overflow_hidden().whitespace_nowrap().text_ellipsis()
                                 }
                             })
                             .text_size(px(12.5 * z))
@@ -2047,7 +2066,16 @@ impl AbroMux {
                         .when(is_branch, |s| {
                             s.child(icon("git-branch").size(px(10. * z)).text_color(sub))
                         })
-                        .child(div().truncate().font_family(mono_font()).child(text))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_family(mono_font())
+                                .child(text),
+                        )
                 }))
             })
             .context_menu(move |menu, window, cx| {

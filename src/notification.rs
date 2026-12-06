@@ -501,6 +501,7 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.record_nav();
         // A hidden pinned tab comes back into the layout first.
         self.show_hidden(surface, false, window, cx);
         let Some(wi) = self.workspaces.iter().position(|w| w.owns(surface)) else {
@@ -548,6 +549,7 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.record_nav();
         let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) else {
             return false;
         };

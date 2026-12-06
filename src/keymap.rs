@@ -71,6 +71,7 @@ pub const ACTIONS: &[Act] = {
             [(None, ["cmd-shift-i"])];
         "cleanUpWorkspaceFolder", Some("Clean Up and Delete Workspace Folder…"), CleanUpWorkspaceFolder,
             [(None, ["cmd-shift-x"])];
+        "startTask", Some("Start Task (Repo / Ticket / MR)…"), StartTask, [(None, ["alt-cmd-n"])];
         "renameWorkspace", Some("Rename Workspace…"), RenameWorkspace, [(None, ["cmd-shift-r"])];
         "editWorkspaceDescription", Some("Edit Workspace Description…"), EditDescription,
             [(None, ["alt-cmd-e"])];
@@ -84,7 +85,6 @@ pub const ACTIONS: &[Act] = {
         "toggleWorkspaceGroup", Some("Collapse or Expand Group"), ToggleGroup, [(None, [])];
         "reopenPreviousSession", Some("Reopen Previous Session"), ReopenSession,
             [(None, ["cmd-shift-o"])];
-        "importCmuxSession", Some("Import cmux Session"), ImportCmuxSession, [(None, [])];
         "checkForUpdates", Some("Check for Updates"), update::CheckForUpdates, [(None, [])];
         "applyUpdateIfAvailable", Some("Apply Update (If Available)"), update::ApplyUpdate,
             [(None, [])];
@@ -110,6 +110,8 @@ pub const ACTIONS: &[Act] = {
         "nextTab", Some("Next Tab"), NextTab, [(None, ["cmd-}", "ctrl-tab"])];
         "previousTab", Some("Previous Tab"), PrevTab, [(None, ["cmd-{", "ctrl-shift-tab"])];
         "lastPane", Some("Focus Last Pane"), LastPane, [(None, [])];
+        "navigateBack", Some("Navigate Back"), NavigateBack, [(None, ["alt-cmd-["])];
+        "navigateForward", Some("Navigate Forward"), NavigateForward, [(None, ["alt-cmd-]"])];
         "focusLeft", Some("Focus Pane Left"), FocusLeft, [(None, ["alt-cmd-left"])];
         "focusRight", Some("Focus Pane Right"), FocusRight, [(None, ["alt-cmd-right"])];
         "focusUp", Some("Focus Pane Up"), FocusUp, [(None, ["alt-cmd-up"])];
@@ -231,6 +233,7 @@ pub const LINUX: &[(&str, Keys)] = &[
     ("newWorkspace", &[(None, &["ctrl-shift-n"])]),
     ("newFolderWorkspace", &[(None, &["ctrl-alt-n"])]),
     ("cleanUpWorkspaceFolder", &[(None, &["ctrl-alt-x"])]),
+    ("startTask", &[(None, &["ctrl-alt-shift-n"])]),
     ("renameWorkspace", &[(None, &["ctrl-alt-r"])]),
     ("editWorkspaceDescription", &[(None, &["ctrl-alt-e"])]),
     ("reopenPreviousSession", &[(None, &["ctrl-alt-o"])]),
@@ -247,6 +250,8 @@ pub const LINUX: &[(&str, Keys)] = &[
     ("closeAndUnpinTab", &[(None, &["ctrl-alt-w"])]),
     ("nextTab", &[(None, &["ctrl-pagedown", "ctrl-tab"])]),
     ("previousTab", &[(None, &["ctrl-pageup", "ctrl-shift-tab"])]),
+    ("navigateBack", &[(None, &["ctrl-alt--"])]),
+    ("navigateForward", &[(None, &["ctrl-alt-="])]),
     ("focusLeft", &[(None, &["ctrl-alt-left"])]),
     ("focusRight", &[(None, &["ctrl-alt-right"])]),
     ("focusUp", &[(None, &["ctrl-alt-up"])]),

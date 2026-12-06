@@ -653,7 +653,11 @@ impl Workspace {
             return false;
         }
         if i == self.active_tab {
-            let next = if i + 1 < self.win_tabs.len() { i + 1 } else { i - 1 };
+            let next = if i + 1 < self.win_tabs.len() {
+                i + 1
+            } else {
+                i - 1
+            };
             self.activate_tab(next);
         }
         self.win_tabs.remove(i);
@@ -706,10 +710,7 @@ impl Workspace {
                 let dest = if single {
                     self.focused_pane
                 } else {
-                    targets
-                        .get(slot_idx)
-                        .copied()
-                        .unwrap_or(self.focused_pane)
+                    targets.get(slot_idx).copied().unwrap_or(self.focused_pane)
                 };
                 id_map.push((p.id, dest));
                 entries.push((dest, p.tabs));
@@ -1472,10 +1473,17 @@ mod tests {
         assert_eq!(ws.tab_count(), 1);
         ws.new_tab(pane(2));
         assert_eq!((ws.tab_count(), ws.active_tab, ws.focused_pane), (2, 1, 2));
-        assert!(ws.root.split(2, Axis::Horizontal, false, pane(3), 100).is_ok());
+        assert!(
+            ws.root
+                .split(2, Axis::Horizontal, false, pane(3), 100)
+                .is_ok()
+        );
         // Every tab's panes, in tab order; only the shown tab's are shown.
         assert_eq!(ws.panes().map(|p| p.id).collect::<Vec<_>>(), vec![1, 2, 3]);
-        assert_eq!(ws.shown_panes().map(|p| p.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(
+            ws.shown_panes().map(|p| p.id).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
         assert!(ws.shows(3) && !ws.shows(1));
         assert!(ws.pane_mut(1).is_some());
         assert_eq!(ws.tab_of_pane(3), Some(1));
@@ -1489,7 +1497,10 @@ mod tests {
         // Closing a tab's last pane closes the tab, not the workspace.
         assert!(ws.remove_pane(1));
         assert_eq!((ws.tab_count(), ws.active_tab), (1, 0));
-        assert_eq!(ws.shown_panes().map(|p| p.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(
+            ws.shown_panes().map(|p| p.id).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
         assert!(ws.remove_pane(3));
         assert!(!ws.remove_pane(2), "the last pane of the last tab stays");
     }
@@ -1533,7 +1544,10 @@ mod tests {
             ],
         );
         assert_eq!(multi_folded.remove(&3).unwrap(), (vec![101], vec![]));
-        assert_eq!(multi_folded.remove(&4).unwrap(), (vec![102, 103], vec![201]));
+        assert_eq!(
+            multi_folded.remove(&4).unwrap(),
+            (vec![102, 103], vec![201])
+        );
 
         // Multi-pane split workspace is kept intact when unpacking (Option A).
         let mut split_ws = Workspace::new(1, None, Node::Leaf(pane(1)), 1);
@@ -1581,16 +1595,27 @@ mod tests {
     #[test]
     fn hidden_pane_split_zoom_preservation_and_tab_reorder() {
         let mut ws = Workspace::new(1, None, Node::Leaf(pane(1)), 1);
-        assert!(ws.root.split(1, Axis::Horizontal, false, pane(2), 100).is_ok());
+        assert!(
+            ws.root
+                .split(1, Axis::Horizontal, false, pane(2), 100)
+                .is_ok()
+        );
         ws.zoom = Some(1);
         ws.new_tab(pane(3));
-        assert!(ws.root.split(3, Axis::Horizontal, false, pane(4), 101).is_ok());
+        assert!(
+            ws.root
+                .split(3, Axis::Horizontal, false, pane(4), 101)
+                .is_ok()
+        );
         ws.zoom = Some(3);
         ws.new_tab(pane(5));
         assert_eq!(ws.active_tab, 2);
 
         // Splitting a pane inside a hidden window tab works.
-        assert!(ws.split_pane_node(1, Axis::Vertical, false, pane(6), 102).is_ok());
+        assert!(
+            ws.split_pane_node(1, Axis::Vertical, false, pane(6), 102)
+                .is_ok()
+        );
         assert_eq!(ws.tab_root(0).unwrap().panes().count(), 3);
 
         // Removing a hidden tab's pane preserves the shown tab's zoom.
@@ -1610,7 +1635,10 @@ mod tests {
         let mut two = Workspace::new(1, None, Node::Leaf(pane(10)), 10);
         two.new_tab(pane(11));
         assert!(two.remove_pane(11));
-        assert_eq!((two.tab_count(), two.active_tab, two.focused_pane), (1, 0, 10));
+        assert_eq!(
+            (two.tab_count(), two.active_tab, two.focused_pane),
+            (1, 0, 10)
+        );
 
         // move_win_tab reorders and tracks active_tab accurately.
         let mut tabs = Workspace::new(1, None, Node::Leaf(pane(1)), 1);

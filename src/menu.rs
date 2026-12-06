@@ -5,14 +5,13 @@
 
 use crate::{
     About, CloseTab, CloseWorkspace, CommandPalette, EditDescription, FlashPane, FocusAddressBar,
-    FocusDown, FocusLeft, FocusRight, FocusUp, GroupByFolder, ImportCmuxSession, JumpToUnread,
-    LastPane, MarkOldestUnreadAndJumpNext, MoveWorkspaceDown, MoveWorkspaceUp, NewBrowser,
-    NewClaudeChat, NewFolderWorkspace, NewGroup, NewTerminal, NewWorkspace, NextTab, NextWorkspace,
-    OpenConfig, OpenInitLua, OpenSettings, PrevTab, PrevWorkspace, Quit, ReloadConfig, RenameTab,
-    RenameWorkspace, ReopenSession, SplitDown, SplitRight, ToggleActivity, ToggleClaudeView,
-    ToggleGroup, TogglePaneLayout, ToggleSidebar, ToggleUnread, ToggleWorkspaceUnread, ToggleZoom,
-    Ungroup,
-    WorkspaceSwitcher, browser, channel, terminal,
+    FocusDown, FocusLeft, FocusRight, FocusUp, GroupByFolder, JumpToUnread, LastPane,
+    MarkOldestUnreadAndJumpNext, MoveWorkspaceDown, MoveWorkspaceUp, NavigateBack, NavigateForward,
+    NewBrowser, NewClaudeChat, NewFolderWorkspace, NewGroup, NewTerminal, NewWorkspace, NextTab,
+    NextWorkspace, OpenConfig, OpenInitLua, OpenSettings, PrevTab, PrevWorkspace, Quit,
+    ReloadConfig, RenameTab, RenameWorkspace, ReopenSession, SplitDown, SplitRight, StartTask,
+    ToggleActivity, ToggleClaudeView, ToggleGroup, TogglePaneLayout, ToggleSidebar, ToggleUnread,
+    ToggleWorkspaceUnread, ToggleZoom, Ungroup, WorkspaceSwitcher, browser, channel, terminal,
 };
 use gpui::*;
 
@@ -128,6 +127,7 @@ pub fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("New Workspace", NewWorkspace),
                 MenuItem::action("New Workspace Folder…", NewFolderWorkspace),
+                MenuItem::action("Start Task…", StartTask),
                 MenuItem::action("New Terminal Tab", NewTerminal),
                 MenuItem::action("New Browser Tab", NewBrowser),
                 MenuItem::action("New Claude Tab", NewClaudeChat),
@@ -155,7 +155,6 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Open Workspace in Editor", crate::OpenInEditor),
                 MenuItem::separator(),
                 MenuItem::action("Reopen Previous Session", ReopenSession),
-                MenuItem::action("Import cmux Session", ImportCmuxSession),
             ],
         },
         Menu {
@@ -192,7 +191,10 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Show Activity", ToggleActivity),
                 MenuItem::action("Toggle Pane Zoom", ToggleZoom),
-                MenuItem::action("Toggle Layout: Tabs in Panes ↔ Panes in Tabs", TogglePaneLayout),
+                MenuItem::action(
+                    "Toggle Layout: Tabs in Panes ↔ Panes in Tabs",
+                    TogglePaneLayout,
+                ),
                 MenuItem::action("Flash Focused Pane", FlashPane),
                 MenuItem::separator(),
                 MenuItem::action("Increase Font Size", terminal::IncreaseFontSize),
@@ -254,6 +256,8 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Focus Pane Up", FocusUp),
                 MenuItem::action("Focus Pane Down", FocusDown),
                 MenuItem::action("Focus Last Pane", LastPane),
+                MenuItem::action("Navigate Back", NavigateBack),
+                MenuItem::action("Navigate Forward", NavigateForward),
             ],
         },
         Menu {

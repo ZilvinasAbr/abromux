@@ -172,14 +172,17 @@ impl AbroMux {
         let now = SystemTime::now();
         let look = Look::new(cx);
         let unread_rows = self.render_unread_rows(now, &look, cx);
-        let any_unread = self.notifications.iter().any(|n| !n.read) || !self.manual_unread.is_empty();
+        let any_unread =
+            self.notifications.iter().any(|n| !n.read) || !self.manual_unread.is_empty();
         let groups: Vec<(State, Vec<(EntityId, &Entry)>)> = State::ALL
             .into_iter()
             .map(|state| {
                 let mut entries: Vec<(EntityId, &Entry)> = self
                     .activity
                     .iter()
-                    .filter(|(s, e)| e.state == state && self.workspaces.iter().any(|w| w.owns(**s)))
+                    .filter(|(s, e)| {
+                        e.state == state && self.workspaces.iter().any(|w| w.owns(**s))
+                    })
                     .map(|(s, e)| (*s, e))
                     .collect();
                 entries.sort_by_key(|e| std::cmp::Reverse(e.1.since));
@@ -295,6 +298,7 @@ impl AbroMux {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let z = look.z;
+        let blocked = e.state == State::Blocked;
         let ws = self.workspaces.iter().find(|w| w.owns(surface));
         let place = ws.map(|w| w.name(cx)).unwrap_or_default();
         let title = self
@@ -337,12 +341,11 @@ impl AbroMux {
                             })
                             .child("Needs input"),
                     )
-                    .children(e.asked.as_ref().map(|asked| {
-                        div()
-                            .text_color(c.fg)
-                            .line_clamp(2)
-                            .child(asked.clone())
-                    }))
+                    .children(
+                        e.asked
+                            .as_ref()
+                            .map(|asked| div().text_color(c.fg).line_clamp(2).child(asked.clone())),
+                    )
                     .into_any_element(),
             ),
             State::Working => e.doing.clone().map(|doing| {
@@ -416,7 +419,11 @@ impl AbroMux {
             e.state == State::Working,
         )
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_surface(surface, window, cx);
+            if blocked {
+                this.open_float(surface, window, cx);
+            } else {
+                this.open_surface(surface, window, cx);
+            }
         }))
         .into_any_element()
     }
@@ -513,6 +520,7 @@ impl AbroMux {
         let blocked = list.iter().any(|i| i.why == Why::Blocked);
         let rows = list.into_iter().take(shown).map(|item| {
             let surface = item.surface;
+            let why = item.why;
             let ws = self.workspaces.iter().find(|w| w.owns(surface));
             let place = ws.map(|w| w.name(cx)).unwrap_or_default();
             let who = self.activity.get(&surface).map(|e| e.who.as_str());
@@ -590,10 +598,15 @@ impl AbroMux {
                         ),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_surface(surface, window, cx);
+                    if why == Why::Blocked {
+                        this.open_float(surface, window, cx);
+                    } else {
+                        this.open_surface(surface, window, cx);
+                    }
                 }))
                 .into_any_element()
         });
+        let rows: Vec<AnyElement> = rows.collect();
         // At the bottom edge, which stays put as the tray grows upward, so
         // a second click in the same place folds it again.
         let more = (total > FOLDED_ROWS).then(|| {

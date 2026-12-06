@@ -827,40 +827,6 @@ impl AbroMux {
                     .collect::<Vec<_>>()
             ),
             "workspace.current" => self.describe_ws(self.active, false, cx),
-            "workspace.create" if p.get("layout").is_some_and(|l| !l.is_null()) => {
-                // The CLI passes the JSON as text.
-                let layout = match &p["layout"] {
-                    Value::String(s) => serde_json::from_str(s),
-                    v => serde_json::from_value(v.clone()),
-                }
-                .context("bad --layout")?;
-                let spec = crate::layout::WorkspaceSpec {
-                    layout: Some(layout),
-                    ..Default::default()
-                };
-                spec.check().map_err(anyhow::Error::msg)?;
-                let base = str_param(p, "cwd")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(crate::paths::home);
-                let prev = self.workspaces.get(self.active).map(|w| w.id);
-                let name = str_param(p, "name").map(String::from);
-                let wi = self.open_layout(&spec, name, &base, window, cx);
-                self.workspaces[wi].description =
-                    str_param(p, "description").and_then(abromux_core::text::clean_description);
-                let new_id = self.workspaces[wi].id;
-                if let Some(g) = str_param(p, "group") {
-                    let g = self.find_group(g)?;
-                    self.set_group(wi, Some(g), cx);
-                }
-                // By id: the new one may have gone in above it.
-                if !bool_param(p, "focus", true)
-                    && let Some(i) = prev.and_then(|id| self.ws_index(id))
-                {
-                    self.select_workspace(i, window, cx);
-                }
-                let wi = self.ws_index(new_id).unwrap_or(wi);
-                self.describe_ws(wi, false, cx)
-            }
             "workspace.create" => {
                 let folder = str_param(p, "folder").map(std::path::PathBuf::from);
                 if let Some(f) = &folder {
@@ -1299,9 +1265,7 @@ impl AbroMux {
                             .map_err(anyhow::Error::msg)?,
                     ),
                     None if self.launch_session.is_none() => {
-                        bail!(
-                            "this launch restored no session; pass --from <stable|nightly|cmux|file>"
-                        )
+                        bail!("this launch restored no session; pass --from <stable|nightly|file>")
                     }
                     None => None,
                 };

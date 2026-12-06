@@ -325,6 +325,8 @@ pub struct Chat {
     /// Permission prompts waiting, by request id: the tool's input and the
     /// rules "always allow" would add.
     asks: HashMap<String, (Value, Value)>,
+    /// Last tool activity summary while running (for sidebar activity preview).
+    pub activity: Option<String>,
     /// Control requests sent, for their ids.
     request_n: u64,
     pending: HashMap<String, Pending>,
@@ -357,6 +359,7 @@ impl Chat {
             ready: false,
             state: State::Idle,
             asks: HashMap::new(),
+            activity: None,
             request_n: 0,
             pending: HashMap::new(),
             files: None,
@@ -741,6 +744,7 @@ impl Chat {
                 self.events.clear();
                 self.keyed.clear();
                 self.asks.clear();
+                self.activity = None;
                 self.outbox.clear();
                 self.outbox.push(json!({"t": "reset"}));
                 self.set_state(State::Idle, notices);
@@ -810,6 +814,7 @@ impl Chat {
         self.events.clear();
         self.keyed.clear();
         self.asks.clear();
+        self.activity = None;
         self.pending.clear();
         self.outbox.clear();
         self.outbox.push(json!({"t": "reset"}));
@@ -836,6 +841,7 @@ impl Chat {
         self.proc = None;
         self.generation += 1;
         self.asks.clear();
+        self.activity = None;
         self.pending.clear();
         self.events.clear();
         self.keyed.clear();
@@ -1009,6 +1015,7 @@ impl Chat {
             Line::Exited(tail) => {
                 self.proc = None;
                 self.asks.clear();
+                self.activity = None;
                 if self.state == State::Running || self.state == State::Waiting {
                     let tail = tail.trim();
                     let text = if tail.is_empty() {
@@ -1076,6 +1083,7 @@ impl Chat {
                         }
                         t => format!("Asks to use {t}"),
                     };
+                    self.activity = Some(what.clone());
                     self.set_state(State::Waiting, notices);
                     notices.push(Notice::NeedsInput(what));
                 } else {
@@ -1229,6 +1237,16 @@ impl Chat {
                 let mut out = vec![];
                 self.tr.line(&v, &mut out);
                 for ev in out {
+                    if ev["t"] == "tool"
+                        && let Some(name) = ev["name"].as_str()
+                    {
+                        let summary = ev["summary"].as_str().unwrap_or_default().trim();
+                        self.activity = Some(if summary.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{name} {}", first_line(summary, 50))
+                        });
+                    }
                     self.emit(ev);
                 }
                 let error = v["is_error"].as_bool() == Some(true);
@@ -1243,6 +1261,7 @@ impl Chat {
                         .unwrap_or_else(|| "Finished".into())
                 };
                 self.asks.clear();
+                self.activity = None;
                 self.set_state(State::Done, notices);
                 notices.push(Notice::Finished(summary));
             }
@@ -1253,6 +1272,16 @@ impl Chat {
                     self.set_state(State::Running, notices);
                 }
                 for ev in out {
+                    if ev["t"] == "tool"
+                        && let Some(name) = ev["name"].as_str()
+                    {
+                        let summary = ev["summary"].as_str().unwrap_or_default().trim();
+                        self.activity = Some(if summary.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{name} {}", first_line(summary, 50))
+                        });
+                    }
                     self.emit(ev);
                 }
             }

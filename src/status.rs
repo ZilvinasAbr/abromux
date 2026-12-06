@@ -15,7 +15,7 @@ use abromux_core::program_status::{self, Kind, Shown, State};
 use abromux_core::status::KEEP_LOG;
 pub use abromux_core::status::{ERROR, ICONS, RUNNING, SUCCESS, WARNING};
 use gpui::{prelude::*, *};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 pub fn level_color(level: LogLevel) -> u32 {
     match level {
@@ -30,19 +30,32 @@ pub fn level_color(level: LogLevel) -> u32 {
 impl AbroMux {
     /// Set (or replace) pill `key` on workspace `wi`.
     pub(crate) fn set_status(&mut self, wi: usize, status: Status, cx: &mut Context<Self>) {
+        let ws_id = self.workspaces[wi].id;
         let list = &mut self.workspaces[wi].status;
         match list.iter_mut().find(|s| s.key == status.key) {
-            Some(s) => *s = status,
-            None => list.push(status),
+            Some(s) => {
+                if s.value != status.value || s.color != status.color {
+                    self.status_since
+                        .insert((ws_id, status.key.clone()), Instant::now());
+                }
+                *s = status;
+            }
+            None => {
+                self.status_since
+                    .insert((ws_id, status.key.clone()), Instant::now());
+                list.push(status);
+            }
         }
         cx.notify();
     }
 
     /// Remove pill `key` from workspace `wi`; false if it wasn't there.
     pub(crate) fn clear_status(&mut self, wi: usize, key: &str, cx: &mut Context<Self>) -> bool {
+        let ws_id = self.workspaces[wi].id;
         let list = &mut self.workspaces[wi].status;
         let before = list.len();
         list.retain(|s| s.key != key);
+        self.status_since.remove(&(ws_id, key.to_string()));
         cx.notify();
         list.len() != before
     }
@@ -281,6 +294,7 @@ impl AbroMux {
         ws: &Workspace,
         active: bool,
         sb: &SidebarSettings,
+        cx: &App,
     ) -> Option<AnyElement> {
         let z = sb.font_size / 12.5;
         // An agent working or done shows as the row's dots or nothing (the
@@ -315,7 +329,9 @@ impl AbroMux {
                 _ => s.key.clone(),
             };
             // An agent's unread notification rides on its pill, one line,
-            // instead of a separate bell line under the workspace.
+            // instead of a separate bell line under the workspace. When a
+            // Claude tab is actively working with no unread notification, show
+            // its live tool activity instead so you can tell what it's doing.
             let detail = s
                 .owner
                 .filter(|_| sb.show_notification_message)
@@ -325,10 +341,31 @@ impl AbroMux {
                         .rev()
                         .find(|n| !n.read && n.surface == o)
                         .map(|n| n.body.clone())
+                })
+                .or_else(|| {
+                    let owner = s.owner?;
+                    ws.all_surfaces()
+                        .find(|sf| sf.entity_id() == owner)
+                        .and_then(|sf| match sf {
+                            Surface::Browser(b) => {
+                                b.read(cx).chat.as_ref().and_then(|c| c.activity.clone())
+                            }
+                            _ => None,
+                        })
                 });
             let state = s.color.map_or(sub, rgb);
             // `set_agent_status`'s "Needs input".
             let needs = s.owner.is_some() && s.color == Some(WARNING);
+            let running = s.owner.is_some() && s.color == Some(RUNNING);
+            let elapsed = if needs || running {
+                self.status_since
+                    .get(&(ws.id, s.key.clone()))
+                    .map(|t| t.elapsed().as_secs())
+                    .filter(|&secs| secs >= 60)
+                    .map(|secs| abromux_gitlab::time::ago_short(secs as i64))
+            } else {
+                None
+            };
             div()
                 .flex()
                 .items_center()
@@ -343,7 +380,7 @@ impl AbroMux {
                         d.flex_none()
                     }
                 })
-                .bg(match (needs && detail.is_some(), active) {
+                .bg(match (needs, active) {
                     (true, false) => rgba(WARNING << 8 | 0x22),
                     (_, true) => rgba(0x0000002e),
                     _ => tint(0x0d),
@@ -375,13 +412,20 @@ impl AbroMux {
                         .flex_none()
                         .max_w(px(150.))
                         .truncate()
-                        .text_color(if detail.is_some() && !active {
+                        .text_color(if (detail.is_some() || needs) && !active {
                             state
                         } else {
                             fg
                         })
                         .child(s.value.clone()),
                 )
+                .children(elapsed.map(|age| {
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(sub)
+                        .child(age)
+                }))
                 .children(detail.map(|t| {
                     div()
                         .flex_1()

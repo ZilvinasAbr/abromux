@@ -48,7 +48,6 @@ The first ref printed is the new terminal. Keep it; every later command needs it
 - `new-split <left|right|up|down>`: splits your pane (or `--surface`'s).
 - `new-surface`: a new tab in your pane (or `--pane`).
 - `new-workspace --name <title> --cwd <dir> [--description <text>] [--group group:N]`: a new sidebar entry.
-- `new-workspace --name <title> --cwd <dir> --layout '<json>'`: a new workspace already split, in cmux's layout format: `{"direction": "horizontal", "split": 0.5, "children": [{"pane": {"surfaces": [{"command": "npm run dev"}]}}, {"pane": {"surfaces": [{"type": "browser", "url": "localhost:3000"}]}}]}`. `--layout @file.json` reads it from a file.
 - All take `--command <text>` (typed into the new shell, then Enter), `--cwd <dir>` and `--type browser --url <url>`.
 - `new-split`, `new-surface` and `new-pane` take `--label <name>`: name the tab so you (and the user) can target it as `--surface <name>`.
 - Add `--wait` to run a `--command` to completion: the CLI waits for it to finish and exits with its status. The terminal stays open with the output, so read it afterwards with `read-screen`:
