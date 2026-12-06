@@ -44,6 +44,7 @@
 //!   → `{"ok":true,"code":n|null}`: its exit status, null if a signal ended it
 
 mod alone;
+mod commands;
 pub mod control;
 pub mod folder;
 pub mod http;
@@ -1691,9 +1692,17 @@ impl Server {
                 Err(e) => json!({ "id": id, "ok": false, "error": e }),
             });
         }
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+        // The palette's commands are the server's, with an app or not.
+        if matches!(method, "command.list" | "command.run") {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            return Some(match self.command(method, &params) {
+                Ok(v) => json!({ "id": id, "ok": true, "result": v }),
+                Err(e) => json!({ "id": id, "ok": false, "error": e }),
+            });
+        }
         // A phone, with no app on this machine to answer it: the server
         // does (alone.rs).
-        let params = req.get("params").cloned().unwrap_or(Value::Null);
         if alone::from_phone(&params)
             && !phone::local_app()
             && let Some(r) = self.alone(method, &params)

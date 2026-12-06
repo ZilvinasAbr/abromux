@@ -141,6 +141,43 @@ pub fn run(pos: &[String], opts: &Map<String, Value>, as_json: bool) -> Result<(
                 println!("Forgot {} phone(s).", r["forgot"]);
                 Ok(())
             }
+            // The iPhone app's notifications: the APNs auth key (.p8) from
+            // the Apple developer account the app is signed with.
+            "apns" => {
+                let file = pos.get(2).ok_or(
+                    "remote push apns <AuthKey.p8> --key-id <id> --team-id <id> (or `none` to forget it)",
+                )?;
+                let (key, key_id, team_id) = if file == "none" {
+                    (String::new(), String::new(), String::new())
+                } else {
+                    let key = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                    let opt = |n: &str| opts.get(n).and_then(Value::as_str).map(String::from);
+                    // AuthKey_<KEYID>.p8 names its key id.
+                    let from_name = std::path::Path::new(file)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.strip_prefix("AuthKey_"))
+                        .map(String::from);
+                    let key_id = opt("key-id")
+                        .or(from_name)
+                        .ok_or("--key-id: the key's 10-character id")?;
+                    let team_id =
+                        opt("team-id").ok_or("--team-id: the developer team's 10-character id")?;
+                    (key, key_id, team_id)
+                };
+                let r = call(
+                    "phone.push",
+                    json!({ "action": "apns", "key": key, "keyId": key_id, "teamId": team_id }),
+                )?;
+                match r["key"].as_str() {
+                    Some(k) => println!(
+                        "iPhone app notifications: signed with key {k}; {} iPhone(s).",
+                        r["devices"]
+                    ),
+                    None => println!("iPhone app notifications: off (no key)."),
+                }
+                Ok(())
+            }
             "list" => {
                 let r = call("phone.push", json!({ "action": "list" }))?;
                 for s in r.as_array().into_iter().flatten() {
@@ -148,7 +185,9 @@ pub fn run(pos: &[String], opts: &Map<String, Value>, as_json: bool) -> Result<(
                 }
                 Ok(())
             }
-            s => Err(format!("remote push: unknown {s:?} (list, test, clear)")),
+            s => Err(format!(
+                "remote push: unknown {s:?} (list, test, clear, apns)"
+            )),
         },
         s => Err(format!(
             "remote: unknown subcommand {s:?} (status, enable, disable, pair, allow, deny, push)"
@@ -195,6 +234,14 @@ fn print_status(st: &Value) {
         }
     );
     println!("  notifications: {} phone(s)", st["push_subscriptions"]);
+    match st["apns"]["key"].as_str() {
+        Some(k) => println!("  iPhone app: {} iPhone(s), key {k}", st["apns"]["devices"]),
+        None if st["apns"]["devices"].as_u64().unwrap_or(0) > 0 => println!(
+            "  iPhone app: {} iPhone(s), no key to notify them (`abromux remote push apns`)",
+            st["apns"]["devices"]
+        ),
+        None => {}
+    }
 }
 
 /// The URL, as text and as a QR code to scan with the phone's camera.
