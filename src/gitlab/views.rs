@@ -29,6 +29,39 @@ pub fn tab_mr(s: &Surface, st: &Store, cx: &App) -> Option<MrKey> {
 }
 
 impl AbroMux {
+    /// If `url` carries `#note_<id>` and surface `id` is a GitLab tab, tell it
+    /// to open `url` so it scrolls to and highlights the note.
+    pub(crate) fn open_gitlab_note(
+        &self,
+        id: EntityId,
+        url: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if abromux_gitlab::note_id_of_url(url).is_none() {
+            return;
+        }
+        let Some(p) = self
+            .workspaces
+            .iter()
+            .flat_map(|w| w.all_surfaces())
+            .find_map(|s| match s {
+                Surface::Plugin(p) if s.entity_id() == id && p.plugin() == "gitlab" => {
+                    Some(p.clone())
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let _ = p.command(
+            "open",
+            &serde_json::json!({ "url": url.trim() }),
+            window,
+            cx,
+        );
+    }
+
     /// `key` in a GitLab tab: the one already showing it in this workspace,
     /// else a new tab in the focused pane. A new one starts from the cache.
     pub(crate) fn open_mr(&mut self, key: MrKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -59,11 +92,26 @@ impl AbroMux {
         let key = MrKey::parse(text).ok_or_else(|| {
             anyhow::anyhow!("not a merge request: give its URL or group/project!iid")
         })?;
-        let elsewhere = abromux_gitlab::api::parse_mr_url(text).is_some_and(|(host, ..)| {
-            abromux_gitlab::cache::host_key(&host) != store(cx).read(cx).host
-        });
-        if elsewhere {
-            self.open_plugin_link("gitlab", text.trim(), window, cx);
+        if let Some((host, ..)) = abromux_gitlab::api::parse_mr_url(text) {
+            let st = store(cx).read(cx);
+            let elsewhere = abromux_gitlab::cache::host_key(&host) != st.host;
+            if elsewhere {
+                self.open_plugin_link("gitlab", text.trim(), window, cx);
+            } else {
+                let existing = self.workspaces[self.active]
+                    .surfaces()
+                    .find(|s| tab_mr(s, st, cx).as_ref() == Some(&key))
+                    .map(|s| s.entity_id());
+                match existing {
+                    Some(id) => {
+                        self.focus_surface(id, cx);
+                        self.focus_active(window, cx);
+                        self.open_gitlab_note(id, text, window, cx);
+                        cx.notify();
+                    }
+                    None => self.open_plugin_link("gitlab", text.trim(), window, cx),
+                }
+            }
         } else {
             self.open_mr(key.clone(), window, cx);
         }

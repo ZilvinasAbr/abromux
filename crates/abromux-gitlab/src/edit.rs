@@ -302,6 +302,20 @@ impl GitLabView {
         self.restore_viewed(&r, cx);
         self.writes.base = Some(r);
         self.present(cx);
+        self.apply_pending_note(fetched.is_some() && !self.refreshing(), cx);
+    }
+
+    pub(crate) fn apply_pending_note(&mut self, final_load: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_note else {
+            return;
+        };
+        let found = self.scroll_to_note(id, cx);
+        if final_load {
+            self.pending_note = None;
+            if !found && self.highlighted_note == Some(id) {
+                self.highlighted_note = None;
+            }
+        }
     }
 
     /// The review on screen gone (loading another, failed, back to the list).
