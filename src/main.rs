@@ -42,6 +42,7 @@ mod quit;
 mod remote;
 mod server;
 mod servers;
+mod server_status;
 mod session;
 mod settings;
 mod settings_window;
@@ -238,6 +239,7 @@ impl Assets {
             };
         }
         embed!(
+            "server",
             "smartphone",
             "terminal",
             "claude",

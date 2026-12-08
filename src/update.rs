@@ -608,7 +608,7 @@ fn curl_failure(code: i32, download: bool) -> Failure {
 // ---- installing -----------------------------------------------------------
 
 /// The `.app` this binary runs from.
-fn bundle() -> Option<PathBuf> {
+pub(crate) fn bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     exe.ancestors()
         .find(|p| p.extension().is_some_and(|e| e == "app"))
