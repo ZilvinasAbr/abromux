@@ -152,6 +152,10 @@ struct PaletteView: View {
             dismiss()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { app.showNotifications = true }
         })
+        out.append(Entry(id: "app.settings", title: "Settings…", subtitle: nil, section: "App", symbol: "gearshape") {
+            dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { app.showSettings = true }
+        })
         out.append(Entry(id: "app.add", title: "Add Server…", subtitle: nil, section: "App", symbol: "server.rack") {
             dismiss()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { app.showAddServer = true }

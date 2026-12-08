@@ -5,15 +5,27 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject var app: AppModel
     @State private var column = NavigationSplitViewVisibility.automatic
+    /// On an iPhone: the list or the workspace.
+    @State private var compactColumn = NavigationSplitViewColumn.detail
+    /// The list's highlighted row. On an iPhone it clears when you go back
+    /// to the list, as in the system's apps: a row still selected there
+    /// didn't open again when tapped, so the terminal never showed until
+    /// another workspace was picked first.
+    @State private var selection: Place?
+    @Environment(\.horizontalSizeClass) private var size
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $column) {
-            Sidebar()
+        NavigationSplitView(columnVisibility: $column, preferredCompactColumn: $compactColumn) {
+            Sidebar(selection: $selection)
                 .navigationTitle("AbroMux")
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { app.showAddServer = true } label: { Image(systemName: "plus") }
                             .accessibilityLabel("Add Server")
+                    }
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { app.showSettings = true } label: { Image(systemName: "gearshape") }
+                            .accessibilityLabel("Settings")
                     }
                     ToolbarItem(placement: .topBarLeading) {
                         Button { app.showPalette = true } label: { Image(systemName: "command") }
@@ -37,6 +49,7 @@ struct RootView: View {
         .sheet(isPresented: $app.showAddServer) { AddServerView() }
         .sheet(isPresented: $app.showPalette) { PaletteView() }
         .sheet(isPresented: $app.showNotifications) { NotificationsView() }
+        .sheet(isPresented: $app.showSettings) { SettingsView() }
         .overlay(alignment: .bottom) {
             if let t = app.toast {
                 Text(t)
@@ -50,17 +63,34 @@ struct RootView: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: app.toast)
-        .onAppear { if app.servers.isEmpty { app.showAddServer = true } }
+        .onAppear {
+            if app.servers.isEmpty { app.showAddServer = true }
+            selection = app.place
+            if app.place == nil { compactColumn = .sidebar }
+        }
+        // A row tapped: open it.
+        .onChange(of: selection) { _, p in
+            guard let p else { return }
+            if p != app.place { app.open(server: p.server, workspace: p.workspace) }
+            compactColumn = .detail
+        }
+        // Opened some other way (the palette, a notification): show it.
+        .onChange(of: app.place) { _, p in
+            selection = p
+            if p != nil { compactColumn = .detail }
+        }
+        .onChange(of: compactColumn) { _, c in
+            if size == .compact, c == .sidebar { selection = nil }
+        }
     }
 }
 
 struct Sidebar: View {
     @EnvironmentObject var app: AppModel
+    @Binding var selection: Place?
 
     var body: some View {
-        List(selection: Binding(get: { app.place }, set: { p in
-            if let p { app.open(server: p.server, workspace: p.workspace) }
-        })) {
+        List(selection: $selection) {
             ForEach(app.servers) { c in
                 if let s = app.session(c.id) {
                     ServerSection(session: s)

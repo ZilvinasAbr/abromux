@@ -16,12 +16,18 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
     @Published private(set) var note: String?
     /// The Mac (or another phone) sets the size, not this phone.
     @Published private(set) var sizedElsewhere = false
-    @Published var zoom: CGFloat = CGFloat(UserDefaults.standard.double(forKey: "zoom")) {
+    @Published var zoom: CGFloat = Prefs.zoom {
         didSet {
-            UserDefaults.standard.set(Double(zoom), forKey: "zoom")
+            guard zoom != oldValue else { return }
+            UserDefaults.standard.set(Double(zoom), forKey: Prefs.zoomKey)
             fit()
         }
     }
+    /// The terminal's text, held to select and copy.
+    @Published var selecting: SelectText?
+    /// The program's colors, for around the terminal and the text sheet.
+    @Published private(set) var background: UIColor = .black
+    @Published private(set) var foreground = UIColor(white: 0.9, alpha: 1)
     weak var view: TerminalView?
     private var sub: Subscription?
     private var client: String?
@@ -35,9 +41,39 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
 
     static let baseFont: CGFloat = 11
 
+    private var prefsObserver: NSObjectProtocol?
+
     init(session: ServerSession, surface: String) {
         self.session = session
         self.surface = surface
+        super.init()
+        prefsObserver = NotificationCenter.default.addObserver(forName: .prefsChanged, object: nil, queue: .main) {
+            [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.zoom = Prefs.zoom
+                self.applyCursor()
+            }
+        }
+    }
+
+    /// The cursor from Settings, steady: a blinking one animates forever
+    /// (battery, and the app never settles).
+    static var cursorStyle: CursorStyle {
+        switch CursorChoice(rawValue: UserDefaults.standard.string(forKey: Prefs.cursorKey) ?? "") ?? .block {
+        case .block: return .steadyBlock
+        case .bar: return .steadyBar
+        case .underline: return .steadyUnderline
+        }
+    }
+
+    func applyCursor() {
+        view?.getTerminal().setCursorStyle(Self.cursorStyle)
+    }
+
+    func paste() {
+        guard let s = UIPasteboard.general.string, !s.isEmpty else { session.app?.say("Nothing to paste"); return }
+        type(s)
     }
 
     private var mine: Bool { owner != nil && owner == client }
@@ -47,7 +83,9 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
         v.terminalDelegate = self
         v.font = UIFont.monospacedSystemFont(ofSize: ownFont, weight: .regular)
         v.optionAsMetaKey = true
-        guard sub == nil else { return }
+        // A new view for a tab shown before (back to it): it's blank, so
+        // the screen again, not just what comes next.
+        if let sub { return sub.restart() }
         sub = session.connection.subscribe(
             "surface.stream", ["surface": .string(surface)],
             onStart: { [weak self] r in self?.start(r) },
@@ -85,8 +123,12 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
         if let bg = UIColor(hex: r["bg"].string) {
             v.nativeBackgroundColor = bg
             v.backgroundColor = bg
+            background = bg
         }
-        if let fg = UIColor(hex: r["fg"].string) { v.nativeForegroundColor = fg }
+        if let fg = UIColor(hex: r["fg"].string) {
+            v.nativeForegroundColor = fg
+            foreground = fg
+        }
         if let c = UIColor(hex: r["cursor"].string ?? r["fg"].string) { v.caretColor = c }
         if !mine { v.resize(cols: remote.cols, rows: remote.rows) }
         if let vt = r["vt"].string { v.feed(text: vt) }
@@ -173,6 +215,12 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
             let key = "\(cols)x\(rows)"
             if !take, key == self.asked { return }
             self.asked = key
+            // This side first: the program redraws for the new size as soon
+            // as the server resizes, and that output has to land on a grid
+            // already that size. Resizing after it (when the answer came)
+            // left a full-screen program's screen blank until reopened.
+            let t = v.getTerminal()
+            if take || self.mine, t.cols != cols || t.rows != rows { v.resize(cols: cols, rows: rows) }
             do {
                 let r = try await self.session.connection.call("surface.own", [
                     "surface": .string(self.surface), "cols": .number(Double(cols)), "rows": .number(Double(rows)),
@@ -185,6 +233,7 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
                 }
             } catch {
                 self.asked = ""
+                self.fit()
             }
         }
     }
@@ -218,6 +267,22 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
         }
         if !mine, client != nil { claim(take: true) }
         send("surface.send_text", ["surface": .string(surface), "text": .string(text), "raw": true])
+    }
+
+    /// A swipe in a full-screen program: wheel notches at the cell it
+    /// started on where the program reads the mouse, else Up/Down. Neither
+    /// takes the terminal's size, as typing would: it's only looking.
+    func scroll(lines: Int, col: Int, row: Int, mouse: Bool) {
+        let back = lines > 0
+        let n = abs(lines)
+        if mouse {
+            let notch = "\u{1b}[<\(back ? 64 : 65);\(col);\(row)M"
+            send("surface.send_text", [
+                "surface": .string(surface), "text": .string(String(repeating: notch, count: n)), "raw": true,
+            ])
+        } else {
+            for _ in 0..<n { key(back ? "up" : "down") }
+        }
     }
 
     func key(_ k: String) {
@@ -274,14 +339,27 @@ struct TerminalScreen: UIViewRepresentable {
     @ObservedObject var controller: TerminalController
 
     func makeUIView(context: Context) -> TerminalView {
-        // A steady caret: a blinking one animates forever (battery, and
-        // the app never settles).
-        let v = TerminalView(frame: .zero, options: TerminalOptions(cursorStyle: .steadyBlock, scrollback: 5000))
+        let v = TouchTerminalView(frame: .zero,
+                                  options: TerminalOptions(cursorStyle: TerminalController.cursorStyle, scrollback: 5000))
+        v.install()
+        let c = controller
+        let bar = KeyBar(terminal: v)
+        bar.onKey = { [weak c] k in c?.key(k) }
+        bar.onText = { [weak c] t in c?.type(t) }
+        bar.onPaste = { [weak c] in c?.paste() }
+        v.inputAccessoryView = bar
+        v.onScroll = { [weak c] lines, col, row, mouse in c?.scroll(lines: lines, col: col, row: row, mouse: mouse) }
+        v.onSelectText = { [weak c] text, line in c?.selecting = SelectText(text: text, line: line) }
+        v.onZoom = { [weak c] step in
+            guard let c else { return }
+            c.zoom = max(-4, min(10, c.zoom + CGFloat(step)))
+        }
         v.backgroundColor = .black
         v.nativeBackgroundColor = .black
         v.nativeForegroundColor = UIColor(white: 0.9, alpha: 1)
         controller.attach(v)
-        DispatchQueue.main.async { _ = v.becomeFirstResponder() }
+        // The screen first; a tap brings the keyboard (Settings to change).
+        if Prefs.openKeyboard { DispatchQueue.main.async { _ = v.becomeFirstResponder() } }
         return v
     }
 
