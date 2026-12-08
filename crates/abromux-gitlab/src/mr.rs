@@ -54,6 +54,51 @@ impl Entry<'_> {
             }
         }
     }
+
+    fn has_note(&self, note_id: u64) -> bool {
+        match self {
+            Entry::System(n) => n.id == note_id,
+            Entry::General(d) | Entry::OnLine(_, _, _, d) | Entry::Outdated(d) => {
+                d.notes.iter().any(|n| n.id == note_id)
+            }
+        }
+    }
+
+    fn discussion(&self) -> Option<&Discussion> {
+        match self {
+            Entry::System(_) => None,
+            Entry::General(d) | Entry::OnLine(_, _, _, d) | Entry::Outdated(d) => Some(d),
+        }
+    }
+}
+
+fn collect_activity_entries<'a>(
+    r: &'a Review,
+    filter: ActivityFilter,
+    newest_first: bool,
+) -> Vec<Entry<'a>> {
+    let mut entries: Vec<Entry> = r.system.iter().map(Entry::System).collect();
+    entries.extend(r.general.iter().map(Entry::General));
+    for f in &r.files {
+        entries.extend(
+            f.threads
+                .iter()
+                .map(|(h, l, d)| Entry::OnLine(f, *h, *l, d)),
+        );
+        entries.extend(f.outdated.iter().map(Entry::Outdated));
+    }
+    entries.extend(r.outdated.iter().map(Entry::Outdated));
+    // GitLab's filter: comments only drops its own notes, history keeps only those.
+    entries.retain(|e| match filter {
+        ActivityFilter::All => true,
+        ActivityFilter::Comments => !matches!(e, Entry::System(_)),
+        ActivityFilter::History => matches!(e, Entry::System(_)),
+    });
+    entries.sort_by(|a, b| a.at().cmp(b.at()));
+    if newest_first {
+        entries.reverse();
+    }
+    entries
 }
 
 /// The extras of an "added N commits" note: the commits ("273815b8 -
@@ -878,13 +923,20 @@ impl GitLabView {
                 v.find_ring(Section::Overview, ix, item)
             }),
         )
-        .flex_1()
-        .min_w(px(0.))
-        .h_full();
+        .size_full();
         div()
             .size_full()
             .flex()
-            .child(main)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .on_scroll_wheel(cx.listener(|v, _, _, _| {
+                        v.pending_note = None;
+                    }))
+                    .child(main),
+            )
             // GitLab's sidebar stays put while the page scrolls.
             .when(wide, |d| {
                 d.child(
@@ -1434,28 +1486,63 @@ impl GitLabView {
     }
 
     fn activity_entries<'a>(&self, r: &'a Review) -> Vec<Entry<'a>> {
-        let mut entries: Vec<Entry> = r.system.iter().map(Entry::System).collect();
-        entries.extend(r.general.iter().map(Entry::General));
-        for f in &r.files {
-            entries.extend(
+        self.activity_entries_for(r, self.activity)
+    }
+
+    fn activity_entries_for<'a>(
+        &self,
+        r: &'a Review,
+        filter: ActivityFilter,
+    ) -> Vec<Entry<'a>> {
+        collect_activity_entries(r, filter, self.newest_first)
+    }
+
+    /// Scroll to `note_id` in Changes (if on a diff line and currently on Changes)
+    /// or in Overview, expanding any collapsed/resolved thread and highlighting it.
+    pub(crate) fn scroll_to_note(&mut self, note_id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.review.ready().cloned() else {
+            return false;
+        };
+        if self.loc.section == Section::Changes {
+            if let Some((fi, ti)) = r.files.iter().enumerate().find_map(|(fi, f)| {
                 f.threads
                     .iter()
-                    .map(|(h, l, d)| Entry::OnLine(f, *h, *l, d)),
-            );
-            entries.extend(f.outdated.iter().map(Entry::Outdated));
+                    .position(|(_, _, d)| d.notes.iter().any(|n| n.id == note_id))
+                    .map(|ti| (fi, ti))
+            }) {
+                self.scroll_to_diff_thread(fi, ti, note_id, cx);
+                return true;
+            }
         }
-        entries.extend(r.outdated.iter().map(Entry::Outdated));
-        // GitLab's filter: comments only drops its own notes, history keeps only those.
-        entries.retain(|e| match self.activity {
-            ActivityFilter::All => true,
-            ActivityFilter::Comments => !matches!(e, Entry::System(_)),
-            ActivityFilter::History => matches!(e, Entry::System(_)),
+        let mut entries = self.activity_entries(&r);
+        let mut pos = entries.iter().position(|e| e.has_note(note_id));
+        if pos.is_none() && self.activity != ActivityFilter::All {
+            let all = self.activity_entries_for(&r, ActivityFilter::All);
+            if let Some(p) = all.iter().position(|e| e.has_note(note_id)) {
+                self.activity = ActivityFilter::All;
+                entries = all;
+                pos = Some(p);
+            }
+        }
+        let Some(entry_ix) = pos else {
+            return false;
+        };
+        self.loc.section = Section::Overview;
+        if let Some(d) = entries[entry_ix].discussion() {
+            if d.resolved() {
+                self.open_resolved.insert(d.id.clone());
+            }
+            self.collapsed_replies.remove(&d.id);
+        }
+        let n = 1 + entries.len() + 1;
+        self.overview_list.reset(n);
+        self.overview_list.scroll_to(ListOffset {
+            item_ix: 1 + entry_ix,
+            offset_in_item: px(0.),
         });
-        entries.sort_by(|a, b| a.at().cmp(b.at()));
-        if self.newest_first {
-            entries.reverse();
-        }
-        entries
+        self.highlighted_note = Some(note_id);
+        cx.notify();
+        true
     }
 
     /// "Activity", with GitLab's filter menu and sort button.
@@ -1825,83 +1912,93 @@ impl GitLabView {
             );
         // "added 1 commit": the commits, and the link to what they changed.
         let (commits, compare) = pushed(&n.body);
-        if commits.is_empty() {
-            return line;
-        }
-        let mono = self.mono(cx);
-        let versions: Vec<(u64, String)> = self
-            .review
-            .ready()
-            .map(|r| {
-                r.versions
+        let el = if commits.is_empty() {
+            line
+        } else {
+            let mono = self.mono(cx);
+            let versions: Vec<(u64, String)> = self
+                .review
+                .ready()
+                .map(|r| {
+                    r.versions
+                        .iter()
+                        .map(|v| (v.id, v.head_commit_sha.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let pick = compare.and_then(|(start, diff_id)| {
+                // The previous version, by its head commit; this note's version, by id.
+                let base = versions
                     .iter()
-                    .map(|v| (v.id, v.head_commit_sha.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pick = compare.and_then(|(start, diff_id)| {
-            // The previous version, by its head commit; this note's version, by id.
-            let base = versions
-                .iter()
-                .find(|(_, sha)| sha.starts_with(&start) || start.starts_with(sha.as_str()))?
-                .0;
-            let head = versions.iter().find(|(id, _)| *id == diff_id)?.0;
-            Some(crate::Compare {
-                base: Some(base),
-                head: Some(head),
-                commit: None,
-            })
-        });
-        div().flex().flex_col().gap_1().child(line).child(
-            div()
-                .pl(px(44.))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .children(commits.into_iter().map(|cm| {
-                    let (sha, title) = cm.split_once(" - ").unwrap_or((&cm, ""));
-                    // A link to the commit's changes, while it's still in the merge request.
-                    let index = self.review.ready().and_then(|r| {
-                        r.commits
-                            .iter()
-                            .position(|x| !sha.is_empty() && x.id.starts_with(sha))
-                    });
-                    let sha_el = div()
-                        .id(SharedString::from(format!("note-commit-{}-{sha}", n.id)))
-                        .font_family(mono.clone())
-                        .text_color(c(if index.is_some() { LINK } else { TEXT }))
-                        .child(sha.to_string())
-                        .when_some(index, |d, i| {
-                            d.cursor_pointer()
-                                .hover(|s| s.underline())
-                                .on_click(cx.listener(move |v, _, _, cx| v.open_commit(i, cx)))
+                    .find(|(_, sha)| sha.starts_with(&start) || start.starts_with(sha.as_str()))?
+                    .0;
+                let head = versions.iter().find(|(id, _)| *id == diff_id)?.0;
+                Some(crate::Compare {
+                    base: Some(base),
+                    head: Some(head),
+                    commit: None,
+                })
+            });
+            div().flex().flex_col().gap_1().child(line).child(
+                div()
+                    .pl(px(44.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .children(commits.into_iter().map(|cm| {
+                        let (sha, title) = cm.split_once(" - ").unwrap_or((&cm, ""));
+                        // A link to the commit's changes, while it's still in the merge request.
+                        let index = self.review.ready().and_then(|r| {
+                            r.commits
+                                .iter()
+                                .position(|x| !sha.is_empty() && x.id.starts_with(sha))
                         });
-                    div()
-                        .flex()
-                        .gap_2()
-                        .text_color(c(MUTED))
-                        .child("•")
-                        .child(sha_el)
-                        .child("-")
-                        .child(title.to_string())
-                }))
-                .when_some(pick, |d, pick| {
-                    d.child(
+                        let sha_el = div()
+                            .id(SharedString::from(format!("note-commit-{}-{sha}", n.id)))
+                            .font_family(mono.clone())
+                            .text_color(c(if index.is_some() { LINK } else { TEXT }))
+                            .child(sha.to_string())
+                            .when_some(index, |d, i| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(cx.listener(move |v, _, _, cx| v.open_commit(i, cx)))
+                            });
                         div()
-                            .id(SharedString::from(format!("compare-{}", n.id)))
-                            .cursor_pointer()
-                            .text_color(c(LINK))
-                            .hover(|s| s.underline())
-                            .child("Compare with previous version")
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.loc.section = Section::Changes;
-                                v.set_compare(pick, cx);
-                            })),
-                    )
-                }),
-        )
+                            .flex()
+                            .gap_2()
+                            .text_color(c(MUTED))
+                            .child("•")
+                            .child(sha_el)
+                            .child("-")
+                            .child(title.to_string())
+                    }))
+                    .when_some(pick, |d, pick| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("compare-{}", n.id)))
+                                .cursor_pointer()
+                                .text_color(c(LINK))
+                                .hover(|s| s.underline())
+                                .child("Compare with previous version")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.loc.section = Section::Changes;
+                                    v.set_compare(pick, cx);
+                                })),
+                        )
+                    }),
+            )
+        };
+        let target = self.highlighted_note == Some(n.id);
+        el.when(target, |d| {
+            d.rounded(px(6.))
+                .bg(ca(0x1068bf26))
+                .border_l_2()
+                .border_color(c(FOCUS))
+                .py_1()
+                .pr_2()
+        })
     }
 
     /// A thread on the diff, as the overview shows it: who started it, the
@@ -2608,7 +2705,10 @@ mod ready_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::pushed;
+    use super::{ActivityFilter, collect_activity_entries, pushed};
+    use crate::diff::Body;
+    use crate::review::{File, Review};
+    use crate::types::{Approvals, Discussion, FileDiff, MergeRequest, Note};
 
     #[test]
     fn reads_added_commits_notes() {
@@ -2618,5 +2718,67 @@ mod tests {
         assert_eq!(commits, ["273815b8 - Document LIMIT"]);
         assert_eq!(compare, Some(("f4f3c8".to_string(), 18)));
         assert_eq!(pushed("assigned to @alice"), (vec![], None));
+    }
+
+    #[test]
+    fn activity_entries_locate_notes_across_kinds() {
+        let note = |id: u64, at: &str, system: bool| Note {
+            id,
+            body: format!("note {id}"),
+            created_at: at.into(),
+            system,
+            ..Default::default()
+        };
+        let disc = |id: &str, notes: Vec<Note>| Discussion {
+            id: id.into(),
+            individual_note: notes.len() == 1,
+            notes,
+        };
+        let mut review = Review::build(
+            MergeRequest::default(),
+            vec![],
+            vec![],
+            Approvals::default(),
+            vec![],
+        );
+        review.system = vec![note(10, "2026-01-01T00:01:00Z", true)];
+        review.general = vec![disc(
+            "g1",
+            vec![
+                note(20, "2026-01-01T00:02:00Z", false),
+                note(21, "2026-01-01T00:03:00Z", false),
+            ],
+        )];
+        let mut file = File::new(FileDiff::default(), Body::Unchanged);
+        file.threads.push((
+            0,
+            1,
+            disc("t1", vec![note(30, "2026-01-01T00:04:00Z", false)]),
+        ));
+        file.outdated
+            .push(disc("o1", vec![note(40, "2026-01-01T00:05:00Z", false)]));
+        review.files.push(file);
+        review
+            .outdated
+            .push(disc("o2", vec![note(50, "2026-01-01T00:06:00Z", false)]));
+
+        let all = collect_activity_entries(&review, ActivityFilter::All, false);
+        assert_eq!(all.iter().position(|e| e.has_note(10)), Some(0));
+        assert!(all[0].discussion().is_none());
+        assert_eq!(all.iter().position(|e| e.has_note(20)), Some(1));
+        assert_eq!(all.iter().position(|e| e.has_note(21)), Some(1));
+        assert_eq!(all[1].discussion().map(|d| d.id.as_str()), Some("g1"));
+        assert_eq!(all.iter().position(|e| e.has_note(30)), Some(2));
+        assert_eq!(all.iter().position(|e| e.has_note(40)), Some(3));
+        assert_eq!(all.iter().position(|e| e.has_note(50)), Some(4));
+        assert_eq!(all.iter().position(|e| e.has_note(999)), None);
+
+        let comments = collect_activity_entries(&review, ActivityFilter::Comments, false);
+        assert!(comments.iter().all(|e| !e.has_note(10)));
+        assert_eq!(comments.iter().position(|e| e.has_note(21)), Some(0));
+
+        let history = collect_activity_entries(&review, ActivityFilter::History, false);
+        assert_eq!(history.len(), 1);
+        assert!(history[0].has_note(10));
     }
 }

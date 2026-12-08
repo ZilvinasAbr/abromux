@@ -314,6 +314,8 @@ fn light_alpha(hex_rgba: u32) -> u32 {
         // The search's scrim.
         0x00000066 => 0x00000033,
         0x00000033 => 0x0000001a,
+        // Targeted note highlight.
+        0x1068bf26 => 0x1068bf18,
         other => other,
     }
 }

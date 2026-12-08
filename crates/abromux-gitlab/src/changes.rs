@@ -496,6 +496,7 @@ impl GitLabView {
             // file being read is again the one at the top.
             .on_scroll_wheel(cx.listener(|v, _, _, cx| {
                 v.jump = None;
+                v.pending_note = None;
                 if v.current.take().is_some() {
                     cx.notify();
                 }
@@ -1483,18 +1484,58 @@ impl GitLabView {
             return;
         };
         let f = &r.files[fi];
+        self.reveal_diff_thread(f, fi, ti, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn scroll_to_diff_thread(
+        &mut self,
+        fi: usize,
+        ti: usize,
+        note_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.loc.section = crate::Section::Changes;
+        // Threads are on the latest version's diff.
+        if self.compare != crate::Compare::default() {
+            self.set_compare(crate::Compare::default(), cx);
+        }
+        let Some(r) = self.review.ready().cloned() else {
+            return;
+        };
+        let Some(f) = r.files.get(fi) else {
+            return;
+        };
+        if f.threads.get(ti).is_none() {
+            return;
+        }
+        self.reveal_diff_thread(f, fi, ti, cx);
+        self.highlighted_note = Some(note_id);
+        cx.notify();
+    }
+
+    fn reveal_diff_thread(
+        &mut self,
+        f: &crate::review::File,
+        fi: usize,
+        ti: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let d = &f.threads[ti].2;
         self.folded.insert(f.path().to_string(), false);
+        self.more.hidden_comments.remove(f.path());
         if self.single_file.is_some() {
             self.single_file = Some(fi);
         }
-        if f.threads[ti].2.resolved() {
-            self.open_resolved.insert(id.to_string());
+        if d.resolved() {
+            self.open_resolved.insert(d.id.clone());
         }
+        self.collapsed_replies.remove(&d.id);
+        self.jump = None;
         self.rebuild_rows(cx);
         if let Some(i) = self.rows.iter().position(|row| *row == Row::Thread(fi, ti)) {
             self.reveal(i);
         }
-        cx.notify();
     }
 
     /// Scroll so row `i` (a thread) shows with the line it's on visible

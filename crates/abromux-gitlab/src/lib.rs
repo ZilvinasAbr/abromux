@@ -238,6 +238,12 @@ impl Section {
     }
 }
 
+/// The note id a merge request URL points to (`…#note_12345`), if any.
+pub fn note_id_of_url(url: &str) -> Option<u64> {
+    let (_, frag) = url.trim().split_once('#')?;
+    frag.strip_prefix("note_")?.parse::<u64>().ok()
+}
+
 /// How the list is ordered, as GitLab's sort dropdown offers it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -822,7 +828,7 @@ pub fn load_compare(
 
 #[cfg(test)]
 mod tests {
-    use super::{ListScope, ListSort, Location, MrState, Section, label_notes, types};
+    use super::{ListScope, ListSort, Location, MrState, Section, label_notes, note_id_of_url, types};
     use crate::types::{Label, LabelEvent, User};
 
     #[test]
@@ -914,6 +920,22 @@ mod tests {
             Section::of_url("http://gl.test/diffs/-/merge_requests/2"),
             Section::Overview
         );
+    }
+
+    #[test]
+    fn note_id_from_url() {
+        let mr = "http://gl.test/a/b/-/merge_requests/1";
+        assert_eq!(note_id_of_url(&format!("{mr}#note_42")), Some(42));
+        assert_eq!(
+            note_id_of_url(&format!("{mr}/diffs?file=x#note_123")),
+            Some(123)
+        );
+        assert_eq!(note_id_of_url(&format!("  {mr}#note_7  ")), Some(7));
+        assert_eq!(note_id_of_url(mr), None);
+        assert_eq!(note_id_of_url(&format!("{mr}#other")), None);
+        assert_eq!(note_id_of_url(&format!("{mr}#note_")), None);
+        assert_eq!(note_id_of_url(&format!("{mr}#note_abc")), None);
+        assert_eq!(note_id_of_url(&format!("{mr}#note_12_x")), None);
     }
 
     #[test]

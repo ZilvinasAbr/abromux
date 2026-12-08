@@ -146,6 +146,10 @@ pub struct GitLabView {
     /// The project path of a merge request opened by URL, until it loads
     /// and its project id is known.
     pending_path: Option<String>,
+    /// Note id waiting to be scrolled to when the review loads.
+    pub(crate) pending_note: Option<u64>,
+    /// Targeted note id highlighted in the UI.
+    pub(crate) highlighted_note: Option<u64>,
     /// The tab's width at the last frame: in a split pane it's much less
     /// than the window's, and the layout narrows as GitLab's does.
     pub(crate) width: Rc<std::cell::Cell<Pixels>>,
@@ -393,6 +397,8 @@ impl GitLabView {
             recent: vec![],
             lists: HashMap::new(),
             pending_path: None,
+            pending_note: None,
+            highlighted_note: None,
             width: Rc::new(std::cell::Cell::new(px(1600.))),
             tree_search,
             find,
@@ -887,8 +893,12 @@ impl GitLabView {
                         v.show_review(r, serial, started, cx);
                     }
                     // A quiet refresh that fails keeps what's showing.
-                    Err(_) if quiet => cx.notify(),
+                    Err(_) if quiet => {
+                        v.pending_note = None;
+                        cx.notify();
+                    }
                     Err(e) => {
+                        v.pending_note = None;
                         v.clear_review(Load::Failed(Failure::of(&e)));
                         v.rebuild_rows(cx);
                     }
@@ -1051,6 +1061,8 @@ impl GitLabView {
         self.loc.project = Some(project);
         self.loc.iid = Some(iid);
         self.loc.section = Section::Overview;
+        self.pending_note = None;
+        self.highlighted_note = None;
         self.load_review(Target::Id(project, iid), cx);
     }
 
@@ -1062,6 +1074,7 @@ impl GitLabView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let (host, path, iid) = api::parse_mr_url(url).context("not a merge request URL")?;
+        let note = crate::note_id_of_url(url);
         if host != self.host() {
             self.loc.host = Some(host);
             self.me = None;
@@ -1070,10 +1083,23 @@ impl GitLabView {
         if self.client.is_none() {
             bail!("no token for {}: sign in first", self.host());
         }
+        let same_mr = self
+            .review
+            .ready()
+            .is_some_and(|r| r.mr.iid == iid && crate::cache::review_path(r) == path);
         self.loc.iid = Some(iid);
         self.loc.section = Section::of_url(url);
         self.pending_path = Some(path.clone());
-        self.load_review(Target::Path(path, iid), cx);
+        self.pending_note = note;
+        self.highlighted_note = note;
+        if same_mr {
+            if let Some(id) = note {
+                self.scroll_to_note(id, cx);
+            }
+            self.fetch_review(Target::Path(path, iid), true, cx);
+        } else {
+            self.load_review(Target::Path(path, iid), cx);
+        }
         Ok(())
     }
 
@@ -1082,10 +1108,13 @@ impl GitLabView {
         self.loc.iid = None;
         self.loc.viewed.clear();
         self.current = None;
+        self.pending_note = None;
+        self.highlighted_note = None;
         self.clear_review(Load::Idle);
         self._review_task = None;
         self.rows.clear();
         self.diff_list.reset(0);
+        self.overview_list.reset(0);
         if matches!(self.list, Load::Idle | Load::Failed(_)) {
             self.load_list(cx);
         }
@@ -1710,6 +1739,8 @@ impl Tab for GitLabView {
                 "load": self.review.name(),
                 "error": self.review.error().map(|e| &e.text),
                 "summary": r.map(|r| r.summary()),
+                "overview_top": self.overview_list.logical_scroll_top().item_ix,
+                "highlighted_note": self.highlighted_note,
                 // GitLab's "Stacked merge requests", bottom first, and its dropdown.
                 "boxes": json!({
                     "comment": self.boxes.comment.read(cx).value().to_string(),

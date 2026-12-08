@@ -525,6 +525,7 @@ impl GitLabView {
         } else {
             self.note_awards(n.id, cx)
         };
+        let target = self.highlighted_note == Some(n.id);
         div()
             .flex()
             .gap_2()
@@ -534,6 +535,10 @@ impl GitLabView {
             .when(pending, |d| d.opacity(0.6))
             // An internal note on GitLab's warm background.
             .when(n.internal, |d| d.bg(c(0x4a3a22)).rounded(px(8.)))
+            .when(target && !n.internal, |d| {
+                d.bg(ca(0x1068bf26)).rounded(px(6.))
+            })
+            .when(target, |d| d.border_l_2().border_color(c(FOCUS)))
             .when(avatar, |d| d.child(self.avatars.of(&n.author, 24.)))
             .child(
                 div()
