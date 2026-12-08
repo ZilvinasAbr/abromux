@@ -51,6 +51,24 @@ pub fn info(pid: u32) -> Option<Info> {
     })
 }
 
+/// The process at the other end of a Unix socket, via SO_PEERCRED.
+pub fn peer_pid(sock: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `cred`.
+    let r = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
 /// This process's effective user.
 pub fn uid() -> u32 {
     unsafe { libc::geteuid() }

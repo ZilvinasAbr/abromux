@@ -40,6 +40,10 @@
 //!   with `"take":true` takes the terminal from another streamed connection
 //!   (the app's own, broken, that the server hasn't noticed yet).
 //! - `{"op":"kill"}` (the connection's terminal) → `{"ok":true}`
+//! - `{"op":"shutdown","after_app":bool,"then":[argv]}` → `{"ok":true}`:
+//!   end every terminal and exit, right away or (`after_app`) once the app's
+//!   link is gone; then start `then`, detached (the app again, to restart
+//!   it on a new server). Settings › Server's Restart and Stop.
 //! - `{"op":"status"}` (the connection's terminal, once its output ended)
 //!   → `{"ok":true,"code":n|null}`: its exit status, null if a signal ended it
 
@@ -440,6 +444,8 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
         statuses: Vec::new(),
         next_exec: 0,
         away: Vec::new(),
+        started: std::time::SystemTime::now(),
+        shutdown: None,
     };
     // Phone access, as `phone.json` beside the socket says: it relays to
     // the control socket, so only with one.
@@ -457,6 +463,19 @@ pub fn serve(path: &Path, opts: &Options) -> io::Result<()> {
     let mut buf = vec![0u8; 1 << 16];
 
     loop {
+        // Asked to exit, and the app (if it was to go first) is gone.
+        if let Some(sd) = s.shutdown.take_if(|sd| !sd.after_app || s.app.is_none()) {
+            end_all(std::mem::take(&mut s.terms).into_values().collect());
+            let _ = std::fs::remove_file(path);
+            if let Some(c) = &s.opts.control {
+                let _ = std::fs::remove_file(c);
+            }
+            if let Some((exe, args)) = sd.then.split_first() {
+                let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+                let _ = start_detached(Path::new(exe), &args);
+            }
+            return Ok(());
+        }
         // Programs that ended while nobody was attached are dropped.
         let mut ended = vec![];
         s.terms.retain(|id, t| {
@@ -648,6 +667,18 @@ struct Server {
     /// Changes clients made while no app was attached (a phone's new
     /// workspace): the next app follows them, as it would have live.
     away: Vec<abromux_model::Stamped>,
+    /// When it started, as `hello` says (Settings › Server's uptime).
+    started: std::time::SystemTime,
+    /// Asked to exit (`shutdown`).
+    shutdown: Option<Shutdown>,
+}
+
+/// A `shutdown` asked for: when, and what to start after.
+struct Shutdown {
+    /// Once the app's link is gone (the app quitting to restart), rather
+    /// than now.
+    after_app: bool,
+    then: Vec<String>,
 }
 
 impl Server {
@@ -1093,6 +1124,13 @@ impl Server {
                     "host_id": self.host_id,
                     "control": self.opts.control,
                     "app": self.app.is_some(),
+                    "pid": std::process::id(),
+                    "started": self
+                        .started
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    "terminals": self.terms.len(),
                 });
                 c.reply(reply);
                 self.flush(cid);
@@ -1402,6 +1440,22 @@ impl Server {
                         self.flush(cid);
                     }
                 }
+            }
+            Some("shutdown") => {
+                let then = req["then"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.shutdown = Some(Shutdown {
+                    after_app: req["after_app"] == true && self.app.is_some(),
+                    then,
+                });
+                c.reply(json!({ "ok": true }));
+                self.flush(cid);
             }
             Some("kill") => {
                 if let Some(t) = c.term.take().and_then(|id| self.terms.remove(&id)) {
@@ -2096,6 +2150,41 @@ fn hang_up(t: Term) {
         let _ = child.kill();
         let _ = child.wait();
     });
+}
+
+/// End every terminal before the server exits: SIGHUP to each, a moment
+/// for them to go, then SIGKILL to what's left. Waits, unlike [`hang_up`]:
+/// the server is about to be gone.
+fn end_all(terms: Vec<Term>) {
+    let mut children: Vec<_> = terms
+        .into_iter()
+        .map(|t| {
+            let Term {
+                master, child, pid, ..
+            } = t;
+            drop(master);
+            let pid = pid as i32;
+            if pid > 0 {
+                // SAFETY: plain signals to the shell and its process group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGHUP);
+                    libc::kill(pid, libc::SIGHUP);
+                }
+            }
+            child
+        })
+        .collect();
+    for _ in 0..40 {
+        children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+        if children.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for mut c in children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
 }
 
 fn spawn(req: &Value, stream: bool, control: Option<&Path>) -> Result<Term, String> {

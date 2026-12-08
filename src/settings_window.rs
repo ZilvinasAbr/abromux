@@ -200,7 +200,13 @@ impl SettingsView {
         // Phone access changes on its own (Tailscale answering, phones
         // coming and going), and so do servers' checks: redraw when they do.
         cx.spawn(async move |this, cx| {
-            let changes = || (crate::remote::changes(), crate::servers::changes());
+            let changes = || {
+                (
+                    crate::remote::changes(),
+                    crate::servers::changes(),
+                    crate::server_status::changes(),
+                )
+            };
             let mut seen = changes();
             loop {
                 cx.background_executor()
@@ -890,7 +896,11 @@ fn pages(
             .iter()
             .filter_map(|p| Some(plugin_page(p.id, (p.settings?)(), text_fields))),
     );
-    pages.extend([phone_page(allow_input, cx), servers_page(server_inputs)]);
+    pages.extend([
+        server_page(),
+        phone_page(allow_input, cx),
+        servers_page(server_inputs),
+    ]);
     pages
 }
 
@@ -969,6 +979,217 @@ fn set_servers_home(home: Option<String>, window: &mut Window, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Ask, then restart (`restart`) or stop this Mac's server: the server
+/// ends its terminals once the app has quit, and opens it again to restart.
+fn restart_server(restart: bool, window: &mut Window, cx: &mut App) {
+    let app = channel::app_name();
+    let st = crate::server_status::status();
+    let terms = match st["terminals"].as_u64() {
+        Some(1) => "Its terminal ends".to_string(),
+        Some(n) => format!("Its {n} terminals end"),
+        None => "Its terminals end".to_string(),
+    };
+    let (message, detail, verb) = if restart {
+        (
+            format!("Restart the {app} server?"),
+            format!(
+                "{terms}. {app} quits and opens again on a new server, from this app's \
+                 version: your workspaces come back with new shells, and programs that \
+                 can resume (like Claude Code) pick up where they were."
+            ),
+            "Restart",
+        )
+    } else {
+        (
+            format!("Stop the {app} server?"),
+            format!("{terms}, and {app} quits. The server starts again the next time {app} opens."),
+            "Stop and Quit",
+        )
+    };
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &message,
+        Some(&detail),
+        &[verb, "Cancel"],
+        cx,
+    );
+    window
+        .spawn(cx, async move |cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let r = cx
+                .background_executor()
+                .spawn(async move { crate::server_status::shut_down(restart) })
+                .await;
+            let _ = cx.update(|window, cx| match r {
+                Ok(()) => cx.quit(),
+                Err(e) => window.push_notification(
+                    Notification::error(e)
+                        .title("The server didn't stop")
+                        .autohide(false),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+}
+
+/// A version, as the Version rows show it.
+fn version_text(v: impl Into<SharedString>) -> AnyElement {
+    div()
+        .text_size(px(12.))
+        .text_color(rgb(pal().muted))
+        .font_family(crate::theme::mono_font())
+        .child(v.into())
+        .into_any_element()
+}
+
+fn server_page() -> Page {
+    use crate::server_status::{Skew, since, skew};
+    let st = crate::server_status::status();
+    let app = channel::app_name();
+    let app_version = env!("ABROMUX_VERSION");
+    let up = st["ok"] == true;
+    let (title, detail) = if st.is_null() {
+        ("Checking…".to_string(), String::new())
+    } else if up {
+        let mut parts = vec![match st["started"].as_u64() {
+            Some(t) => format!("Running for {}", since(t)),
+            None => "Running".into(),
+        }];
+        match st["terminals"].as_u64() {
+            Some(1) => parts.push("1 terminal".into()),
+            Some(n) => parts.push(format!("{n} terminals")),
+            None => {}
+        }
+        if let Some(pid) = st["pid"].as_u64() {
+            parts.push(format!("process {pid}"));
+        }
+        (format!("{app} Server"), parts.join(" · "))
+    } else {
+        (
+            "Not running".to_string(),
+            format!(
+                "It starts with the next terminal. ({})",
+                st["error"].as_str().unwrap_or("no answer")
+            ),
+        )
+    };
+    let header = info_row(title, detail, move |_, _| {
+        div()
+            .flex()
+            .gap(px(6.))
+            .items_center()
+            .when(up, |d| {
+                d.child(
+                    button("stop-server", "Stop…")
+                        .on_click(|_, window, cx| restart_server(false, window, cx)),
+                )
+                .child(
+                    button("restart-server", "Restart…")
+                        .on_click(|_, window, cx| restart_server(true, window, cx)),
+                )
+            })
+            .into_any_element()
+    });
+    let server_version = st["version"].as_str().unwrap_or("").to_string();
+    let mut versions = vec![
+        info_row(
+            "Server",
+            "The version of the server running now. It keeps running when the app \
+             quits or updates, until it restarts.",
+            {
+                let v = if up {
+                    server_version.clone()
+                } else {
+                    "—".into()
+                };
+                move |_, _| version_text(v.clone())
+            },
+        ),
+        info_row("App", "This app's version.", move |_, _| {
+            version_text(app_version)
+        }),
+    ];
+    if up && !server_version.is_empty() {
+        let old_protocol = st["protocol"]
+            .as_u64()
+            .is_some_and(|p| p < abromux_core::wire::PROTOCOL);
+        let sk = skew(&server_version, app_version);
+        let (icon, color, mut text, update) = match sk {
+            Skew::Same => (
+                "icons/check.svg",
+                crate::status::SUCCESS,
+                "The server is the same version as the app.".to_string(),
+                false,
+            ),
+            Skew::Older => (
+                "icons/triangle-alert.svg",
+                crate::status::WARNING,
+                format!(
+                    "The server is older than the app. Restart it to update it to \
+                     {app_version}."
+                ),
+                true,
+            ),
+            Skew::Newer => (
+                "icons/triangle-alert.svg",
+                crate::status::WARNING,
+                "The server is newer than the app: a newer copy of the app started it.".to_string(),
+                false,
+            ),
+            Skew::OtherBuild => (
+                "icons/info.svg",
+                pal().muted,
+                "The server is another build of this version. Restart it to run this \
+                 app's build."
+                    .to_string(),
+                true,
+            ),
+        };
+        if old_protocol {
+            text.push_str(" It speaks an older protocol, so some features may not work.");
+        }
+        versions.push(Row::Custom(Rc::new(move |_, _| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    svg()
+                        .path(icon)
+                        .flex_none()
+                        .size(px(16.))
+                        .text_color(rgb(color)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .child(text.clone()),
+                )
+                .when(update, |d| {
+                    d.child(
+                        button("update-server", "Update Server…")
+                            .on_click(|_, window, cx| restart_server(true, window, cx)),
+                    )
+                })
+                .into_any_element()
+        })));
+    }
+    Page {
+        title: "Server",
+        icon: "icons/server.svg",
+        description: Some(
+            "This Mac's abromux server: it runs your terminals, so they keep going while \
+             the app is closed. Restarting or stopping it ends them.",
+        ),
+        groups: vec![group("Server", [header]), group("Version", versions)],
+    }
 }
 
 fn servers_page(inputs: &(Entity<InputState>, Entity<InputState>)) -> Page {

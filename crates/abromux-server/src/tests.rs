@@ -81,6 +81,49 @@ fn hello_reports_the_protocol() {
     assert_eq!(reply["version"], "test");
 }
 
+/// `shutdown` after the app: nothing happens while its link is up; once it
+/// goes, the terminals end, the socket goes, and `then` runs.
+#[test]
+fn shuts_down_once_the_app_is_gone() {
+    let sock = server("shutdown");
+    let (hello, ..) = request(&sock, json!({ "op": "hello" }));
+    assert_eq!(hello["pid"], std::process::id());
+    assert!(hello["started"].as_u64().unwrap() > 0, "{hello}");
+    let (reply, _r, _w) = request(
+        &sock,
+        json!({ "op": "spawn", "stream": true, "argv": sh(), "cwd": "/tmp" }),
+    );
+    let pid = reply["pid"].as_i64().unwrap() as i32;
+    let (app, app_r, app_w) = request(&sock, json!({ "op": "app" }));
+    assert_eq!(app["ok"], true, "{app}");
+    let done = sock.with_file_name("then-ran");
+    let (reply, ..) = request(
+        &sock,
+        json!({
+            "op": "shutdown",
+            "after_app": true,
+            "then": ["/usr/bin/touch", done.to_string_lossy()],
+        }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(UnixStream::connect(&sock).is_ok(), "gone before the app");
+
+    drop((app_r, app_w));
+    let end = Instant::now() + Duration::from_secs(5);
+    while (sock.exists() || !done.exists()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!sock.exists(), "the socket is left");
+    assert!(done.exists(), "`then` didn't run");
+    // SAFETY: signal 0 only asks whether the process exists.
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "the shell outlived the server"
+    );
+}
+
 /// A streamed terminal: input and output in frames, a resize the program
 /// sees, a detach that leaves it running with its output kept, and an
 /// attach that brings back the app's snapshot and that output.
