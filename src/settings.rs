@@ -1706,6 +1706,8 @@ pub(crate) mod tests {
             .to_string();
         assert!(e.contains("gitlab.polling"), "{e}");
         assert!(parse(r#"{"gitlab": {"recentLimit": 1}}"#).is_err());
+        assert!(parse(r#"{"gitlab": {"openLinks": true}}"#).is_ok());
+        assert!(parse(r#"{"gitlab": {"openLinks": "yes"}}"#).is_err());
     }
 
     #[test]
