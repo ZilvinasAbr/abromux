@@ -38,6 +38,9 @@ struct WorkspaceScreen: View {
     @State private var pickingPhoto = false
     @State private var pickingFile = false
     @State private var uploading: Double?
+    @State private var renamingTab: Surface?
+    @State private var newTabName = ""
+    @State private var closingTab: Surface?
 
     private var workspace: Workspace? { session.workspace(ref) }
 
@@ -54,6 +57,11 @@ struct WorkspaceScreen: View {
             if let w = workspace {
                 TabStrip(workspace: w, selected: surfaceRef) { app.selectTab($0, in: ref) } add: {
                     newTab()
+                } rename: { s in
+                    newTabName = s.title
+                    renamingTab = s
+                } close: { s in
+                    closingTab = s
                 }
                 Divider()
                 content
@@ -81,6 +89,18 @@ struct WorkspaceScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: .paletteAction)) { n in
             guard let a = n.object as? PaletteAction else { return }
             handle(a)
+        }
+        .alert("Rename Tab", isPresented: Binding(get: { renamingTab != nil }, set: { if !$0 { renamingTab = nil } })) {
+            TextField("Name", text: $newTabName)
+            Button("Rename") { if let s = renamingTab { tabCommand("tab.rename", s, input: newTabName) } }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(closingTitle,
+                            isPresented: Binding(get: { closingTab != nil }, set: { if !$0 { closingTab = nil } }),
+                            titleVisibility: .visible) {
+            Button("Close Tab", role: .destructive) { if let s = closingTab { tabCommand("tab.close", s) } }
+        } message: {
+            Text("Its shell ends, and whatever runs in it.")
         }
         .overlay(alignment: .top) {
             if let u = uploading {
@@ -138,6 +158,23 @@ struct WorkspaceScreen: View {
         }
     }
 
+    private var closingTitle: String {
+        guard let s = closingTab else { return "" }
+        return s.title.isEmpty ? "Close this tab?" : "Close “\(s.title)”?"
+    }
+
+    /// A tab's command from the server's palette, for that tab.
+    private func tabCommand(_ id: String, _ s: Surface, input: String? = nil) {
+        var p: [String: JSON] = ["command": .string(id), "workspace": .string(ref), "surface": .string(s.ref)]
+        if let input { p["input"] = .string(input) }
+        Task {
+            do {
+                _ = try await session.connection.call("command.run", .object(p))
+                session.refreshSoon()
+            } catch { app.say(error.localizedDescription) }
+        }
+    }
+
     private func current() -> TerminalController? {
         guard let s = surface, s.isTerminal, !s.unavailable else { return nil }
         return terminals.controller(session, s.ref)
@@ -158,8 +195,7 @@ struct WorkspaceScreen: View {
             let j = a == .nextTab ? (i + 1) % n : (i - 1 + n) % n
             app.selectTab(w.surfaces[j].ref, in: ref)
         case .key(let k): current()?.key(k)
-        case .paste:
-            if let s = UIPasteboard.general.string { current()?.type(s) }
+        case .paste: current()?.paste()
         }
     }
 
@@ -229,6 +265,45 @@ struct TerminalPane: View {
                     .padding(6)
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                // With the keyboard down: where it comes back from (a tap
+                // on the terminal does too).
+                if !keyboardUp {
+                    Button {
+                        _ = controller.view?.becomeFirstResponder()
+                    } label: {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 17, weight: .medium))
+                            .frame(width: 46, height: 46)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.primary)
+                    .modifier(GlassCircle())
+                    .padding(14)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                    .accessibilityLabel("Show Keyboard")
+                }
+            }
+            .animation(.snappy(duration: 0.25), value: keyboardUp)
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                keyboardUp = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                keyboardUp = false
+            }
+    }
+
+    @State private var keyboardUp = false
+}
+
+/// Liquid Glass where there is (iOS 26), a material circle before.
+private struct GlassCircle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            content.background(.regularMaterial, in: Circle()).shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+        }
     }
 }
 
@@ -277,33 +352,69 @@ struct TabStrip: View {
     let selected: String?
     let pick: (String) -> Void
     let add: () -> Void
+    let rename: (Surface) -> Void
+    let close: (Surface) -> Void
+    @Namespace private var chip
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(workspace.surfaces) { s in
-                    Button { pick(s.ref) } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: s.symbol).font(.caption2)
-                            Text(s.title.isEmpty ? s.type : s.title).lineLimit(1)
-                        }
-                        .font(.caption)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: 200)
-                        .background(s.ref == selected ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.12),
-                                    in: Capsule())
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(workspace.surfaces) { s in
+                        tab(s).id(s.ref)
+                    }
+                    Button(action: add) {
+                        Image(systemName: "plus").font(.footnote.weight(.semibold)).frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .opacity(s.unavailable ? 0.5 : 1)
-                }
-                Button(action: add) { Image(systemName: "plus").font(.caption).padding(6) }
-                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                     .accessibilityLabel("New Terminal Tab")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .onChange(of: selected) { _, s in
+                guard let s else { return }
+                withAnimation(.snappy) { proxy.scrollTo(s, anchor: .center) }
+            }
+            .onAppear { if let s = selected { proxy.scrollTo(s, anchor: .center) } }
         }
+        .sensoryFeedback(trigger: selected) { _, _ in Prefs.haptics ? .selection : nil }
+    }
+
+    private func tab(_ s: Surface) -> some View {
+        let on = s.ref == selected
+        return Button {
+            withAnimation(.snappy(duration: 0.25)) { pick(s.ref) }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: s.symbol).font(.caption2.weight(.semibold))
+                Text(s.title.isEmpty ? s.type : s.title).lineLimit(1)
+            }
+            .font(.footnote.weight(on ? .semibold : .regular))
+            .foregroundStyle(on ? .primary : .secondary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .frame(maxWidth: 200)
+            .background {
+                if on {
+                    Capsule().fill(Color.accentColor.opacity(0.22)).matchedGeometryEffect(id: "on", in: chip)
+                } else {
+                    Capsule().fill(Color.secondary.opacity(0.1))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .opacity(s.unavailable ? 0.5 : 1)
+        .contextMenu {
+            if s.isTerminal && !s.unavailable {
+                Button { rename(s) } label: { Label("Rename…", systemImage: "pencil") }
+                Button(role: .destructive) { close(s) } label: { Label("Close Tab", systemImage: "xmark") }
+            }
+        }
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 

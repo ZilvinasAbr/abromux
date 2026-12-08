@@ -28,6 +28,7 @@ final class AppModel: ObservableObject {
     @Published var showPalette = false
     @Published var showAddServer = false
     @Published var showNotifications = false
+    @Published var showSettings = false
     private(set) var sessions: [UUID: ServerSession] = [:]
     /// The APNs device token, once iOS gave it (hex).
     var pushToken: String? {

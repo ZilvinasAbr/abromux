@@ -35,8 +35,7 @@ final class AbroMuxUITests: XCTestCase {
         let marker = env["ABROMUX_TEST_MARKER"] ?? "/tmp/abromux-ios-typed"
 
         // Typing reaches the shell on the server.
-        XCTAssert(app.buttons["Command Palette"].waitForExistence(timeout: 10))
-        sleep(2)
+        try openTerminal(app)
         app.typeText("echo typed-on-the-iphone > \(marker)\n")
         sleep(2)
         attach(app, "typed")
@@ -74,8 +73,7 @@ final class AbroMuxUITests: XCTestCase {
         let app = try launch()
         let marker = (env["ABROMUX_TEST_MARKER"] ?? "/tmp/abromux-ios-typed") + "-wheel"
         try? FileManager.default.removeItem(atPath: marker)
-        XCTAssert(app.buttons["Command Palette"].waitForExistence(timeout: 10))
-        sleep(2)
+        try openTerminal(app)
         // A stand-in full-screen program: the alternate screen, mouse
         // reporting on, and the first bytes it gets written to the marker.
         app.typeText("clear; printf '\\033[?1049h\\033[?1000h\\033[?1006h'; stty raw -echo; "
@@ -93,8 +91,7 @@ final class AbroMuxUITests: XCTestCase {
     /// Holding the terminal opens its text, selectable, to copy.
     func testHoldingSelectsText() throws {
         let app = try launch()
-        XCTAssert(app.buttons["Command Palette"].waitForExistence(timeout: 10))
-        sleep(2)
+        try openTerminal(app)
         app.typeText("echo hold-me-to-copy\n")
         sleep(1)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.25)).press(forDuration: 0.8)
@@ -103,6 +100,82 @@ final class AbroMuxUITests: XCTestCase {
         attach(app, "select text")
         app.buttons["Copy All"].tap()
         XCTAssert(app.buttons["Copied"].waitForExistence(timeout: 2))
+        app.buttons["Done"].tap()
+    }
+
+    /// The workspace's terminal, with the keyboard: it opens without it,
+    /// and a tap brings it.
+    private func openTerminal(_ app: XCUIApplication) throws {
+        XCTAssert(app.buttons["Command Palette"].waitForExistence(timeout: 10))
+        sleep(2)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        // The keyboard's first-run tip.
+        let tip = app.buttons["Continue"]
+        if tip.waitForExistence(timeout: 2) { tip.tap() }
+        XCTAssert(app.keyboards.firstMatch.waitForExistence(timeout: 5), "no keyboard")
+    }
+
+    /// The key bar's keys reach the shell: Up brings back the last
+    /// command, and ctrl then c interrupts what runs.
+    func testKeyBar() throws {
+        let app = try launch()
+        let marker = (env["ABROMUX_TEST_MARKER"] ?? "/tmp/abromux-ios-typed") + "-keybar"
+        try? FileManager.default.removeItem(atPath: marker)
+        try openTerminal(app)
+        app.typeText("sleep 30; echo slept >> \(marker)\n")
+        sleep(1)
+        attach(app, "key bar")
+        app.buttons["Control"].tap()
+        app.typeText("c")
+        sleep(1)
+        app.typeText("echo after-interrupt >> \(marker)\n")
+        sleep(1)
+        app.buttons["Up"].tap()
+        app.typeText("\n")
+        sleep(2)
+        let got = (try? String(contentsOfFile: marker, encoding: .utf8)) ?? ""
+        XCTAssertEqual(got, "after-interrupt\nafter-interrupt\n")
+        app.buttons["Hide Keyboard"].tap()
+        XCTAssert(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+    }
+
+    /// A tab's menu, and Settings.
+    func testTabMenuAndSettings() throws {
+        let app = try launch()
+        try openTerminal(app)
+        app.buttons["Hide Keyboard"].tap()
+        // The keyboard comes back from its button.
+        let show = app.buttons["Show Keyboard"]
+        XCTAssert(show.waitForExistence(timeout: 3))
+        show.tap()
+        XCTAssert(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        app.buttons["Hide Keyboard"].tap()
+        XCTAssert(show.waitForExistence(timeout: 3))
+        attach(app, "keyboard button")
+        let tab = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "zsh")).firstMatch
+        XCTAssert(tab.waitForExistence(timeout: 5))
+        tab.press(forDuration: 1.0)
+        XCTAssert(app.buttons["Rename…"].waitForExistence(timeout: 3))
+        attach(app, "tab menu")
+        app.buttons["Rename…"].tap()
+        let field = app.textFields.firstMatch
+        XCTAssert(field.waitForExistence(timeout: 3))
+        field.typeText("renamed-tab")
+        app.alerts.buttons["Rename"].tap()
+        XCTAssert(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "renamed-tab")).firstMatch
+            .waitForExistence(timeout: 5))
+
+        app.buttons["Command Palette"].firstMatch.tap()
+        let search = app.searchFields.firstMatch
+        XCTAssert(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("settings")
+        let settings = button(app, "Settings")
+        XCTAssert(settings.waitForExistence(timeout: 5))
+        settings.tap()
+        XCTAssert(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+        sleep(1)
+        attach(app, "settings")
         app.buttons["Done"].tap()
     }
 

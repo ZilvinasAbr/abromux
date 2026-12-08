@@ -16,6 +16,10 @@ struct RootView: View {
                             .accessibilityLabel("Add Server")
                     }
                     ToolbarItem(placement: .topBarLeading) {
+                        Button { app.showSettings = true } label: { Image(systemName: "gearshape") }
+                            .accessibilityLabel("Settings")
+                    }
+                    ToolbarItem(placement: .topBarLeading) {
                         Button { app.showPalette = true } label: { Image(systemName: "command") }
                             .accessibilityLabel("Command Palette")
                     }
@@ -37,6 +41,7 @@ struct RootView: View {
         .sheet(isPresented: $app.showAddServer) { AddServerView() }
         .sheet(isPresented: $app.showPalette) { PaletteView() }
         .sheet(isPresented: $app.showNotifications) { NotificationsView() }
+        .sheet(isPresented: $app.showSettings) { SettingsView() }
         .overlay(alignment: .bottom) {
             if let t = app.toast {
                 Text(t)
