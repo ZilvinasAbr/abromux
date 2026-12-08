@@ -83,7 +83,9 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
         v.terminalDelegate = self
         v.font = UIFont.monospacedSystemFont(ofSize: ownFont, weight: .regular)
         v.optionAsMetaKey = true
-        guard sub == nil else { return }
+        // A new view for a tab shown before (back to it): it's blank, so
+        // the screen again, not just what comes next.
+        if let sub { return sub.restart() }
         sub = session.connection.subscribe(
             "surface.stream", ["surface": .string(surface)],
             onStart: { [weak self] r in self?.start(r) },
@@ -213,6 +215,12 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
             let key = "\(cols)x\(rows)"
             if !take, key == self.asked { return }
             self.asked = key
+            // This side first: the program redraws for the new size as soon
+            // as the server resizes, and that output has to land on a grid
+            // already that size. Resizing after it (when the answer came)
+            // left a full-screen program's screen blank until reopened.
+            let t = v.getTerminal()
+            if take || self.mine, t.cols != cols || t.rows != rows { v.resize(cols: cols, rows: rows) }
             do {
                 let r = try await self.session.connection.call("surface.own", [
                     "surface": .string(self.surface), "cols": .number(Double(cols)), "rows": .number(Double(rows)),
@@ -225,6 +233,7 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
                 }
             } catch {
                 self.asked = ""
+                self.fit()
             }
         }
     }

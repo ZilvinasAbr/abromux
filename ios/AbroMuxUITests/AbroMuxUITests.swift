@@ -6,7 +6,7 @@ import XCTest
 final class AbroMuxUITests: XCTestCase {
     private var env: [String: String] { ProcessInfo.processInfo.environment }
 
-    private func launch() throws -> XCUIApplication {
+    private func launch(restore: Bool = true) throws -> XCUIApplication {
         guard let url = env["ABROMUX_TEST_SERVER"], let ws = env["ABROMUX_TEST_WORKSPACE"] else {
             throw XCTSkip("no test server (ABROMUX_TEST_SERVER, ABROMUX_TEST_WORKSPACE)")
         }
@@ -16,7 +16,8 @@ final class AbroMuxUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = [
             "-servers", data(#"[{"id":"\#(id)","name":"test","url":"\#(url)"}]"#),
-            "-place", data(#"{"server":"\#(id)","workspace":"\#(ws)"}"#),
+            // Without: the app opens on the list.
+            "-place", restore ? data(#"{"server":"\#(id)","workspace":"\#(ws)"}"#) : data("{}"),
         ]
         app.launch()
         // iOS asks about notifications once.
@@ -65,6 +66,44 @@ final class AbroMuxUITests: XCTestCase {
         search.typeText("insert photo")
         XCTAssert(button(app, "Insert Photo").waitForExistence(timeout: 5))
         app.buttons["Close"].tap()
+    }
+
+    /// A workspace opened from the list, with the connection already up:
+    /// its terminal shows what's on the screen at once.
+    func testOpeningFromTheList() throws {
+        let app = try launch(restore: false)
+        let name = env["ABROMUX_TEST_OPEN"] ?? "list-test"
+        let row = app.staticTexts[name]
+        XCTAssert(row.waitForExistence(timeout: 10))
+        sleep(2)
+        let opened = app.navigationBars[name]
+        row.tap()
+        XCTAssert(opened.waitForExistence(timeout: 5), "didn't open")
+        sleep(2)
+        attach(app, "opened from the list")
+        // Back, and the same one again: it opens again.
+        app.buttons["BackButton"].tap()
+        XCTAssert(opened.waitForNonExistence(timeout: 5))
+        row.tap()
+        XCTAssert(opened.waitForExistence(timeout: 5), "the same workspace didn't open a second time")
+        sleep(2)
+        attach(app, "opened again")
+    }
+
+    /// Back to a tab shown before: its screen, not a blank one.
+    func testBackToATab() throws {
+        let app = try launch()
+        try openTerminal(app)
+        app.typeText("clear; echo back-to-this-tab\n")
+        sleep(1)
+        app.buttons["Hide Keyboard"].tap()
+        let first = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "zsh")).firstMatch
+        XCTAssert(first.waitForExistence(timeout: 5))
+        app.buttons["New Terminal Tab"].tap()
+        sleep(3)
+        first.tap()
+        sleep(2)
+        attach(app, "back to the first tab")
     }
 
     /// A swipe in a program that reads the mouse scrolls it: wheel notches
