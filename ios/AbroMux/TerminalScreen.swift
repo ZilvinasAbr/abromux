@@ -22,6 +22,11 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
             fit()
         }
     }
+    /// The terminal's text, held to select and copy.
+    @Published var selecting: SelectText?
+    /// The program's colors, for around the terminal and the text sheet.
+    @Published private(set) var background: UIColor = .black
+    @Published private(set) var foreground = UIColor(white: 0.9, alpha: 1)
     weak var view: TerminalView?
     private var sub: Subscription?
     private var client: String?
@@ -85,8 +90,12 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
         if let bg = UIColor(hex: r["bg"].string) {
             v.nativeBackgroundColor = bg
             v.backgroundColor = bg
+            background = bg
         }
-        if let fg = UIColor(hex: r["fg"].string) { v.nativeForegroundColor = fg }
+        if let fg = UIColor(hex: r["fg"].string) {
+            v.nativeForegroundColor = fg
+            foreground = fg
+        }
         if let c = UIColor(hex: r["cursor"].string ?? r["fg"].string) { v.caretColor = c }
         if !mine { v.resize(cols: remote.cols, rows: remote.rows) }
         if let vt = r["vt"].string { v.feed(text: vt) }
@@ -220,6 +229,22 @@ final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate
         send("surface.send_text", ["surface": .string(surface), "text": .string(text), "raw": true])
     }
 
+    /// A swipe in a full-screen program: wheel notches at the cell it
+    /// started on where the program reads the mouse, else Up/Down. Neither
+    /// takes the terminal's size, as typing would: it's only looking.
+    func scroll(lines: Int, col: Int, row: Int, mouse: Bool) {
+        let back = lines > 0
+        let n = abs(lines)
+        if mouse {
+            let notch = "\u{1b}[<\(back ? 64 : 65);\(col);\(row)M"
+            send("surface.send_text", [
+                "surface": .string(surface), "text": .string(String(repeating: notch, count: n)), "raw": true,
+            ])
+        } else {
+            for _ in 0..<n { key(back ? "up" : "down") }
+        }
+    }
+
     func key(_ k: String) {
         send("surface.send_key", ["surface": .string(surface), "key": .string(k)])
     }
@@ -276,7 +301,15 @@ struct TerminalScreen: UIViewRepresentable {
     func makeUIView(context: Context) -> TerminalView {
         // A steady caret: a blinking one animates forever (battery, and
         // the app never settles).
-        let v = TerminalView(frame: .zero, options: TerminalOptions(cursorStyle: .steadyBlock, scrollback: 5000))
+        let v = TouchTerminalView(frame: .zero, options: TerminalOptions(cursorStyle: .steadyBlock, scrollback: 5000))
+        v.install()
+        let c = controller
+        v.onScroll = { [weak c] lines, col, row, mouse in c?.scroll(lines: lines, col: col, row: row, mouse: mouse) }
+        v.onSelectText = { [weak c] text, line in c?.selecting = SelectText(text: text, line: line) }
+        v.onZoom = { [weak c] step in
+            guard let c else { return }
+            c.zoom = max(-4, min(10, c.zoom + CGFloat(step)))
+        }
         v.backgroundColor = .black
         v.nativeBackgroundColor = .black
         v.nativeForegroundColor = UIColor(white: 0.9, alpha: 1)

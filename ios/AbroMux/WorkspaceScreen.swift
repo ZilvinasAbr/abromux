@@ -206,6 +206,13 @@ struct TerminalPane: View {
 
     var body: some View {
         TerminalScreen(controller: controller)
+            .background(Color(uiColor: controller.background).ignoresSafeArea(edges: .bottom))
+            .sheet(item: $controller.selecting) { item in
+                SelectTextView(item: item, background: controller.background, foreground: controller.foreground)
+            }
+            .overlay(alignment: .top) {
+                ConnectionNote(connection: controller.session.connection)
+            }
             .overlay(alignment: .top) {
                 if let n = controller.note {
                     Text(n).font(.caption).padding(8).background(.thinMaterial, in: Capsule()).padding(6)
@@ -222,6 +229,46 @@ struct TerminalPane: View {
                     .padding(6)
                 }
             }
+    }
+}
+
+/// Over the terminal while its server is out of reach: it's still the last
+/// screen it showed, and it comes back on its own.
+struct ConnectionNote: View {
+    @ObservedObject var connection: Connection
+    /// Not up for a moment: a quick reconnect shows nothing.
+    @State private var shown = false
+
+    var body: some View {
+        ZStack {
+            if shown {
+                Button { connection.wake() } label: {
+                    Label { Text("Reconnecting…") } icon: { ProgressView().controlSize(.mini) }
+                }
+                .buttonStyle(.plain)
+                .modifier(NotePill())
+                .accessibilityHint("Tries again now")
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: shown)
+        .task(id: connection.isUp) {
+            if connection.isUp { return shown = false }
+            try? await Task.sleep(for: .milliseconds(800))
+            if !Task.isCancelled, !connection.isUp { shown = true }
+        }
+    }
+}
+
+private struct NotePill: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .font(.caption)
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(.thinMaterial, in: Capsule())
+            .padding(6)
+            .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
 

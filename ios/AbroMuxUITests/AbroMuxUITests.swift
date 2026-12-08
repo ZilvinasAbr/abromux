@@ -68,6 +68,44 @@ final class AbroMuxUITests: XCTestCase {
         app.buttons["Close"].tap()
     }
 
+    /// A swipe in a program that reads the mouse scrolls it: wheel notches
+    /// arrive, not a click or a drag on the characters under the finger.
+    func testSwipeScrollsAFullScreenProgram() throws {
+        let app = try launch()
+        let marker = (env["ABROMUX_TEST_MARKER"] ?? "/tmp/abromux-ios-typed") + "-wheel"
+        try? FileManager.default.removeItem(atPath: marker)
+        XCTAssert(app.buttons["Command Palette"].waitForExistence(timeout: 10))
+        sleep(2)
+        // A stand-in full-screen program: the alternate screen, mouse
+        // reporting on, and the first bytes it gets written to the marker.
+        app.typeText("clear; printf '\\033[?1049h\\033[?1000h\\033[?1006h'; stty raw -echo; "
+            + "dd bs=1 count=24 of=\(marker) 2>/dev/null; stty sane; printf '\\033[?1000l\\033[?1006l\\033[?1049l'\n")
+        sleep(2)
+        let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.1)
+        sleep(2)
+        let got = (try? String(contentsOfFile: marker, encoding: .utf8)) ?? ""
+        XCTAssert(got.contains("\u{1b}[<64;"), "wheel up never arrived: \(got.debugDescription)")
+        XCTAssertFalse(got.contains("\u{1b}[<0;") || got.contains("\u{1b}[<32;"), "a click or drag arrived: \(got.debugDescription)")
+    }
+
+    /// Holding the terminal opens its text, selectable, to copy.
+    func testHoldingSelectsText() throws {
+        let app = try launch()
+        XCTAssert(app.buttons["Command Palette"].waitForExistence(timeout: 10))
+        sleep(2)
+        app.typeText("echo hold-me-to-copy\n")
+        sleep(1)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.25)).press(forDuration: 0.8)
+        XCTAssert(app.navigationBars["Select Text"].waitForExistence(timeout: 5))
+        XCTAssert(app.textViews.firstMatch.value.map { "\($0)".contains("hold-me-to-copy") } ?? false)
+        attach(app, "select text")
+        app.buttons["Copy All"].tap()
+        XCTAssert(app.buttons["Copied"].waitForExistence(timeout: 2))
+        app.buttons["Done"].tap()
+    }
+
     private func attach(_ app: XCUIApplication, _ name: String) {
         let a = XCTAttachment(screenshot: app.screenshot())
         a.name = name
