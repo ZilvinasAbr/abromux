@@ -466,10 +466,23 @@ impl AbroMux {
 
         // Open/pin detected GitLab MR or Jira ticket in a split beside the agent.
         if let Some((key, url)) = parsed.mr {
-            if let Some(u) = url {
-                let _ = self.open_mr_ref(&u, window, cx);
+            if crate::plugins::opens_links("gitlab", cx) {
+                if let Some(u) = url {
+                    let _ = self.open_mr_ref(&u, window, cx);
+                } else {
+                    self.open_mr(key, window, cx);
+                }
             } else {
-                self.open_mr(key, window, cx);
+                let web_url = url.or_else(|| {
+                    let st = gitlab::store(cx).read(cx);
+                    (!st.host.is_empty()).then(|| st.web_url(&key))
+                });
+                if let Some(u) = web_url
+                    && !self.open_in_system_browser(&u, window, cx)
+                {
+                    let tab = self.make_browser(&u, window, cx);
+                    self.add_tab(tab, window, cx);
+                }
             }
         } else if let Some(jira) = parsed.jira {
             if let Some(host) = crate::task_launcher::jira_host(cx) {

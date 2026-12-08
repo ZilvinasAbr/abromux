@@ -277,7 +277,9 @@ abromux keeps three kinds of merge requests cached:
 
 Find any cached one with ⇧⌘M (File › Go to Merge Request…; paste a link or `group/project!12` to open one that isn't cached), and it opens in a [GitLab tab](#gitlab-reviews) in the focused pane, or the tab already showing it. It shows at once from the cache, and refreshes quietly.
 
-`"gitlab": { "enabled": false }` (Settings › GitLab › Use GitLab) turns GitLab off: merge request links open as web pages, its commands and its background checks are gone, and workspaces don't list their branches' merge requests. Local diffs still open.
+`"gitlab": { "enabled": false }` (Settings › GitLab › Use GitLab) turns GitLab off: its tabs, commands and background checks are gone, and workspaces don't list their branches' merge requests. Local diffs still open.
+
+`"gitlab": { "openLinks": false }` (Settings › GitLab › Open merge request links, the default) leaves clicked merge request links (from terminals, pages or `abromux browser open`) to open in the browser while GitLab tabs and commands (New GitLab Tab, ⇧⌘M) stay available. Set it to `true` to open clicked merge request links in GitLab tabs instead.
 
 It uses the GitLab tab's sign-in: the GitLab you signed in to there and its token in the Keychain (`ABROMUX_GITLAB_TOKEN` overrides it). Settings › GitLab › Host picks another of those, e.g. when you've signed in to several.
 
@@ -292,6 +294,7 @@ Everything is in `gitlab-cache/` under Application Support (`index.json` for the
 ```json
 "gitlab": {
   "enabled": true,
+  "openLinks": false,
   "host": "https://gitlab.example.com",
   "polling": "medium",
   "includeReviewRequests": true, "includeAssigned": false,

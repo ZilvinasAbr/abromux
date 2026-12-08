@@ -10,12 +10,15 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
-    /// GitLab in abromux at all: its tabs for merge request links, the
-    /// background merge requests cache, and the workspaces'
-    /// merge requests in the sidebar. Off: merge request links are web
-    /// pages like any other, and nothing asks GitLab anything. Local diffs
-    /// (`abromux diff`) work either way.
+    /// GitLab tabs, commands, and the background merge requests cache (with
+    /// workspaces' merge requests in the sidebar). Off: nothing asks GitLab
+    /// anything. Local diffs (`abromux diff`) work either way.
     pub enabled: bool,
+    /// Open GitLab merge request links (from terminals, pages or `abromux
+    /// browser open`) in a GitLab tab. Off: those links open in the browser
+    /// instead, while GitLab tabs and commands (New GitLab Tab, ⇧⌘M) stay
+    /// available.
+    pub open_links: bool,
     /// The GitLab the cache uses, e.g. `gitlab.example.com`. None:
     /// the one signed in to in a GitLab tab. Its token is the tab's (the
     /// Keychain). Workspace checkouts whose remote is elsewhere are left out.
@@ -45,6 +48,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
+            open_links: false,
             host: None,
             polling: Polling::default(),
             include_review_requests: true,
@@ -111,10 +115,15 @@ pub fn page() -> SettingsPage {
             SettingDef::boolean("enabled", "Use GitLab", d.enabled)
                 .group("GitLab")
                 .description(
-                    "Merge request links open in GitLab tabs, merge requests are checked \
-                     in the background, and workspaces list their merge requests. \
-                     Off: those links are web pages like any other and nothing asks GitLab \
-                     anything. Local diffs (abromux diff) work either way.",
+                    "Use GitLab tabs, commands (⇧⌘M) and the background merge requests cache. \
+                     Off: nothing asks GitLab anything. Local diffs (abromux diff) work either way.",
+                ),
+            SettingDef::boolean("openLinks", "Open merge request links", d.open_links)
+                .group("GitLab")
+                .description(
+                    "Open clicked merge request links in a GitLab tab instead of the browser. \
+                     Off: links open in the browser while GitLab tabs (New GitLab Tab, ⇧⌘M) \
+                     stay available.",
                 ),
             SettingDef::text("host", "Host", "the GitLab tab's")
                 .group("Connection")
@@ -231,5 +240,15 @@ mod tests {
         assert_eq!(Polling::Off.factor(), None);
         assert!(p.check("gitlab", &json!({"polling": "fast"})).is_err());
         assert!(p.check("gitlab", &json!({"onScreenSeconds": 20})).is_err());
+    }
+
+    #[test]
+    fn open_links() {
+        assert!(!Settings::default().open_links);
+        let p = page();
+        let section = json!({"openLinks": true});
+        assert!(p.check("gitlab", &section).is_ok());
+        assert!(p.check("gitlab", &json!({"openLinks": "yes"})).is_err());
+        assert!(serde_json::from_value::<Settings>(section).unwrap().open_links);
     }
 }

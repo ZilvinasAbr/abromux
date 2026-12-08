@@ -51,6 +51,12 @@ pub fn enabled(id: &str, cx: &App) -> bool {
     abromux_plugin::setting::bool_setting(id, "enabled", true, cx)
 }
 
+/// Plugin `id` claims links it recognizes (`gitlab.openLinks`): off leaves
+/// them to the browser while the plugin's own tabs and commands stay on.
+pub fn opens_links(id: &str, cx: &App) -> bool {
+    enabled(id, cx) && abromux_plugin::setting::bool_setting(id, "openLinks", true, cx)
+}
+
 /// What's wrong with a plugin's section of `s`'s file, if anything.
 pub fn check_sections(s: &crate::settings::Settings) -> Result<(), String> {
     for p in all() {
@@ -74,9 +80,10 @@ pub fn set_sections(s: &crate::settings::Settings, cx: &mut App) {
     cx.set_global(abromux_plugin::setting::Sections(sections));
 }
 
-/// The plugin that shows `url` itself, if one that's in use does.
+/// The plugin that shows `url` itself, if one that's in use and configured
+/// to open links does.
 pub fn claiming(url: &str, cx: &App) -> Option<&'static Plugin> {
-    all().iter().find(|p| enabled(p.id, cx) && (p.claims)(url))
+    all().iter().find(|p| opens_links(p.id, cx) && (p.claims)(url))
 }
 
 /// A plugin's link: in a new tab next to the plugin's, in its pane, as a
