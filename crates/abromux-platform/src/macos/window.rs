@@ -4,6 +4,7 @@
 
 use objc::{class, msg_send, runtime::Object, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::c_void;
 
 /// Why a window call didn't happen.
 pub type Error = &'static str;
@@ -255,21 +256,45 @@ pub fn frame(window: &impl HasWindowHandle) -> Result<Option<Frame>, Error> {
 }
 
 /// Move and size `window` to `to`, in global screen points.
+///
+/// Done on the next turn of the main queue, not now: callers are inside a
+/// gpui update of this window, and gpui drops the resize AppKit reports
+/// while the window is being updated. It would keep laying out and drawing
+/// at the old size into the new frame: content stretched or squashed, cut
+/// off, or with an empty strip along the right and bottom.
 pub fn set_frame(window: &impl HasWindowHandle, to: Frame) -> Result<(), Error> {
     let win = ns_window(window)?;
+    let primary = unsafe { primary_height() }.ok_or("no screen")?;
+    let r = Rect {
+        origin: Point {
+            x: to.x,
+            y: primary - to.y - to.height,
+        },
+        size: Point {
+            x: to.width,
+            y: to.height,
+        },
+    };
+    #[link(name = "System", kind = "dylib")]
+    unsafe extern "C" {
+        static _dispatch_main_q: u8;
+        fn dispatch_async_f(
+            queue: *const u8,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+    extern "C" fn apply(context: *mut c_void) {
+        let (win, r) = *unsafe { Box::from_raw(context as *mut (*mut Object, Rect)) };
+        unsafe {
+            let _: () = msg_send![win, setFrame: r display: true];
+            let _: () = msg_send![win, release];
+        }
+    }
     unsafe {
-        let primary = primary_height().ok_or("no screen")?;
-        let r = Rect {
-            origin: Point {
-                x: to.x,
-                y: primary - to.y - to.height,
-            },
-            size: Point {
-                x: to.width,
-                y: to.height,
-            },
-        };
-        let _: () = msg_send![win, setFrame: r display: true];
+        let win: *mut Object = msg_send![win, retain];
+        let context = Box::into_raw(Box::new((win, r))) as *mut c_void;
+        dispatch_async_f(&raw const _dispatch_main_q, context, apply);
     }
     Ok(())
 }
