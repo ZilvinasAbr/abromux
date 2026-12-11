@@ -862,6 +862,9 @@ impl AbroMux {
             .home
             .as_deref()
             .is_some_and(abromux_core::folder::is_folder);
+        let is_worktree = ws.worktree.is_some();
+        let has_jira = is_worktree && app.effective_jira_key(ws, cx).is_some();
+        let has_mr = is_worktree && app.effective_mr_key(ws, cx).is_some();
         let n = app.workspaces.len();
         let groups: Vec<(usize, String)> =
             app.groups.iter().map(|g| (g.id, g.name.clone())).collect();
@@ -990,6 +993,51 @@ impl AbroMux {
                 .disabled(index + 1 == n)
                 .on_click(act(|t, i, _, cx| t.workspace_to_bottom(i, cx))),
         )
+        .when(is_worktree, |m| {
+            m.separator()
+                .item(
+                    PopupMenuItem::new(if has_jira {
+                        "Change Jira Ticket…"
+                    } else {
+                        "Link Jira Ticket…"
+                    })
+                    .on_click(act(|t, i, w, cx| t.prompt_link_jira(i, w, cx))),
+                )
+                .when(has_jira, |m| {
+                    m.item(
+                        PopupMenuItem::new("Unlink Jira Ticket").on_click(act(|t, i, _, cx| {
+                            t.workspaces[i].jira_key = Some(String::new());
+                            t.sync_jira_watched(cx);
+                            cx.notify();
+                        })),
+                    )
+                })
+                .item(
+                    PopupMenuItem::new(if has_mr {
+                        "Change Merge Request…"
+                    } else {
+                        "Link Merge Request…"
+                    })
+                    .on_click(act(|t, i, w, cx| t.prompt_link_mr(i, w, cx))),
+                )
+                .when(has_mr, |m| {
+                    m.item(
+                        PopupMenuItem::new("Unlink Merge Request").on_click(act(|t, i, _, cx| {
+                            t.workspaces[i].mr_key = Some(String::new());
+                            t.sync_jira_watched(cx);
+                            cx.notify();
+                        })),
+                    )
+                })
+                .item(
+                    PopupMenuItem::new("Refresh Jira & MR Status").on_click(act(|t, _, _, cx| {
+                        crate::jira::store(cx).update(cx, |s, cx| s.refresh_now(cx));
+                        t.sync_mr_workspaces(cx);
+                        t.sync_jira_watched(cx);
+                        cx.notify();
+                    })),
+                )
+        })
         .separator()
         .when(has_folder, |m| {
             m.item(
@@ -1617,19 +1665,37 @@ impl AbroMux {
             .as_deref()
             .map(crate::gitlab::checkout_names)
             .unwrap_or_default();
-        let branch = local_cwd.as_deref().and_then(|c| self.branch(c));
-        let path = if ws.home.is_some() && !checkouts.is_empty() {
-            Some(if checkouts.len() == 1 {
-                checkouts[0].clone()
-            } else {
-                format!("{} +{}", checkouts[0], checkouts.len() - 1)
-            })
-        } else if ws.home.is_some() {
-            // Workspace folder with no checkouts yet: skip redundant `~/.ab...`.
-            None
+        let (branch, path) = if let Some(wt) = &ws.worktree {
+            let label = match self.git_head(&wt.path) {
+                Some(crate::workspace::Head::Branch(b)) => b,
+                Some(crate::workspace::Head::Detached(_)) | None => format!("@ {}", wt.base_ref),
+            };
+            let repo = (name != wt.repo_name).then(|| wt.repo_name.clone());
+            (Some(label), repo)
         } else {
-            cwd.as_deref()
-                .map(|c| short_path(c, sb.path_last_segment_only))
+            let branch = local_cwd.as_deref().and_then(|c| self.branch(c));
+            let path = if ws.home.is_some() && !checkouts.is_empty() {
+                Some(if checkouts.len() == 1 {
+                    checkouts[0].clone()
+                } else {
+                    format!("{} +{}", checkouts[0], checkouts.len() - 1)
+                })
+            } else if ws.home.is_some() {
+                // Workspace folder with no checkouts yet: skip redundant `~/.ab...`.
+                None
+            } else {
+                cwd.as_deref()
+                    .map(|c| short_path(c, sb.path_last_segment_only))
+            };
+            (branch, path)
+        };
+        let worktree_links = if details && ws.worktree.is_some() {
+            (
+                self.effective_jira_key(ws, cx),
+                self.effective_mr_key(ws, cx),
+            )
+        } else {
+            (None, None)
         };
         let meta: Vec<(bool, String)> = match (&branch, &path) {
             (Some(b), Some(p)) if sb.stack_branch_directory => {
@@ -2077,6 +2143,241 @@ impl AbroMux {
                                 .child(text),
                         )
                 }))
+            })
+            .when_some(worktree_links.0, |s, jira_key| {
+                let issue = crate::jira::store(cx).read(cx).issues.get(&jira_key).cloned();
+                let tip: SharedString = issue
+                    .as_ref()
+                    .and_then(|iss| iss.summary.as_ref())
+                    .map(|sum| format!("{jira_key}: {sum}"))
+                    .unwrap_or_else(|| format!("Open {jira_key} in browser"))
+                    .into();
+                let badge = issue.map(|iss| {
+                    let (bg_c, fg_c) = crate::jira::status_colors(iss.category, filled);
+                    div()
+                        .flex_none()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(bg_c)
+                        .text_size(px(10. * z))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg_c)
+                        .child(iss.status)
+                });
+                let click_key = jira_key.clone();
+                let icon_color = if filled { sub } else { rgb(0x2684ff) };
+                s.child(
+                    div()
+                        .id(("ws-jira", id))
+                        .mt(px(3.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .mx(px(-4.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .hover(|d| {
+                            d.bg(if filled {
+                                rgba(0xffffff1a)
+                            } else {
+                                rgba(pal().hover)
+                            })
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(wi) = this.ws_index(id) {
+                                this.select_workspace(wi, window, cx);
+                            }
+                            this.open_jira_ticket(&click_key, window, cx);
+                        }))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(icon("jira").size(px(10. * z)).text_color(icon_color))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(mono_font())
+                                        .text_size(px(10.5 * z))
+                                        .text_color(fg)
+                                        .child(jira_key),
+                                ),
+                        )
+                        .children(badge),
+                )
+            })
+            .when_some(worktree_links.1, |s, mr_key| {
+                let st = crate::gitlab::store(cx).read(cx);
+                let light = st.mrs.get(&mr_key).and_then(|m| m.light.as_ref()).cloned();
+                let tip: SharedString = light
+                    .as_ref()
+                    .map(|l| format!("!{}: {}", mr_key.iid, l.title))
+                    .unwrap_or_else(|| mr_key.reference())
+                    .into();
+                let right = light.map(|l| {
+                    let dark = crate::theme::is_dark();
+                    let (label, bg_c, fg_c): (&'static str, Rgba, Rgba) = if filled {
+                        let lbl = if l.state == "merged" {
+                            "Merged"
+                        } else if l.state == "closed" {
+                            "Closed"
+                        } else if l.draft {
+                            "Draft"
+                        } else if l.approved == Some(true) {
+                            "Approved"
+                        } else {
+                            "Open"
+                        };
+                        (lbl, rgba(0xffffff28), rgb(0xffffff))
+                    } else if l.state == "merged" {
+                        if dark {
+                            ("Merged", rgba(0x64a7e92a), rgb(0x80bfff))
+                        } else {
+                            ("Merged", rgba(0xcbe2f9ff), rgb(0x0b5cad))
+                        }
+                    } else if l.state == "closed" {
+                        if dark {
+                            ("Closed", rgba(0xfc79882a), rgb(0xfc7988))
+                        } else {
+                            ("Closed", rgba(0xfdd4cdff), rgb(0xae1800))
+                        }
+                    } else if l.draft {
+                        ("Draft", rgba(pal().hover), rgb(pal().muted))
+                    } else if l.approved == Some(true) {
+                        if dark {
+                            ("Approved", rgba(0x35b5972a), rgb(0x5ed6b7))
+                        } else {
+                            ("Approved", rgba(0x1085481f), rgb(0x108548))
+                        }
+                    } else if dark {
+                        ("Open", rgba(0x35b5971c), rgb(0x5ed6b7))
+                    } else {
+                        ("Open", rgba(0x10854814), rgb(0x108548))
+                    };
+                    let pipe = (l.state == "opened").then_some(l.pipeline).flatten().and_then(|p| {
+                        let (ico, col) = match p.as_str() {
+                            "success" => (
+                                "check",
+                                if filled {
+                                    rgb(0xffffff)
+                                } else if dark {
+                                    rgb(0x35b597)
+                                } else {
+                                    rgb(0x108548)
+                                },
+                            ),
+                            "failed" => (
+                                "circle-x",
+                                if filled {
+                                    rgb(0xffffff)
+                                } else if dark {
+                                    rgb(0xfc7988)
+                                } else {
+                                    rgb(0xdd2b0e)
+                                },
+                            ),
+                            "running" => (
+                                "rotate-cw",
+                                if filled {
+                                    rgb(0xffffff)
+                                } else if dark {
+                                    rgb(0x63a6e9)
+                                } else {
+                                    rgb(0x1068bf)
+                                },
+                            ),
+                            "pending" | "created" | "preparing" | "waiting_for_resource" | "scheduled" => (
+                                "info",
+                                if filled {
+                                    rgb(0xffffff)
+                                } else if dark {
+                                    rgb(0xe9a03b)
+                                } else {
+                                    rgb(0xc17d10)
+                                },
+                            ),
+                            _ => return None,
+                        };
+                        Some(icon(ico).size(px(10. * z)).text_color(col))
+                    });
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .children(pipe)
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(bg_c)
+                                .text_size(px(10. * z))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg_c)
+                                .child(label),
+                        )
+                });
+                let click_mr = mr_key.clone();
+                let icon_color = if filled { sub } else { rgb(0xfc6d26) };
+                s.child(
+                    div()
+                        .id(("ws-mr", id))
+                        .mt(px(2.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .mx(px(-4.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .hover(|d| {
+                            d.bg(if filled {
+                                rgba(0xffffff1a)
+                            } else {
+                                rgba(pal().hover)
+                            })
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(wi) = this.ws_index(id) {
+                                this.select_workspace(wi, window, cx);
+                            }
+                            this.open_worktree_mr(click_mr.clone(), window, cx);
+                        }))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(icon("gitlab").size(px(10. * z)).text_color(icon_color))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(mono_font())
+                                        .text_size(px(10.5 * z))
+                                        .text_color(fg)
+                                        .child(format!("!{}", mr_key.iid)),
+                                ),
+                        )
+                        .children(right),
+                )
             })
             .context_menu(move |menu, window, cx| {
                 crate::browser::track_menu(window, cx);

@@ -193,6 +193,9 @@ impl AbroMux {
                 home: ws.home.as_ref().map(|h| h.to_string_lossy().into_owned()),
                 env: ws.env.clone(),
                 host: ws.host.clone(),
+                worktree: ws.worktree.clone(),
+                jira_key: ws.jira_key.clone(),
+                mr_key: ws.mr_key.clone(),
                 forwards: self
                     .forwards
                     .get(&ws.id)
@@ -662,6 +665,9 @@ impl AbroMux {
             ws.home = home;
             ws.env = state.env;
             ws.host = state.host;
+            ws.worktree = state.worktree;
+            ws.jira_key = state.jira_key;
+            ws.mr_key = state.mr_key;
             // Its forwarded ports, at the same port here if it's free.
             for f in state.forwards {
                 let started = crate::forward::Forward::start(&f.host, f.port, Some(f.local))

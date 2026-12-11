@@ -477,13 +477,43 @@ fn workspaces_dir(s: &Settings) -> std::path::PathBuf {
 /// A folder setting: the folder it comes to, and Choose… for the Finder's
 /// folder picker. The reset arrow goes back to the default.
 fn folder_row(title: &'static str, description: impl Into<SharedString>, key: Key) -> Row {
-    row(
+    folder_row_for(
         title,
         description,
         key,
         |s| s.app.workspace_folders_directory.clone(),
+        workspaces_dir,
+    )
+}
+
+fn worktrees_folder_row(
+    title: &'static str,
+    description: impl Into<SharedString>,
+    key: Key,
+) -> Row {
+    folder_row_for(
+        title,
+        description,
+        key,
+        |s| s.app.worktrees_directory.clone(),
+        crate::worktree::root_from_settings,
+    )
+}
+
+fn folder_row_for(
+    title: &'static str,
+    description: impl Into<SharedString>,
+    key: Key,
+    get: fn(&Settings) -> Option<String>,
+    resolve: fn(&Settings) -> PathBuf,
+) -> Row {
+    row(
+        title,
+        description,
+        key,
+        get,
         move |_, _, _, cx| {
-            let shown = workspaces_dir(cx.global::<Settings>());
+            let shown = resolve(cx.global::<Settings>());
             div()
                 .flex()
                 .items_center()
@@ -896,6 +926,7 @@ fn pages(
             .iter()
             .filter_map(|p| Some(plugin_page(p.id, (p.settings?)(), text_fields))),
     );
+    pages.push(jira_page(cx));
     pages.extend([
         server_page(),
         phone_page(allow_input, cx),
@@ -1573,6 +1604,14 @@ fn general_page() -> Page {
                         ),
                         &["app", "workspaceFoldersDirectory"],
                     ),
+                    worktrees_folder_row(
+                        "Worktree folders",
+                        format!(
+                            "Where New Project Worktree… ({}) checks out single-repo worktrees.",
+                            crate::keymap::default_label("newWorktreeWorkspace")
+                        ),
+                        &["app", "worktreesDirectory"],
+                    ),
                     template_row(
                         "Workspace AGENTS.md",
                         "What agents in a new workspace folder are told. Edit makes your \
@@ -2033,6 +2072,235 @@ fn plugin_page(
         icon: page.icon,
         description: page.description,
         groups,
+    }
+}
+
+// MARK: Jira
+
+struct JiraFieldState {
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+fn jira_text_row(
+    title: &'static str,
+    description: impl Into<SharedString>,
+    key: Key,
+    placeholder: &'static str,
+    get: fn(&Settings) -> Option<String>,
+) -> Row {
+    row(title, description, key, get, move |value, _, window, cx| {
+        let current = value.unwrap_or_default();
+        let state_id = format!("jira-text:{}:{}", key.join("."), current);
+        let state = window.use_keyed_state(SharedString::from(state_id), cx, |window, cx| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(current.clone())
+            });
+            let _sub = cx.subscribe_in(
+                &input,
+                window,
+                move |_, input, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        let v = input.read(cx).value().trim().to_string();
+                        save(key, (!v.is_empty()).then(|| json!(v)), window, cx);
+                    }
+                },
+            );
+            JiraFieldState { input, _sub }
+        });
+        let input = state.read(cx).input.clone();
+        div()
+            .w(px(260.))
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(pal().border))
+            .bg(rgb(pal().input_bg))
+            .child(
+                Input::new(&input)
+                    .appearance(false)
+                    .text_size(px(12.))
+                    .h_full()
+                    .px_0()
+                    .py_0(),
+            )
+            .into_any_element()
+    })
+}
+
+fn jira_token_row() -> Row {
+    info_row(
+        "API token",
+        "Stored in the macOS Keychain for the Jira host above (not in config.json). \
+         Not needed when acli is signed in.",
+        |window, cx| {
+            let has_host = crate::jira::configured_host(cx).is_some();
+            let saved = crate::jira::has_saved_token(cx);
+            let state = window.use_keyed_state(
+                SharedString::from(format!("jira-token:{has_host}:{saved}")),
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(if saved {
+                                "Saved in Keychain (enter new to replace)"
+                            } else {
+                                "Paste Jira API token or PAT"
+                            })
+                            .masked(true)
+                    })
+                },
+            );
+            let input = state.read(cx).clone();
+            let input_save = input.clone();
+            let input_clear = input.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w(px(210.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(pal().border))
+                        .bg(rgb(pal().input_bg))
+                        .child(
+                            Input::new(&input)
+                                .appearance(false)
+                                .text_size(px(12.))
+                                .h_full()
+                                .px_0()
+                                .py_0(),
+                        ),
+                )
+                .child(button("jira-token-save", "Save").on_click(move |_, window, cx| {
+                    let tok = input_save.read(cx).value().trim().to_string();
+                    let Some(host) = crate::jira::configured_host(cx) else {
+                        window.push_notification(
+                            Notification::warning("Set Jira host before saving a token"),
+                            cx,
+                        );
+                        return;
+                    };
+                    if tok.is_empty() {
+                        return;
+                    }
+                    match crate::jira::save_token(&host, &tok) {
+                        Ok(()) => {
+                            input_save.update(cx, |i, cx| i.set_value("", window, cx));
+                            crate::jira::store(cx).update(cx, |s, cx| s.refresh_now(cx));
+                            window.push_notification(
+                                Notification::success("Jira token saved to Keychain"),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            window.push_notification(Notification::error(e), cx);
+                        }
+                    }
+                    window.refresh();
+                }))
+                .when(saved, |d| {
+                    d.child(button("jira-token-clear", "Clear").on_click(move |_, window, cx| {
+                        if let Some(host) = crate::jira::configured_host(cx) {
+                            let _ = crate::jira::delete_token(&host);
+                        }
+                        input_clear.update(cx, |i, cx| i.set_value("", window, cx));
+                        crate::jira::store(cx).update(cx, |s, cx| s.refresh_now(cx));
+                        window.refresh();
+                    }))
+                })
+                .into_any_element()
+        },
+    )
+}
+
+fn jira_page(cx: &App) -> Page {
+    let store = crate::jira::store(cx).read(cx);
+    let status_text = if let Some(err) = &store.last_error {
+        format!("Status check failed: {err}")
+    } else if let Some(p) = store.active_provider {
+        format!("Connected via {p} ({} cached issue(s))", store.issues.len())
+    } else {
+        "Waiting for a linked Jira ticket on a worktree workspace.".into()
+    };
+    Page {
+        title: "Jira",
+        icon: "icons/jira.svg",
+        description: Some(
+            "Links ticket keys in worktrees and GitLab reviews, and shows live ticket statuses in \
+             the sidebar. Uses Atlassian CLI (acli) when available, or REST API.",
+        ),
+        groups: vec![
+            group(
+                "Connection",
+                [
+                    jira_text_row(
+                        "Jira host",
+                        "Domain or URL, e.g. acme.atlassian.net or http://localhost:8931.",
+                        &["jira", "host"],
+                        "acme.atlassian.net",
+                        |s| s.jira.host.clone(),
+                    ),
+                    choice(
+                        "Provider",
+                        "Auto tries acli first and falls back to REST API.",
+                        &["jira", "provider"],
+                        &[
+                            ("auto", "Auto (acli → REST)"),
+                            ("acli", "Atlassian CLI (acli)"),
+                            ("rest", "REST API"),
+                        ],
+                        |s| match s.jira.provider.as_deref() {
+                            Some("acli") => "acli",
+                            Some("rest") => "rest",
+                            _ => "auto",
+                        },
+                    ),
+                    jira_text_row(
+                        "Email",
+                        "Jira Cloud account email for Basic auth. Leave blank for Server/DC PAT.",
+                        &["jira", "email"],
+                        "you@company.com (optional)",
+                        |s| s.jira.email.clone(),
+                    ),
+                    jira_token_row(),
+                ],
+            ),
+            group(
+                "Status Polling",
+                [
+                    choice(
+                        "Polling cadence",
+                        "How often sidebar Jira statuses refresh in the background.",
+                        &["jira", "polling"],
+                        &[
+                            ("off", "Off"),
+                            ("low", "Low (4 min)"),
+                            ("medium", "Medium (60s)"),
+                            ("high", "High (15s)"),
+                        ],
+                        |s| match s.jira.polling.as_deref() {
+                            Some("off") => "off",
+                            Some("low") => "low",
+                            Some("high") => "high",
+                            _ => "medium",
+                        },
+                    ),
+                    info_row("Status", status_text, |_, _| div().into_any_element()),
+                ],
+            ),
+        ],
     }
 }
 

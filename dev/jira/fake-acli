@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Fake `acli` shim backed by the local Jira Digital Twin (for testing provider=acli/auto)."""
+
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+BASE = os.environ.get("ABROMUX_JIRA_HOST", "http://localhost:8931").rstrip("/")
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) >= 3 and args[0] == "jira" and args[1] == "workitem":
+        if args[2] == "search":
+            jql = ""
+            if "--jql" in args:
+                idx = args.index("--jql")
+                if idx + 1 < len(args):
+                    jql = args[idx + 1]
+            url = f"{BASE}/rest/api/3/search/jql?jql={urllib.parse.quote(jql)}"
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            print(json.dumps(data.get("issues", [])))
+            return 0
+        if args[2] == "view" and len(args) >= 4:
+            key = args[3]
+            url = f"{BASE}/rest/api/3/issue/{urllib.parse.quote(key)}"
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                print(resp.read().decode("utf-8"))
+            return 0
+    print(f"unsupported fake-acli args: {args}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

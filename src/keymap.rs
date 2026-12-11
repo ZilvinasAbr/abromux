@@ -67,11 +67,15 @@ pub const ACTIONS: &[Act] = {
     use crate::*;
     acts![
         "newWorkspace", Some("New Workspace"), NewWorkspace, [(None, ["cmd-n"])];
+        "newWorktreeWorkspace", Some("New Project Worktree…"), NewWorktreeWorkspace,
+            [(None, ["cmd-shift-n"])];
         "newFolderWorkspace", Some("New Workspace Folder…"), NewFolderWorkspace,
             [(None, ["cmd-shift-i"])];
         "cleanUpWorkspaceFolder", Some("Clean Up and Delete Workspace Folder…"), CleanUpWorkspaceFolder,
             [(None, ["cmd-shift-x"])];
         "startTask", Some("Start Task (Repo / Ticket / MR)…"), StartTask, [(None, ["alt-cmd-n"])];
+        "linkJiraTicket", Some("Link Jira Ticket…"), LinkJiraTicket, [(None, [])];
+        "linkMergeRequest", Some("Link Merge Request…"), LinkMergeRequest, [(None, [])];
         "renameWorkspace", Some("Rename Workspace…"), RenameWorkspace, [(None, ["cmd-shift-r"])];
         "editWorkspaceDescription", Some("Edit Workspace Description…"), EditDescription,
             [(None, ["alt-cmd-e"])];
@@ -236,6 +240,7 @@ pub const ACTIONS: &[Act] = {
 #[rustfmt::skip]
 pub const LINUX: &[(&str, Keys)] = &[
     ("newWorkspace", &[(None, &["ctrl-shift-n"])]),
+    ("newWorktreeWorkspace", &[(None, &["ctrl-alt-shift-w"])]),
     ("newFolderWorkspace", &[(None, &["ctrl-alt-n"])]),
     ("cleanUpWorkspaceFolder", &[(None, &["ctrl-alt-x"])]),
     ("startTask", &[(None, &["ctrl-alt-shift-n"])]),

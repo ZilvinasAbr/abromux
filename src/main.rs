@@ -25,6 +25,7 @@ mod frame_skip;
 mod gitlab;
 mod icon;
 mod ipc;
+mod jira;
 mod keymap;
 mod keys;
 mod link;
@@ -63,6 +64,7 @@ mod titlebar;
 mod update;
 mod update_view;
 mod workspace;
+mod worktree;
 
 use abromux_browser::{
     auto as browser_auto, downloads, find as browser_find, history as browser_history,
@@ -87,7 +89,7 @@ use std::{
 };
 use terminal::{TerminalEvent, TerminalView};
 use theme::*;
-use workspace::{Dir, Node, Pane, Surface, TabDrop, Workspace, git_branch};
+use workspace::{Dir, Head, Node, Pane, Surface, TabDrop, Workspace};
 
 actions!(
     abromux,
@@ -98,9 +100,12 @@ actions!(
         OpenInitLua,
         Quit,
         NewWorkspace,
+        NewWorktreeWorkspace,
         NewFolderWorkspace,
         CleanUpWorkspaceFolder,
         StartTask,
+        LinkJiraTicket,
+        LinkMergeRequest,
         CloseWorkspace,
         RenameWorkspace,
         NextWorkspace,
@@ -407,7 +412,7 @@ struct AbroMux {
     tab_drop: Option<(usize, TabDrop, Bounds<Pixels>)>,
     /// The pane area, for drops on its outer edges.
     main_bounds: Rc<Cell<Bounds<Pixels>>>,
-    branches: RefCell<HashMap<String, (Instant, Option<String>)>>,
+    branches: RefCell<HashMap<String, (Instant, Option<Head>)>>,
     /// When each workspace status pill last changed state, for elapsed badges.
     status_since: HashMap<(usize, String), Instant>,
     hints: Option<Hints>,
@@ -572,7 +577,13 @@ impl AbroMux {
         })
         .detach();
         // The sidebar's merge request titles follow the cache.
-        cx.observe(&gitlab::store(cx), |_, _, cx| cx.notify())
+        cx.observe(&gitlab::store(cx), |this, _, cx| {
+            this.sync_jira_watched(cx);
+            cx.notify();
+        })
+        .detach();
+        jira::init(cx);
+        cx.observe(&jira::store(cx), |_, _, cx| cx.notify())
             .detach();
         let mut banner_clicks = abromux_platform::notify::init();
         cx.spawn_in(window, async move |this, cx| {
@@ -686,6 +697,7 @@ impl AbroMux {
                 let signed_in = this.update_in(cx, |this, window, cx| {
                     this.sync_mr_views(window, cx);
                     this.sync_mr_workspaces(cx);
+                    this.sync_jira_watched(cx);
                     gitlab::store(cx).read(cx).signed_in == Some(true)
                 });
                 let Ok(signed_in) = signed_in else {
@@ -913,6 +925,12 @@ impl AbroMux {
             ws.group.hash(&mut h);
             ws.host.hash(&mut h);
             ws.home.hash(&mut h);
+            ws.worktree.as_ref().map(|w| &w.path).hash(&mut h);
+            if let Some(wt) = &ws.worktree {
+                self.git_head(&wt.path).hash(&mut h);
+            }
+            ws.jira_key.hash(&mut h);
+            ws.mr_key.hash(&mut h);
             ws.active_tab.hash(&mut h);
             hash_node(&ws.root, &mut h, cx);
             for t in ws.win_tabs.iter().flatten() {
@@ -1431,6 +1449,7 @@ impl AbroMux {
         let ws = &self.workspaces[wi];
         let places = gitlab::places(
             ws.home.as_deref(),
+            ws.worktree.as_ref().map(|w| std::path::Path::new(&w.path)),
             &ws.surfaces()
                 .filter(|s| !s.is_remote(cx))
                 .filter_map(|s| s.cwd(cx))
@@ -1792,6 +1811,44 @@ impl AbroMux {
         self.close_surface(id, window, cx);
     }
 
+    fn add_link_surface(
+        &mut self,
+        wi: usize,
+        pane: usize,
+        surface: Surface,
+        plugin_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cx.global::<settings::Settings>().panes.open_links_in {
+            settings::OpenLinksIn::SamePane => {
+                self.add_tab_to(wi, pane, surface, true, window, cx);
+            }
+            settings::OpenLinksIn::RightPane => {
+                let to = self.workspaces[wi].root.neighbor(pane, Dir::Right);
+                self.add_tab_to(wi, to.unwrap_or(pane), surface, true, window, cx);
+            }
+            settings::OpenLinksIn::NewPane => {
+                let ws = &self.workspaces[wi];
+                let right = ws.root.neighbor(pane, Dir::Right).filter(|&r| {
+                    ws.panes()
+                        .find(|p| p.id == r)
+                        .and_then(|p| p.active_surface())
+                        .is_some_and(|s| match plugin_id {
+                            Some(id) => s.is_plugin(id),
+                            None => s.is_browser(cx),
+                        })
+                });
+                match right {
+                    Some(r) => self.add_tab_to(wi, r, surface, true, window, cx),
+                    None => {
+                        self.split_pane(wi, pane, Axis::Horizontal, false, surface, true, window, cx);
+                    }
+                }
+            }
+        }
+    }
+
     /// ⌘-click on a terminal link: web URLs open in a browser tab in the
     /// terminal's pane (with `panes.openLinksIn: "newPane"`, to the right of
     /// it, a new tab there if that pane already shows one; with
@@ -1838,19 +1895,10 @@ impl AbroMux {
         else {
             return;
         };
-        let ws = &self.workspaces[wi];
         // A link a plugin shows itself (a GitLab merge request) opens as its
         // tab, where a browser would: in a pane of those to the right.
         let claimed = plugins::claiming(&url, cx);
-        let right = ws.root.neighbor(pane, Dir::Right).filter(|&r| {
-            ws.panes()
-                .find(|p| p.id == r)
-                .and_then(|p| p.active_surface())
-                .is_some_and(|s| match claimed {
-                    Some(p) => s.is_plugin(p.id),
-                    None => s.is_browser(cx),
-                })
-        });
+        let plugin_id = claimed.map(|p| p.id);
         let surface = match claimed
             .map(|p| self.make_plugin(p.id, &serde_json::json!({ "url": url }), window, cx))
         {
@@ -1859,24 +1907,7 @@ impl AbroMux {
             // It couldn't: the page, as before.
             _ => self.make_browser(&url, window, cx),
         };
-        match cx.global::<settings::Settings>().panes.open_links_in {
-            settings::OpenLinksIn::SamePane => {
-                self.add_tab_to(wi, pane, surface, true, window, cx);
-                return;
-            }
-            settings::OpenLinksIn::RightPane => {
-                let to = self.workspaces[wi].root.neighbor(pane, Dir::Right);
-                self.add_tab_to(wi, to.unwrap_or(pane), surface, true, window, cx);
-                return;
-            }
-            settings::OpenLinksIn::NewPane => {}
-        }
-        match right {
-            Some(r) => self.add_tab_to(wi, r, surface, true, window, cx),
-            None => {
-                self.split_pane(wi, pane, Axis::Horizontal, false, surface, true, window, cx);
-            }
-        }
+        self.add_link_surface(wi, pane, surface, plugin_id, window, cx);
     }
 
     /// A new browser tab for `url` right after surface `from`, in its pane.
@@ -2075,14 +2106,114 @@ impl AbroMux {
         let Some(ws) = self.workspaces.get(index) else {
             return;
         };
+        let ws_id = ws.id;
         let claude = ws
             .panes()
             .any(|p| p.tabs.iter().any(|s| surface_has_claude(s, cx)))
             || ws.hidden.iter().any(|h| surface_has_claude(&h.surface, cx));
+        if let Some(wt) = ws.worktree.clone() {
+            let mr_merged = self
+                .effective_mr_key(ws, cx)
+                .and_then(|k| {
+                    gitlab::store(cx)
+                        .read(cx)
+                        .mrs
+                        .get(&k)
+                        .and_then(|m| m.light.as_ref())
+                        .map(|l| l.state == "merged")
+                })
+                .unwrap_or(false);
+            let wt_path = std::path::PathBuf::from(&wt.path);
+            let base_ref = wt.base_ref.clone();
+            let repo_path = std::path::PathBuf::from(&wt.repo_path);
+            let inspect = cx
+                .background_executor()
+                .spawn(async move { abromux_core::worktree::inspect(&wt_path, &base_ref) });
+            cx.spawn_in(window, async move |this, cx| {
+                let status = inspect.await;
+                let _ = this.update_in(cx, |_this, window, cx| {
+                    let mut notes = Vec::new();
+                    if status.dirty_files > 0 {
+                        notes.push(format!("{} uncommitted file(s)", status.dirty_files));
+                    }
+                    if status.unpushed_commits > 0 {
+                        notes.push(format!("{} unpushed commit(s)", status.unpushed_commits));
+                    }
+                    if status.detached_commits_ahead > 0 {
+                        notes.push(format!(
+                            "{} detached commit(s) ahead of {}",
+                            status.detached_commits_ahead, wt.base_ref
+                        ));
+                    }
+                    if claude {
+                        notes.push("Claude Code is running".into());
+                    }
+                    let has_unsaved = status.has_unsaved_work();
+                    let info = if notes.is_empty() {
+                        if mr_merged {
+                            format!("No uncommitted changes. Linked MR is merged.\n{}", tilde(&wt.path))
+                        } else {
+                            format!("No uncommitted changes.\n{}", tilde(&wt.path))
+                        }
+                    } else {
+                        format!("⚠ {}\n{}", notes.join(" · "), tilde(&wt.path))
+                    };
+                    let rx = alert::choose(
+                        window,
+                        cx,
+                        alert::Choice {
+                            message: "Close worktree workspace?",
+                            info: &info,
+                            primary: "Close & Delete Worktree",
+                            secondary: "Just Close (Keep Worktree)",
+                            cancel: "Cancel",
+                            destructive_primary: has_unsaved,
+                        },
+                    );
+                    cx.spawn_in(window, async move |this, cx| {
+                        let Ok(choice) = rx.await else {
+                            return;
+                        };
+                        match choice {
+                            alert::ChoiceAnswer::Cancel => {}
+                            alert::ChoiceAnswer::Secondary => {
+                                let _ = this.update_in(cx, |this, window, cx| {
+                                    if let Some(i) = this.ws_index(ws_id) {
+                                        this.close_workspace(i, window, cx);
+                                    }
+                                });
+                            }
+                            alert::ChoiceAnswer::Primary => {
+                                let wt_del = std::path::PathBuf::from(&wt.path);
+                                let _ = this.update_in(cx, |this, window, cx| {
+                                    if let Some(i) = this.ws_index(ws_id) {
+                                        this.close_workspace(i, window, cx);
+                                    }
+                                });
+                                let del = cx.background_executor().spawn(async move {
+                                    abromux_core::worktree::remove(&wt_del, &repo_path, true)
+                                });
+                                if let Err(err) = del.await {
+                                    let _ = this.update_in(cx, |_, window, cx| {
+                                        window.push_notification(
+                                            Notification::error(err)
+                                                .title("Couldn't delete worktree"),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                });
+            })
+            .detach();
+            return;
+        }
         if !claude {
             return self.close_workspace(index, window, cx);
         }
-        let ws_id = ws.id;
         let rx = alert::confirm(
             window,
             cx,
@@ -2103,6 +2234,243 @@ impl AbroMux {
                     }
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Open or focus a Jira ticket tab in the active workspace, respecting `panes.openLinksIn`.
+    pub(crate) fn open_jira_ticket(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(url) = jira::jira_url_for(key, cx) else {
+            window.push_notification(
+                Notification::info("Set your Jira host in Settings › Jira to open tickets.")
+                    .title(format!("Jira ticket {key}")),
+                cx,
+            );
+            return;
+        };
+        let needle = format!("/browse/{}", key.to_ascii_lowercase());
+        let existing = self.workspaces[self.active]
+            .all_surfaces()
+            .find_map(|s| match s {
+                Surface::Browser(b) if b.read(cx).url.to_ascii_lowercase().contains(&needle) => {
+                    Some(b.entity_id())
+                }
+                _ => None,
+            });
+        if let Some(id) = existing {
+            self.reveal_tab(id, window, cx);
+            return;
+        }
+        if self.open_in_system_browser(&url, window, cx) {
+            return;
+        }
+        let wi = self.active;
+        let pane = self.workspaces[wi].focused_pane;
+        let surface = self.make_browser(&url, window, cx);
+        self.add_link_surface(wi, pane, surface, None, window, cx);
+    }
+
+    /// Open or focus a worktree's GitLab merge request, respecting `gitlab.enabled`,
+    /// `gitlab.openLinks`, and `panes.openLinksIn`.
+    pub(crate) fn open_worktree_mr(
+        &mut self,
+        key: abromux_core::links::MrKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wi = self.active;
+        if plugins::opens_links("gitlab", cx) {
+            let st = gitlab::store(cx).read(cx);
+            let url = st.web_url(&key);
+            let existing = self.workspaces[wi]
+                .all_surfaces()
+                .find(|s| gitlab::views::tab_mr(s, st, cx).as_ref() == Some(&key))
+                .map(|s| s.entity_id());
+            if let Some(id) = existing {
+                self.reveal_tab(id, window, cx);
+                return;
+            }
+            let pane = self.workspaces[wi].focused_pane;
+            match self.make_plugin("gitlab", &serde_json::json!({ "url": url }), window, cx) {
+                Ok(surface) => {
+                    self.add_link_surface(wi, pane, surface, Some("gitlab"), window, cx);
+                }
+                Err(e) => {
+                    window.push_notification(Notification::error(format!("{e:#}")), cx);
+                }
+            }
+            return;
+        }
+
+        let Some(url) = self.mr_web_url(&self.workspaces[wi], &key, cx) else {
+            window.push_notification(
+                Notification::info("Set GitLab host or link the full MR URL to open it in a browser.")
+                    .title(key.reference()),
+                cx,
+            );
+            return;
+        };
+        let needle = format!("/{}/-/merge_requests/{}", key.project, key.iid).to_ascii_lowercase();
+        let existing = self.workspaces[wi]
+            .all_surfaces()
+            .find_map(|s| match s {
+                Surface::Browser(b) if b.read(cx).url.to_ascii_lowercase().contains(&needle) => {
+                    Some(b.entity_id())
+                }
+                _ => None,
+            });
+        if let Some(id) = existing {
+            self.reveal_tab(id, window, cx);
+            return;
+        }
+        if self.open_in_system_browser(&url, window, cx) {
+            return;
+        }
+        let pane = self.workspaces[wi].focused_pane;
+        let surface = self.make_browser(&url, window, cx);
+        self.add_link_surface(wi, pane, surface, None, window, cx);
+    }
+
+    pub(crate) fn prompt_link_jira(
+        &mut self,
+        ws_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.workspaces.get(ws_index) else {
+            return;
+        };
+        let ws_id = ws.id;
+        let current = self.effective_jira_key(ws, cx);
+        let from_clip = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .and_then(|t| Self::parse_jira_input(&t, cx));
+        let prefill = from_clip.or(current);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.open_prompt(
+            palette::Prompt {
+                id: 0,
+                title: "Link Jira Ticket (e.g. PAY-1423 or URL; empty to reset to auto)".into(),
+                pick: false,
+                allow_other: false,
+                confirm: Some("Link Ticket".into()),
+                answer: Some(tx),
+            },
+            vec![],
+            Some("PAY-1423 or https://.../browse/PAY-1423".into()),
+            prefill,
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(val) = rx.await else { return };
+            let raw = val["answer"].as_str().unwrap_or("").trim().to_string();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(i) = this.ws_index(ws_id) else {
+                    return;
+                };
+                if raw.is_empty() {
+                    this.workspaces[i].jira_key = None;
+                } else if let Some(key) = Self::parse_jira_input(&raw, cx) {
+                    this.workspaces[i].jira_key = Some(key);
+                } else {
+                    window.push_notification(
+                        Notification::warning("Enter a Jira key like PAY-1423 or a ticket URL."),
+                        cx,
+                    );
+                    return;
+                }
+                this.sync_jira_watched(cx);
+                jira::store(cx).update(cx, |s, cx| s.refresh_now(cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn prompt_link_mr(
+        &mut self,
+        ws_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.workspaces.get(ws_index) else {
+            return;
+        };
+        let ws_id = ws.id;
+        let items: Vec<palette::PromptItem> = {
+            let st = gitlab::store(cx).read(cx);
+            let mut list: Vec<_> = st.mrs.iter().collect();
+            list.sort_by(|(ka, a), (kb, b)| {
+                b.inspected_at
+                    .cmp(&a.inspected_at)
+                    .then_with(|| b.roles.any().cmp(&a.roles.any()))
+                    .then_with(|| ka.cmp(kb))
+            });
+            list.into_iter()
+                .map(|(k, mr)| {
+                    let title = mr
+                        .light
+                        .as_ref()
+                        .map(|l| l.title.clone())
+                        .unwrap_or_else(|| k.reference());
+                    let sub = mr.light.as_ref().map(|l| {
+                        format!("{} · {} · {}", k.reference(), l.source_branch, l.author)
+                    });
+                    (k.reference(), title, sub, None)
+                })
+                .collect()
+        };
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.open_prompt(
+            palette::Prompt {
+                id: 0,
+                title: "Link Merge Request (pick or paste URL / group/project!12)".into(),
+                pick: true,
+                allow_other: true,
+                confirm: Some("Link MR".into()),
+                answer: Some(tx),
+            },
+            items,
+            Some("Search merge requests or paste URL…".into()),
+            None,
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(val) = rx.await else { return };
+            let raw = val["answer"]
+                .as_str()
+                .or_else(|| val["answer"]["text"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(i) = this.ws_index(ws_id) else {
+                    return;
+                };
+                if let Some(key) = abromux_core::links::MrKey::parse(&raw) {
+                    let stored = if raw.starts_with("http://") || raw.starts_with("https://") {
+                        raw
+                    } else {
+                        key.reference()
+                    };
+                    this.workspaces[i].mr_key = Some(stored);
+                    this.sync_jira_watched(cx);
+                    cx.notify();
+                } else if !raw.is_empty() {
+                    window.push_notification(
+                        Notification::warning("Expected a GitLab MR URL or group/project!12"),
+                        cx,
+                    );
+                }
+            });
         })
         .detach();
     }
@@ -3468,16 +3836,22 @@ impl AbroMux {
         }
     }
 
-    fn branch(&self, cwd: &str) -> Option<String> {
+    fn git_head(&self, cwd: &str) -> Option<Head> {
         let mut cache = self.branches.borrow_mut();
         if let Some((at, b)) = cache.get(cwd)
             && at.elapsed() < Duration::from_secs(3)
         {
             return b.clone();
         }
-        let b = git_branch(cwd);
+        let b = workspace::git_head(cwd);
         cache.insert(cwd.to_string(), (Instant::now(), b.clone()));
         b
+    }
+
+    fn branch(&self, cwd: &str) -> Option<String> {
+        self.git_head(cwd).map(|h| match h {
+            Head::Branch(b) | Head::Detached(b) => b,
+        })
     }
 
     // ---- rendering ------------------------------------------------------
@@ -4801,6 +5175,11 @@ impl Render for AbroMux {
                     this.new_workspace_here(window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &NewWorktreeWorkspace, window, cx| {
+                    this.toggle_palette(palette::Mode::NewWorktree, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &NewFolderWorkspace, window, cx| {
                 this.prompt_new_folder_workspace(window, cx)
             }))
@@ -4809,6 +5188,12 @@ impl Render for AbroMux {
             }))
             .on_action(cx.listener(|this, _: &StartTask, window, cx| {
                 this.toggle_palette(palette::Mode::NewTask, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LinkJiraTicket, window, cx| {
+                this.prompt_link_jira(this.active, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LinkMergeRequest, window, cx| {
+                this.prompt_link_mr(this.active, window, cx);
             }))
             .on_action(cx.listener(|this, _: &EditDescription, window, cx| {
                 this.start_describe(this.active, window, cx)
@@ -5659,6 +6044,11 @@ fn run_app(cwd: Option<String>) {
                 Some("CommandPalette > Input"),
             ),
             KeyBinding::new("enter", palette::Confirm, Some("CommandPalette > Input")),
+            KeyBinding::new(
+                "alt-enter",
+                palette::ConfirmAlt,
+                Some("CommandPalette > Input"),
+            ),
             KeyBinding::new("escape", palette::Dismiss, Some("CommandPalette > Input")),
             KeyBinding::new("tab", palette::ToggleScope, Some("CommandPalette > Input")),
             KeyBinding::new(

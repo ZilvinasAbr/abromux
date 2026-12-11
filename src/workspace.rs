@@ -466,6 +466,12 @@ pub struct Workspace {
     /// The server on another machine its new terminals start on
     /// (`ssh://host`, `abromux new-workspace --host`); None for this one.
     pub host: Option<String>,
+    /// Single-repo git worktree metadata (⇧⌘N).
+    pub worktree: Option<abromux_core::session::WorktreeState>,
+    /// Explicit Jira ticket override (`Some("")` = explicitly unlinked, `None` = auto).
+    pub jira_key: Option<String>,
+    /// Explicit GitLab MR override (`Some("group/proj!12")`, `Some("")` = unlinked, `None` = auto).
+    pub mr_key: Option<String>,
     /// The shown window tab's split tree. Each workspace has window tabs
     /// (as Ghostty's): one is shown, in `root`/`focused_pane`/`zoom`; the
     /// others wait in `win_tabs`, whose slot `active_tab` is None.
@@ -826,6 +832,9 @@ impl Workspace {
             home: None,
             env: Default::default(),
             host: None,
+            worktree: None,
+            jira_key: None,
+            mr_key: None,
             root,
             focused_pane,
             zoom: None,
@@ -1378,7 +1387,7 @@ pub fn move_group(
 }
 
 /// What's checked out where `dir` is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Head {
     Branch(String),
     /// A detached HEAD: its commit, shortened.
