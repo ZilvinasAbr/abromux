@@ -2397,9 +2397,16 @@ fn panes_page() -> Page {
                 choice(
                     "Open links in",
                     "Where a web page or Markdown file ⌘-clicked in a terminal opens: \
-                     a new tab in the terminal's own pane, or a pane to the right of it.",
+                     a new tab in the terminal's own pane, a pane to the right of it (split \
+                     off unless the pane there already shows that kind of tab), or a new tab \
+                     in the pane to the right, whatever it shows (the terminal's own pane \
+                     when none).",
                     &["panes", "openLinksIn"],
-                    &[("samePane", "Same pane"), ("newPane", "New pane beside")],
+                    &[
+                        ("samePane", "Same pane"),
+                        ("newPane", "New pane beside"),
+                        ("rightPane", "Pane to the right"),
+                    ],
                     |s| s.panes.open_links_in.key(),
                 ),
                 choice(
