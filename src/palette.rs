@@ -26,7 +26,7 @@ use std::path::Path;
 
 actions!(
     palette,
-    [SelectNext, SelectPrev, Confirm, Dismiss, ToggleScope]
+    [SelectNext, SelectPrev, Confirm, ConfirmAlt, Dismiss, ToggleScope]
 );
 
 /// Key context of the palette, for its bindings in main.rs.
@@ -51,6 +51,8 @@ pub enum Mode {
     Prompt,
     /// ⌥⌘N: "Start from Anything" task launcher (Jira key, MR URL, or task name + repo).
     NewTask,
+    /// ⇧⌘N: pick a repository to open a detached single-repo worktree from origin/main.
+    NewWorktree,
 }
 
 /// The question `Mode::Prompt` shows, and where its answer goes.
@@ -90,6 +92,8 @@ enum Target {
     Choice(String),
     /// A repository for `Mode::NewTask` (None = plain workspace folder).
     Repo(Option<std::path::PathBuf>),
+    /// A repository for `Mode::NewWorktree` (None = browse for a folder).
+    WorktreeRepo(Option<std::path::PathBuf>),
 }
 
 struct Entry {
@@ -329,6 +333,7 @@ impl AbroMux {
             Mode::OpenLink(_) | Mode::Prompt => vec![],
             Mode::MergeRequests => mr_entries(cx),
             Mode::NewTask => self.task_repo_entries(cx),
+            Mode::NewWorktree => self.worktree_repo_entries(cx),
         };
         let placeholder = match mode {
             Mode::Commands => "Type a command".to_string(),
@@ -339,6 +344,7 @@ impl AbroMux {
             Mode::NewTask => {
                 "Paste Jira key (PAY-1423), GitLab MR link, or task description…".to_string()
             }
+            Mode::NewWorktree => "Choose a repository for a new worktree…".to_string(),
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         // A link of that kind on the clipboard is there to start with,
@@ -607,6 +613,14 @@ impl AbroMux {
                 None => self.restore_focus(p.prev_focus, window, cx),
             },
             Target::Mr(k) => self.open_mr(k, window, cx),
+            Target::WorktreeRepo(Some(repo)) => {
+                self.restore_focus(p.prev_focus, window, cx);
+                self.launch_worktree_workspace(repo, window, cx);
+            }
+            Target::WorktreeRepo(None) => {
+                self.restore_focus(p.prev_focus, window, cx);
+                self.choose_repo_and_launch_worktree(window, cx);
+            }
             // Answered above.
             Target::Choice(_) | Target::Repo(_) => {}
             Target::Tab(id) => {
@@ -790,6 +804,9 @@ impl AbroMux {
             .on_action(
                 cx.listener(|this, _: &Confirm, window, cx| this.confirm_palette(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ConfirmAlt, window, cx| this.confirm_palette_alt(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.close_palette(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleScope, _, cx| this.toggle_scope(cx)))
     }
@@ -803,6 +820,117 @@ impl AbroMux {
         p.selected = (p.selected as isize + by).rem_euclid(n) as usize;
         p.scroll.scroll_to_item(p.selected);
         cx.notify();
+    }
+
+    fn confirm_palette_alt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut p) = self.palette.take() else {
+            return;
+        };
+        if p.mode != Mode::NewWorktree {
+            self.palette = Some(p);
+            self.confirm_palette(window, cx);
+            return;
+        }
+        let typed = p.input.read(cx).value().to_string();
+        if p.query != typed {
+            p.filter(&typed);
+        }
+        let Some(&(ix, _)) = p.matches.get(p.selected) else {
+            self.palette = Some(p);
+            return;
+        };
+        let entry = p.entries.swap_remove(ix);
+        cx.notify();
+        match entry.target {
+            Target::WorktreeRepo(Some(repo)) => {
+                self.restore_focus(p.prev_focus, window, cx);
+                self.open_main_repo_workspace(repo, window, cx);
+            }
+            Target::WorktreeRepo(None) => {
+                self.restore_focus(p.prev_focus, window, cx);
+                self.choose_repo_and_launch_worktree(window, cx);
+            }
+            _ => self.restore_focus(p.prev_focus, window, cx),
+        }
+    }
+
+    fn choose_repo_and_launch_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose Repository Folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(root) = abromux_core::worktree::main_repo_root(&dir) {
+                    this.launch_worktree_workspace(root, window, cx);
+                } else {
+                    gpui_component::WindowExt::push_notification(
+                        window,
+                        gpui_component::notification::Notification::warning(format!(
+                            "{} is not inside a git repository",
+                            tilde(&dir.to_string_lossy())
+                        )),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn worktree_repo_entries(&self, cx: &App) -> Vec<Entry> {
+        let cwd = self.focused_cwd(cx);
+        let active_repos: Vec<String> = self
+            .workspaces
+            .iter()
+            .filter_map(|ws| ws.worktree.as_ref().map(|w| w.repo_path.clone()))
+            .collect();
+        let repos = crate::worktree::discover_repos(cwd.as_deref(), &active_repos);
+        let mut out: Vec<Entry> = repos
+            .into_iter()
+            .map(|r| {
+                let mut parts = vec![tilde(&r.path.to_string_lossy())];
+                if r.is_current {
+                    parts.push("current".into());
+                } else if r.is_recent {
+                    parts.push("recent".into());
+                }
+                if r.active_worktrees > 0 {
+                    parts.push(format!("{} active", r.active_worktrees));
+                }
+                Entry {
+                    title: r.name.into(),
+                    subtitle: Some(parts.join("  ·  ").into()),
+                    keywords: vec![r.path.to_string_lossy().into_owned()],
+                    keys: None,
+                    target: Target::WorktreeRepo(Some(r.path)),
+                    icon: Some(("git-branch", None)),
+                    current: r.is_current,
+                    here: false,
+                    workspace: None,
+                }
+            })
+            .collect();
+        out.push(Entry {
+            title: "+ Choose repository folder…".into(),
+            subtitle: Some("Browse for any git repository on this Mac".into()),
+            keywords: vec!["browse".into(), "folder".into(), "add".into(), "open".into()],
+            keys: None,
+            target: Target::WorktreeRepo(None),
+            icon: Some(("folder", None)),
+            current: false,
+            here: false,
+            workspace: None,
+        });
+        out
     }
 
     fn task_repo_entries(&self, cx: &App) -> Vec<Entry> {
@@ -1020,6 +1148,7 @@ impl AbroMux {
         };
         let empty: SharedString = match p.mode {
             Mode::NewTask => "Press Enter to start a plain workspace folder.".into(),
+            Mode::NewWorktree => "No repositories match your search.".into(),
             Mode::Commands => "No commands match your search.".into(),
             Mode::Workspaces => match p.scope {
                 Some(Scope::Here) => "No tabs here match your search.".into(),
@@ -1175,6 +1304,20 @@ impl AbroMux {
                                             .child(format!(
                                                 "⇥ Agent: {agent}  ·  ↑↓ pick repo  ·  ↵ start task  ·  esc cancel"
                                             )),
+                                    )
+                                })
+                                .when(p.mode == Mode::NewWorktree, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(14.))
+                                            .py(px(6.))
+                                            .border_t_1()
+                                            .border_color(rgb(pal().border))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(pal().muted))
+                                            .child(
+                                                "↵ Worktree from origin/main  ·  ⌥↵ Open main repo  ·  esc cancel",
+                                            ),
                                     )
                                 })
                                 .children(p.scope.map(|scope| {

@@ -180,6 +180,24 @@ pub struct WorkspaceState {
     /// Its sidebar status pills (`set-status` and agent/program statuses).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub status: Vec<StatusState>,
+    /// Single-repo git worktree metadata (⇧⌘N).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeState>,
+    /// Explicit Jira ticket override (`""` = explicitly unlinked, `None` = auto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jira_key: Option<String>,
+    /// Explicit GitLab MR override (`group/project!iid`, `""` = unlinked, `None` = auto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mr_key: Option<String>,
+}
+
+/// Metadata for a single-repo worktree workspace (⇧⌘N).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeState {
+    pub repo_name: String,
+    pub repo_path: String,
+    pub path: String,
+    pub base_ref: String,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -525,6 +543,14 @@ mod tests {
                 focused: 1,
                 tabs: vec![],
                 active_tab: 0,
+                worktree: Some(WorktreeState {
+                    repo_name: "api".into(),
+                    repo_path: "/repos/api".into(),
+                    path: "/tmp/worktrees/api/amber-fox".into(),
+                    base_ref: "origin/main".into(),
+                }),
+                jira_key: Some("PAY-1".into()),
+                mr_key: Some("acme/api!12".into()),
                 root: NodeState::Split {
                     vertical: false,
                     ratio: 0.3,

@@ -189,13 +189,20 @@ impl Default for RemoteSettings {
     }
 }
 
-/// Jira, for ticket keys in GitLab reviews.
+/// Jira, for ticket keys in GitLab reviews and worktree sidebar statuses.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct JiraSettings {
     /// The Jira ticket keys (`PAY-1423`) link to, e.g. `acme.atlassian.net`.
     /// None: they aren't linked.
     pub host: Option<String>,
+    /// Status provider: `"auto"` (default: acli if available, else REST),
+    /// `"acli"`, or `"rest"`.
+    pub provider: Option<String>,
+    /// Jira Cloud account email for Basic auth. Omit for Server/DC PAT Bearer auth.
+    pub email: Option<String>,
+    /// Background polling cadence: `"off"`, `"low"`, `"medium"` (default), `"high"`.
+    pub polling: Option<String>,
 }
 
 pub use abromux_core::pending::TurnComplete;
@@ -351,6 +358,9 @@ pub struct AppSettings {
     /// Where ⇧⌘I makes workspace folders (`~` allowed); None for the
     /// channel's own, `~/.abromux/ws`.
     pub workspace_folders_directory: Option<String>,
+    /// Where ⇧⌘N makes single-repo worktrees (`~` allowed); None for the
+    /// channel's own, `~/.abromux/worktrees`.
+    pub worktrees_directory: Option<String>,
     /// ⌘W on a workspace's last tab opens a fresh terminal in its place
     /// instead of closing the workspace.
     pub keep_workspace_open_when_closing_last_surface: bool,
@@ -414,6 +424,7 @@ impl Default for AppSettings {
             new_workspace_placement: Placement::End,
             automatically_check_for_updates: true,
             workspace_folders_directory: None,
+            worktrees_directory: None,
             keep_workspace_open_when_closing_last_surface: false,
             reorder_on_notification: true,
             animation: AnimationStyle::Snappy,
