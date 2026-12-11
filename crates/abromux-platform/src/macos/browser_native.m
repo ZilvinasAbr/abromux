@@ -8,6 +8,7 @@
 // - a bitmap of the page as shown, to stand in for it under popovers
 // - downloads: the WKDownload behind each one (for its progress), and
 //   `Content-Disposition: attachment` responses saved instead of shown
+// - JavaScript alert, confirm and prompt, as sheets over the window
 
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
@@ -618,4 +619,88 @@ void abx_open_url_hook_install(ABXOpenURLFn hook) {
       };
       method_setImplementation(m, imp_implementationWithBlock(block));
     });
+}
+
+// MARK: JavaScript dialogs
+
+/// "example.com says", as browsers title a page's alert, confirm and prompt.
+static NSString *DialogTitle(WKFrameInfo *frame) {
+    NSString *host = frame.securityOrigin.host;
+    return host.length ? [NSString stringWithFormat:@"%@ says", host] : @"This page says";
+}
+
+/// Show `alert` as a sheet over the page's window, then call `done` with
+/// the button pressed (NSAlertFirstButtonReturn…). With no window to put it
+/// on (a page not in one), `done` gets NSModalResponseCancel at once.
+static void ShowDialog(WKWebView *webView, NSAlert *alert, void (^done)(NSModalResponse)) {
+    NSWindow *window = webView.window;
+    if (!window) {
+        done(NSModalResponseCancel);
+        return;
+    }
+    [alert beginSheetModalForWindow:window completionHandler:done];
+}
+
+static NSAlert *DialogAlert(NSString *message, WKFrameInfo *frame) {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = DialogTitle(frame);
+    alert.informativeText = message ?: @"";
+    return alert;
+}
+
+/// wry's WKUIDelegate answers only file pickers and camera/microphone
+/// requests, so WebKit dismissed every `alert()` unseen and answered
+/// `confirm()` with false and `prompt()` with null. Give its class (once)
+/// the three panels, as sheets over the page's window. WebKit notes which
+/// methods a delegate has when it is set, and wry set it before this ran, so
+/// `webview` is given its delegate again to see them.
+void abx_dialogs_install(void *webview) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      Class cls = NSClassFromString(@"WryWebViewUIDelegate");
+      if (!cls) return;
+      id alertBlock = ^(id me, WKWebView *webView, NSString *message, WKFrameInfo *frame,
+                        void (^handler)(void)) {
+        (void)me;
+        NSAlert *alert = DialogAlert(message, frame);
+        [alert addButtonWithTitle:@"OK"];
+        ShowDialog(webView, alert, ^(NSModalResponse r) {
+          (void)r;
+          handler();
+        });
+      };
+      class_addMethod(cls, @selector(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:),
+                      imp_implementationWithBlock(alertBlock), "v@:@@@@?");
+      id confirmBlock = ^(id me, WKWebView *webView, NSString *message, WKFrameInfo *frame,
+                          void (^handler)(BOOL)) {
+        (void)me;
+        NSAlert *alert = DialogAlert(message, frame);
+        [alert addButtonWithTitle:@"OK"];
+        [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+        ShowDialog(webView, alert, ^(NSModalResponse r) { handler(r == NSAlertFirstButtonReturn); });
+      };
+      class_addMethod(cls, @selector(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:),
+                      imp_implementationWithBlock(confirmBlock), "v@:@@@@?");
+      id promptBlock = ^(id me, WKWebView *webView, NSString *prompt, NSString *defaultText,
+                         WKFrameInfo *frame, void (^handler)(NSString *)) {
+        (void)me;
+        NSAlert *alert = DialogAlert(prompt, frame);
+        [alert addButtonWithTitle:@"OK"];
+        [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+        NSTextField *field = [NSTextField textFieldWithString:defaultText ?: @""];
+        field.frame = NSMakeRect(0, 0, 300, 24);
+        alert.accessoryView = field;
+        alert.window.initialFirstResponder = field;
+        ShowDialog(webView, alert, ^(NSModalResponse r) {
+          handler(r == NSAlertFirstButtonReturn ? field.stringValue : nil);
+        });
+      };
+      class_addMethod(cls,
+                      @selector(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:),
+                      imp_implementationWithBlock(promptBlock), "v@:@@@@@?");
+    });
+    WKWebView *wk = (__bridge WKWebView *)webview;
+    id<WKUIDelegate> delegate = wk.UIDelegate;
+    wk.UIDelegate = nil;
+    wk.UIDelegate = delegate;
 }
