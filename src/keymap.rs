@@ -462,6 +462,35 @@ struct Bind {
     context: Option<String>,
 }
 
+/// The predicate for an app-wide `bind` whose keys a key context gives
+/// another action (⌘R: Rename Tab, but Reload Page in a browser): every
+/// context but those. gpui ranks an app-wide binding as deep as the focused
+/// element, so it would beat the context's own key wherever focus sits
+/// inside it (the address bar is `Browser > Omnibar > Input`). Contexts
+/// where the same action is bound too (Go to What Needs Attention's ⌘0)
+/// keep it.
+fn app_wide_except(bind: &Bind, binds: &[Bind]) -> Option<String> {
+    let mut not = vec![];
+    for b in binds {
+        let Some(ctx) = &b.context else { continue };
+        let same_action = |o: &Bind| {
+            o.context.as_ref() == Some(ctx)
+                && o.keys == bind.keys
+                && o.action.partial_eq(bind.action.as_ref())
+        };
+        if b.keys == bind.keys
+            && !b.action.partial_eq(bind.action.as_ref())
+            && !binds.iter().any(same_action)
+        {
+            let n = format!("!({ctx})");
+            if !not.contains(&n) {
+                not.push(n);
+            }
+        }
+    }
+    (!not.is_empty()).then(|| not.join(" && "))
+}
+
 /// The shortcuts' bindings, user ones last so they win over any default
 /// that's left. A key the config file gives an action is taken away from
 /// whichever default had it: in the same context, or in every context when
@@ -522,14 +551,18 @@ fn bindings_for(settings: &Settings) -> Vec<KeyBinding> {
             .iter()
             .any(|u| u.keys == d.keys && (u.context.is_none() || u.context == d.context))
     });
-    defaults
+    let binds: Vec<Bind> = defaults.into_iter().chain(user).collect();
+    let predicates: Vec<Option<String>> = binds
+        .iter()
+        .map(|b| b.context.clone().or_else(|| app_wide_except(b, &binds)))
+        .collect();
+    binds
         .into_iter()
-        .chain(user)
-        .map(|b| {
+        .zip(predicates)
+        .map(|(b, context)| {
             let keys: Vec<String> = b.keys.iter().map(Keystroke::unparse).collect();
-            let predicate = b
-                .context
-                .map(|c| Rc::new(KeyBindingContextPredicate::parse(&c).expect("checked")));
+            let predicate =
+                context.map(|c| Rc::new(KeyBindingContextPredicate::parse(&c).expect("checked")));
             KeyBinding::load(
                 &keys.join(" "),
                 b.action,
@@ -755,6 +788,42 @@ pub(crate) mod tests {
         assert!(named("abromux::NewTerminal").is_empty());
         assert_eq!(named("abromux::RunCommand"), [new_tab]);
         assert_eq!(named("pane::Find").len(), 3, "one per context");
+    }
+
+    /// A context's own key wins over an app-wide one anywhere inside it:
+    /// ⌘R reloads a browser page even from its address bar, and renames
+    /// the tab elsewhere. ⌘0 still goes to What Needs Attention first.
+    #[test]
+    fn context_keys_win_inside_their_context() {
+        crate::settings::tests::know_shortcuts();
+        let keymap = gpui::Keymap::new(bindings_for(&Settings::default()));
+        let first = |key: &str, path: &str| -> Vec<&'static str> {
+            let stack: Vec<gpui::KeyContext> = path
+                .split(' ')
+                .map(|c| gpui::KeyContext::parse(c).unwrap())
+                .collect();
+            let ks = [Keystroke::parse(&os_keys(key)).unwrap()];
+            let (found, _) = keymap.bindings_for_input(&ks, &stack);
+            found.iter().map(|b| b.action().name()).collect()
+        };
+        let reload = default_key("reloadPage").unwrap().unparse();
+        let reload = reload.as_str();
+        assert_eq!(
+            first(reload, "AbroMux Browser Omnibar Input")[0],
+            "pane::Reload"
+        );
+        assert_eq!(first(reload, "AbroMux Browser")[0], "pane::Reload");
+        assert_eq!(first(reload, "AbroMux Terminal")[0], "abromux::RenameTab");
+        if abromux_platform::MACOS {
+            assert_eq!(
+                first("cmd-0", "AbroMux Browser Omnibar Input")[0],
+                "abromux::OpenAttention"
+            );
+            assert_eq!(
+                first("cmd-0", "AbroMux Terminal")[0],
+                "abromux::OpenAttention"
+            );
+        }
     }
 
     #[test]
