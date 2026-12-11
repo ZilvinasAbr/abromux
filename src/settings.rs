@@ -995,8 +995,12 @@ pub enum OpenLinksIn {
     /// shows that kind of tab).
     NewPane,
     /// A new tab in the terminal's own pane.
-    #[default]
     SamePane,
+    /// A new tab in the pane to the right of the terminal, whatever it
+    /// shows; in the terminal's own pane when nothing is to its right. For
+    /// a layout of agents on the left and everything else on the right.
+    #[default]
+    RightPane,
 }
 
 impl OpenLinksIn {
@@ -1005,6 +1009,7 @@ impl OpenLinksIn {
         match self {
             OpenLinksIn::NewPane => "newPane",
             OpenLinksIn::SamePane => "samePane",
+            OpenLinksIn::RightPane => "rightPane",
         }
     }
 }
@@ -1022,7 +1027,7 @@ impl Default for Panes {
             resize_step: 20.,
             divider_color: None,
             focus_border_color: None,
-            open_links_in: OpenLinksIn::SamePane,
+            open_links_in: OpenLinksIn::RightPane,
             layout: Layout::TabsInPanes,
         }
     }
@@ -1763,7 +1768,9 @@ pub(crate) mod tests {
         assert_eq!(s.panes.focus_border_color, Some(rgba(0x00ff0080)));
         assert_eq!(Panes::default().focus_border_color, None);
         assert_eq!(s.panes.open_links_in, OpenLinksIn::NewPane);
-        assert_eq!(Panes::default().open_links_in, OpenLinksIn::SamePane);
+        assert_eq!(Panes::default().open_links_in, OpenLinksIn::RightPane);
+        let s = parse(r#"{ "panes": { "openLinksIn": "rightPane" } }"#).unwrap();
+        assert_eq!(s.panes.open_links_in, OpenLinksIn::RightPane);
         assert_eq!(Panes::default().layout, Layout::TabsInPanes);
     }
 
