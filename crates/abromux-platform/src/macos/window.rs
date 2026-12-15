@@ -359,3 +359,73 @@ pub fn watch_screens() -> futures::channel::mpsc::UnboundedReceiver<()> {
     });
     rx
 }
+
+/// A trackpad pinch: fingers apart (`Out`, "zoom in") or together (`In`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pinch {
+    Out,
+    In,
+}
+
+/// How far a pinch goes (summed magnification) before it counts.
+const PINCH_THRESHOLD: f64 = 0.12;
+
+/// Yields once per trackpad pinch in `window` that goes far enough, in
+/// whichever direction it went first.
+pub fn watch_pinches(
+    window: &impl HasWindowHandle,
+) -> futures::channel::mpsc::UnboundedReceiver<Pinch> {
+    use std::cell::Cell;
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let Ok(win) = ns_window(window) else {
+        std::mem::forget(tx);
+        return rx;
+    };
+    // The gesture so far: its summed magnification, and whether it fired.
+    let sum = Cell::new(0.0f64);
+    let fired = Cell::new(false);
+    let handler = block::ConcreteBlock::new(move |event: *mut Object| -> *mut Object {
+        unsafe {
+            let ev_win: *mut Object = msg_send![event, window];
+            if ev_win != win {
+                return event;
+            }
+            // NSEventPhase: began 1, changed 4, ended 8, cancelled 16.
+            let phase: usize = msg_send![event, phase];
+            if phase & 1 != 0 {
+                sum.set(0.);
+                fired.set(false);
+            }
+            let m: f64 = msg_send![event, magnification];
+            sum.set(sum.get() + m);
+            if !fired.get() && sum.get().abs() >= PINCH_THRESHOLD {
+                fired.set(true);
+                let pinch = if sum.get() > 0. {
+                    Pinch::Out
+                } else {
+                    Pinch::In
+                };
+                let _ = tx.unbounded_send(pinch);
+            }
+        }
+        event
+    })
+    .copy();
+    // NSEventMaskMagnify (NSEventTypeMagnify = 30). AppKit keeps the monitor.
+    let _: *mut Object = unsafe {
+        msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: 1u64 << 30 handler: &*handler]
+    };
+    rx
+}
+
+/// The trackpad's haptic "tick", as when something snaps into place.
+pub fn haptic_tick() {
+    unsafe {
+        let performer: *mut Object = msg_send![class!(NSHapticFeedbackManager), defaultPerformer];
+        if performer.is_null() {
+            return;
+        }
+        // NSHapticFeedbackPatternAlignment 1, NSHapticFeedbackPerformanceTimeNow 1.
+        let _: () = msg_send![performer, performFeedbackPattern: 1isize performanceTime: 1usize];
+    }
+}

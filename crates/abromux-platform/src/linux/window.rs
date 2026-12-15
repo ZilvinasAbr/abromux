@@ -115,6 +115,25 @@ pub fn watch_screens() -> futures::channel::mpsc::UnboundedReceiver<()> {
     rx
 }
 
+/// A trackpad pinch: fingers apart (`Out`) or together (`In`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pinch {
+    Out,
+    In,
+}
+
+/// Trackpad pinches; none on Linux yet, so this stays pending.
+pub fn watch_pinches(
+    _window: &impl HasWindowHandle,
+) -> futures::channel::mpsc::UnboundedReceiver<Pinch> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    std::mem::forget(tx);
+    rx
+}
+
+/// No haptic trackpads on Linux.
+pub fn haptic_tick() {}
+
 /// Hyprland's Lua dispatch that focuses the window `selector` matches. The
 /// selector goes in a long string so its regex needs no escaping; a `]]` in
 /// it, which no app id has, would end the string early.

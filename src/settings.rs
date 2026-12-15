@@ -974,6 +974,10 @@ pub struct Panes {
     pub open_links_in: OpenLinksIn,
     /// How a workspace's tabs and splits nest.
     pub layout: Layout,
+    /// The tabs' text size in points; the tab bar, its icons and padding
+    /// scale with it ([`Panes::tab_scale`]).
+    #[serde(deserialize_with = "tab_font_size")]
+    pub tab_font_size: f32,
 }
 
 /// `panes.layout`.
@@ -1030,6 +1034,27 @@ impl Panes {
     pub fn divider(&self) -> Rgba {
         self.divider_color.unwrap_or_else(|| rgb(pal().border))
     }
+
+    /// How much bigger than the default the tab bars are drawn.
+    pub fn tab_scale(&self) -> f32 {
+        self.tab_font_size / DEFAULT_TAB_FONT_SIZE
+    }
+}
+
+pub const DEFAULT_TAB_FONT_SIZE: f32 = 12.;
+pub const TAB_FONT_SIZES: std::ops::RangeInclusive<f32> = 9.0..=24.0;
+
+fn tab_font_size<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = f32::deserialize(d)?;
+    if TAB_FONT_SIZES.contains(&v) {
+        Ok(v)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "tabFontSize must be from {} to {} points, got {v}",
+            TAB_FONT_SIZES.start(),
+            TAB_FONT_SIZES.end()
+        )))
+    }
 }
 
 impl Default for Panes {
@@ -1040,6 +1065,7 @@ impl Default for Panes {
             focus_border_color: None,
             open_links_in: OpenLinksIn::RightPane,
             layout: Layout::TabsInPanes,
+            tab_font_size: DEFAULT_TAB_FONT_SIZE,
         }
     }
 }
@@ -1795,6 +1821,14 @@ pub(crate) mod tests {
         );
         let e = err(r#"{"panes": {"dividerColor": "red"}}"#);
         assert!(e.contains("\"red\" isn't a color"), "{e}");
+        assert_eq!(
+            parse(r#"{"panes": {"tabFontSize": 15}}"#)
+                .unwrap()
+                .panes
+                .tab_scale(),
+            1.25
+        );
+        assert!(err(r#"{"panes": {"tabFontSize": 100}}"#).contains("tabFontSize"));
         let e = err(r#"{"panes": {"resizeStep": 0}}"#);
         assert!(e.contains("positive"), "{e}");
         assert!(err("{ \"panes\": ").contains("EOF"));

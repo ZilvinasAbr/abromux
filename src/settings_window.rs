@@ -2649,6 +2649,19 @@ fn panes_page() -> Page {
                     (5., 200., 5.),
                     |v| format!("{v} px"),
                 ),
+                stepper(
+                    "Tab size",
+                    "The tabs' text size. The tab bars, their icons and spacing grow or \
+                     shrink with it.",
+                    &["panes", "tabFontSize"],
+                    |s| s.panes.tab_font_size,
+                    (
+                        *crate::settings::TAB_FONT_SIZES.start(),
+                        *crate::settings::TAB_FONT_SIZES.end(),
+                        1.,
+                    ),
+                    |v| format!("{v} pt"),
+                ),
                 color(
                     "Divider",
                     "The line between split panes.",

@@ -213,7 +213,7 @@ Run `abromux --help` for every command.
 | ⌘⇧P | Command palette |
 | ⌘⇧U | Jump to the newest unread notification |
 | ⌘0 | Go to the top of "Needs attention" (with nothing there, reset font size / page zoom) |
-| ⌘⇧↩ | Zoom the focused pane |
+| ⌘⇧↩ | Zoom the focused pane (or pinch out on the trackpad) |
 | ⇧⌘M | Go to a merge request |
 | ⌥⌘1…9 | Show a workspace's pinned tab |
 | ⌥⌘T | Pin or unpin the focused tab |
