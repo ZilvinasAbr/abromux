@@ -17,8 +17,10 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
+    WindowExt,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    notification::Notification,
 };
 use std::{
     collections::HashMap,
@@ -1362,7 +1364,8 @@ impl AbroMux {
                         .pb_2()
                         .children(rows)
                         // The space below the last row: a group or workspace
-                        // dropped here goes to the end of the list.
+                        // dropped here goes to the end of the list, and a tab
+                        // dropped here becomes a new workspace.
                         .child(
                             div()
                                 .id("sidebar-end")
@@ -1370,6 +1373,55 @@ impl AbroMux {
                                 .min_h(px(24.))
                                 .mx(px(8.))
                                 .rounded(px(6.))
+                                .when(self.tab_over_new_ws && cx.has_active_drag(), |d| {
+                                    d.min_h(px(36.))
+                                        .flex()
+                                        .justify_center()
+                                        .pt(px(10.))
+                                        .border_1()
+                                        .border_dashed()
+                                        .border_color(rgb(pal().accent))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(pal().text))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .h(px(16.))
+                                                .child(
+                                                    icon("plus")
+                                                        .size(px(12.))
+                                                        .text_color(rgb(pal().accent)),
+                                                )
+                                                .child("New workspace"),
+                                        )
+                                })
+                                .on_drag_move(cx.listener(
+                                    |this, ev: &DragMoveEvent<crate::DraggedTab>, _, cx| {
+                                        let over = ev.bounds.contains(&ev.event.position);
+                                        if this.tab_over_new_ws != over {
+                                            this.tab_over_new_ws = over;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .drag_over::<crate::DraggedTab>(|d, _, _, _| {
+                                    d.bg(rgba(pal().drop_tint))
+                                })
+                                .on_drop(cx.listener(|this, d: &crate::DraggedTab, window, cx| {
+                                    this.tab_over_new_ws = false;
+                                    this.tab_drop = None;
+                                    if let Err(e) =
+                                        this.tab_to_new_workspace(d.sid, None, true, window, cx)
+                                    {
+                                        window.push_notification(
+                                            Notification::warning(e.to_string()),
+                                            cx,
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
                                 .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
                                 .on_drop(cx.listener(|this, d: &DraggedGroup, _, cx| {
                                     this.move_group(d.id, GroupMove::Bottom, cx);

@@ -392,6 +392,9 @@ struct AbroMux {
     /// Where a dragged workspace would land: beside workspace id, after it
     /// or before.
     ws_drop: Option<(usize, bool)>,
+    /// A tab is being dragged over the space below the sidebar's rows,
+    /// where dropping it makes a new workspace of it.
+    tab_over_new_ws: bool,
     /// Sidebar rows the mouse is over or has just left, fading their
     /// hover look in or out.
     hover_fades: sidebar::HoverFades,
@@ -511,6 +514,7 @@ impl AbroMux {
             next_group: 0,
             renaming_group: None,
             ws_drop: None,
+            tab_over_new_ws: false,
             hover_fades: Default::default(),
             renaming_tab: None,
             sidebar: true,
@@ -659,6 +663,25 @@ impl AbroMux {
             loop {
                 Timer::after(Duration::from_secs(1)).await;
                 if this.update(cx, |this, cx| this.sync_terminals(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Trackpad pinch: fingers apart zooms the focused pane, together
+        // unzooms it, with the trackpad's tick when it does.
+        let mut pinches = abromux_platform::window::watch_pinches(window);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(pinch) = pinches.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    let ws = &mut this.workspaces[this.active];
+                    let want = pinch == abromux_platform::window::Pinch::Out;
+                    if ws.zoomed().is_some() != want && ws.toggle_zoom() {
+                        abromux_platform::window::haptic_tick();
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
                     break;
                 }
             }
@@ -3066,7 +3089,12 @@ impl AbroMux {
             (Dir::Right, f32::from(m.right() - pos.x)),
             (
                 Dir::Up,
-                f32::from(pos.y - m.top()) - if has_bar { TABBAR_H } else { 0. },
+                f32::from(pos.y - m.top())
+                    - if has_bar {
+                        TABBAR_H * cx.global::<settings::Settings>().panes.tab_scale()
+                    } else {
+                        0.
+                    },
             ),
             (Dir::Down, f32::from(m.bottom() - pos.y)),
         ]
@@ -4193,6 +4221,9 @@ impl AbroMux {
         let focused = self.ws().focused_pane == pane_id;
         let tab_hints = focused && self.hints == Some(Hints::Control);
         let tab_count = pane.tabs.len();
+        let ts = cx.global::<settings::Settings>().panes.tab_scale();
+        let z = move |v: f32| px(v * ts);
+        let zoomed = self.ws().zoom == Some(pane_id);
         let tabs = pane.tabs.iter().enumerate().map(|(ti, s)| {
             let active = ti == pane.active;
             let hint = shortcut_digit(ti, tab_count).filter(|_| tab_hints);
@@ -4208,15 +4239,15 @@ impl AbroMux {
                 .id(("tab", sid))
                 .group(group.clone())
                 .h_full()
-                .max_w(px(220.))
-                .min_w(px(80.))
-                .px(px(10.))
+                .max_w(z(220.))
+                .min_w(z(80.))
+                .px(z(10.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(z(6.))
                 .border_r_1()
                 .border_color(rgb(pal().border))
-                .text_size(px(12.))
+                .text_size(z(12.))
                 .cursor_pointer()
                 .when(active, |d| {
                     d.bg(rgb(pal().pane_bg)).text_color(rgb(pal().text))
@@ -4233,7 +4264,7 @@ impl AbroMux {
                             .top_0()
                             .left_0()
                             .w_full()
-                            .h(px(2.))
+                            .h(z(2.))
                             .bg(rgb(pal().accent)),
                     )
                 })
@@ -4290,29 +4321,29 @@ impl AbroMux {
                 .when(unread, |d| {
                     d.text_color(rgb(pal().text)).child(
                         div()
-                            .size(px(6.))
+                            .size(z(6.))
                             .flex_none()
                             .rounded_full()
                             .bg(rgb(pal().accent_bright)),
                     )
                 })
                 .child(if s.claude_running(cx) {
-                    claude_spinner(px(12.)).into_any_element()
+                    claude_spinner(z(12.)).into_any_element()
                 } else {
                     icon(s.icon(cx))
-                        .size(px(12.))
+                        .size(z(12.))
                         .text_color(icon_color(s.icon(cx), active || unread))
                         .into_any_element()
                 })
                 .child(match renaming.clone() {
                     Some(input) => div()
                         .flex_1()
-                        .min_w(px(60.))
-                        .h(px(20.))
-                        .px(px(4.))
+                        .min_w(z(60.))
+                        .h(z(20.))
+                        .px(z(4.))
                         .flex()
                         .items_center()
-                        .rounded(px(4.))
+                        .rounded(z(4.))
                         .bg(rgba(pal().field_bg))
                         .border_1()
                         .border_color(rgb(pal().accent))
@@ -4328,7 +4359,7 @@ impl AbroMux {
                         .child(
                             Input::new(&input)
                                 .appearance(false)
-                                .text_size(px(12.))
+                                .text_size(z(12.))
                                 .h_full()
                                 .px_0()
                                 .py_0(),
@@ -4344,13 +4375,35 @@ impl AbroMux {
                 .when_some(hint, |d, n| {
                     d.child(hint_pill(keymap::default_label(&format!("tab{n}"))))
                 })
+                // Shown on the active tab, left of its ×, while this pane is
+                // zoomed (⌘⇧↩ or a pinch); a click unzooms.
+                .when(active && zoomed && renaming.is_none(), |d| {
+                    d.child(
+                        div()
+                            .id(("pane-zoom", pane_id))
+                            .flex_none()
+                            .rounded(z(3.))
+                            .p(z(2.))
+                            .hover(|d| d.bg(tint(0x18)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspaces[this.active].toggle_zoom();
+                                cx.notify();
+                            }))
+                            .child(
+                                icon("maximize-2")
+                                    .size(z(11.))
+                                    .text_color(rgb(pal().accent)),
+                            ),
+                    )
+                })
                 .when(hint.is_none() && renaming.is_none(), |d| {
                     d.child(
                         div()
                             .id(("tab-close", sid))
                             .flex_none()
-                            .rounded(px(3.))
-                            .p(px(2.))
+                            .rounded(z(3.))
+                            .p(z(2.))
                             .when(!active, |d| {
                                 d.invisible().group_hover(group.clone(), |d| d.visible())
                             })
@@ -4359,27 +4412,18 @@ impl AbroMux {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_close_surface(sid, window, cx)
                             }))
-                            .child(icon("x").size(px(10.)).text_color(rgb(pal().muted))),
+                            .child(icon("x").size(z(10.)).text_color(rgb(pal().muted))),
                     )
                 })
         });
 
-        let claude_mode: Option<bool> = if abromux_platform::MACOS {
-            match pane.active_surface() {
-                Some(Surface::Browser(b)) if b.read(cx).chat.is_some() => Some(true),
-                Some(Surface::Terminal(t)) if t.read(cx).has_claude() => Some(false),
-                _ => None,
-            }
-        } else {
-            None
-        };
         let focus_pane = move |this: &mut Self, cx: &mut Context<Self>| {
             this.workspaces[this.active].focused_pane = pane_id;
             cx.notify();
         };
         let tab_bar = div()
             .id(("tabbar", pane_id))
-            .h(px(TABBAR_H))
+            .h(z(TABBAR_H))
             .flex_none()
             .flex()
             .items_center()
@@ -4413,66 +4457,6 @@ impl AbroMux {
                             cx,
                         )
                     })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(6.))
-                    // Visible Chat | Term switcher (⌥⌘Y) whenever the active tab runs Claude Code.
-                    .when_some(claude_mode, |d, is_chat| {
-                        let seg = |label: &'static str, on: bool| {
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .text_size(px(10.5))
-                                .font_weight(if on {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .bg(if on { tint(0x22) } else { rgba(0) })
-                                .text_color(if on {
-                                    rgb(pal().text)
-                                } else {
-                                    rgb(pal().muted)
-                                })
-                                .child(label)
-                        };
-                        d.child(
-                            div()
-                                .id(("claude-mode-switch", pane_id))
-                                .flex()
-                                .items_center()
-                                .gap(px(1.))
-                                .p(px(2.))
-                                .rounded(px(6.))
-                                .bg(tint(0x0e))
-                                .border_1()
-                                .border_color(rgb(pal().border))
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(rgb(pal().accent)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.workspaces[this.active].focused_pane = pane_id;
-                                    this.toggle_claude_view(window, cx);
-                                }))
-                                .child(seg("Chat", is_chat))
-                                .child(seg("Term", !is_chat)),
-                        )
-                    })
-                    // Shown while this pane is zoomed (⌘⇧↩); a click unzooms.
-                    .when(self.ws().zoom == Some(pane_id), |d| {
-                        d.child(
-                            tinted_icon_button(("pane-zoom", pane_id), "maximize-2", pal().accent)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspaces[this.active].toggle_zoom();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
             );
 
         let content = match pane.active_surface() {
@@ -4617,6 +4601,8 @@ impl AbroMux {
     /// The selected workspace's window tabs, as Ghostty's tab bar: each
     /// shows its focused pane's tab, with a count when it has splits.
     fn render_win_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ts = cx.global::<settings::Settings>().panes.tab_scale();
+        let z = move |v: f32| px(v * ts);
         let ws = self.ws();
         let n = ws.tab_count();
         let hints = self.hints == Some(Hints::Control);
@@ -4651,15 +4637,15 @@ impl AbroMux {
                         .group(group.clone())
                         .h_full()
                         .flex_1()
-                        .max_w(px(260.))
-                        .min_w(px(90.))
-                        .px(px(10.))
+                        .max_w(z(260.))
+                        .min_w(z(90.))
+                        .px(z(10.))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(z(6.))
                         .border_r_1()
                         .border_color(rgb(pal().border))
-                        .text_size(px(12.))
+                        .text_size(z(12.))
                         .cursor_pointer()
                         .when(active, |d| {
                             d.bg(rgb(pal().pane_bg))
@@ -4671,7 +4657,7 @@ impl AbroMux {
                                         .top_0()
                                         .left_0()
                                         .w_full()
-                                        .h(px(2.))
+                                        .h(z(2.))
                                         .bg(rgb(pal().accent)),
                                 )
                         })
@@ -4738,29 +4724,29 @@ impl AbroMux {
                         .when(unread, |d| {
                             d.text_color(rgb(pal().text)).child(
                                 div()
-                                    .size(px(6.))
+                                    .size(z(6.))
                                     .flex_none()
                                     .rounded_full()
                                     .bg(rgb(pal().accent_bright)),
                             )
                         })
                         .child(if running {
-                            claude_spinner(px(12.)).into_any_element()
+                            claude_spinner(z(12.)).into_any_element()
                         } else {
                             icon(s.icon(cx))
-                                .size(px(12.))
+                                .size(z(12.))
                                 .text_color(icon_color(s.icon(cx), active || unread))
                                 .into_any_element()
                         })
                         .child(match renaming {
                             Some((_, input)) => div()
                                 .flex_1()
-                                .min_w(px(60.))
-                                .h(px(20.))
-                                .px(px(4.))
+                                .min_w(z(60.))
+                                .h(z(20.))
+                                .px(z(4.))
                                 .flex()
                                 .items_center()
-                                .rounded(px(4.))
+                                .rounded(z(4.))
                                 .bg(rgba(pal().field_bg))
                                 .border_1()
                                 .border_color(rgb(pal().accent))
@@ -4778,7 +4764,7 @@ impl AbroMux {
                                 .child(
                                     Input::new(input)
                                         .appearance(false)
-                                        .text_size(px(12.))
+                                        .text_size(z(12.))
                                         .h_full()
                                         .px_0()
                                         .py_0(),
@@ -4795,10 +4781,10 @@ impl AbroMux {
                             d.child(
                                 div()
                                     .flex_none()
-                                    .px(px(5.))
-                                    .rounded(px(3.))
+                                    .px(z(5.))
+                                    .rounded(z(3.))
                                     .bg(tint(0x14))
-                                    .text_size(px(10.))
+                                    .text_size(z(10.))
                                     .text_color(rgb(pal().muted))
                                     .child(format!("{panes}")),
                             )
@@ -4811,8 +4797,8 @@ impl AbroMux {
                                 div()
                                     .id(("wintab-close", i))
                                     .flex_none()
-                                    .rounded(px(3.))
-                                    .p(px(2.))
+                                    .rounded(z(3.))
+                                    .p(z(2.))
                                     .when(!active, |d| {
                                         d.invisible().group_hover(group.clone(), |d| d.visible())
                                     })
@@ -4823,7 +4809,7 @@ impl AbroMux {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.close_win_tab(i, window, cx)
                                     }))
-                                    .child(icon("x").size(px(10.)).text_color(rgb(pal().muted))),
+                                    .child(icon("x").size(z(10.)).text_color(rgb(pal().muted))),
                             )
                         })
                         .into_any_element(),
@@ -4832,7 +4818,7 @@ impl AbroMux {
             .collect();
         div()
             .id("wintabs")
-            .h(px(TABBAR_H))
+            .h(z(TABBAR_H))
             .flex_none()
             .flex()
             .items_center()
@@ -4854,7 +4840,7 @@ impl AbroMux {
                     .id("wintab-new")
                     .flex_none()
                     .h_full()
-                    .px(px(10.))
+                    .px(z(10.))
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -4870,11 +4856,11 @@ impl AbroMux {
                     .on_drop(cx.listener(|this, d: &DraggedTab, window, cx| {
                         this.tab_to_win_tab(d.sid, window, cx)
                     }))
-                    .child(icon("plus").size(px(12.)).text_color(rgb(pal().muted))),
+                    .child(icon("plus").size(z(12.)).text_color(rgb(pal().muted))),
             )
             .child(
                 div()
-                    .w(px(40.))
+                    .w(z(40.))
                     .h_full()
                     .flex_none()
                     .on_mouse_down(MouseButton::Left, |ev, window, _| {
@@ -5661,8 +5647,9 @@ struct DraggedTab {
 }
 
 impl Render for DraggedTab {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        render_drag_chip(self.icon, self.title.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ts = cx.global::<settings::Settings>().panes.tab_scale();
+        render_drag_chip(self.icon, self.title.clone(), ts)
     }
 }
 
@@ -5675,30 +5662,32 @@ struct DraggedWinTab {
 }
 
 impl Render for DraggedWinTab {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        render_drag_chip(self.icon, self.title.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ts = cx.global::<settings::Settings>().panes.tab_scale();
+        render_drag_chip(self.icon, self.title.clone(), ts)
     }
 }
 
-fn render_drag_chip(icon_name: &'static str, title: SharedString) -> Div {
+fn render_drag_chip(icon_name: &'static str, title: SharedString, ts: f32) -> Div {
+    let z = move |v: f32| px(v * ts);
     div()
-        .h(px(TABBAR_H))
-        .max_w(px(220.))
-        .px(px(10.))
+        .h(z(TABBAR_H))
+        .max_w(z(220.))
+        .px(z(10.))
         .flex()
         .items_center()
-        .gap(px(6.))
-        .rounded(px(5.))
+        .gap(z(6.))
+        .rounded(z(5.))
         .border_1()
         .border_color(rgb(pal().accent))
         .bg(rgb(pal().pane_bg))
         .opacity(0.9)
-        .text_size(px(12.))
+        .text_size(z(12.))
         .text_color(rgb(pal().text))
         .font_family(abromux_platform::fonts::ui())
         .child(
             icon(icon_name)
-                .size(px(12.))
+                .size(z(12.))
                 .text_color(icon_color(icon_name, true)),
         )
         .child(div().min_w_0().truncate().child(title))
