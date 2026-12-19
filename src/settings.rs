@@ -189,13 +189,20 @@ impl Default for RemoteSettings {
     }
 }
 
-/// Jira, for ticket keys in GitLab reviews.
+/// Jira, for ticket keys in GitLab reviews and worktree sidebar statuses.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct JiraSettings {
     /// The Jira ticket keys (`PAY-1423`) link to, e.g. `acme.atlassian.net`.
     /// None: they aren't linked.
     pub host: Option<String>,
+    /// Status provider: `"auto"` (default: acli if available, else REST),
+    /// `"acli"`, or `"rest"`.
+    pub provider: Option<String>,
+    /// Jira Cloud account email for Basic auth. Omit for Server/DC PAT Bearer auth.
+    pub email: Option<String>,
+    /// Background polling cadence: `"off"`, `"low"`, `"medium"` (default), `"high"`.
+    pub polling: Option<String>,
 }
 
 pub use abromux_core::pending::TurnComplete;
@@ -355,6 +362,9 @@ pub struct AppSettings {
     /// Where ⇧⌘I makes workspace folders (`~` allowed); None for the
     /// channel's own, `~/.abromux/ws`.
     pub workspace_folders_directory: Option<String>,
+    /// Where ⇧⌘N makes single-repo worktrees (`~` allowed); None for the
+    /// channel's own, `~/.abromux/worktrees`.
+    pub worktrees_directory: Option<String>,
     /// ⌘W on a workspace's last tab opens a fresh terminal in its place
     /// instead of closing the workspace.
     pub keep_workspace_open_when_closing_last_surface: bool,
@@ -418,6 +428,7 @@ impl Default for AppSettings {
             new_workspace_placement: Placement::End,
             automatically_check_for_updates: true,
             workspace_folders_directory: None,
+            worktrees_directory: None,
             keep_workspace_open_when_closing_last_surface: false,
             reorder_on_notification: true,
             animation: AnimationStyle::Snappy,
@@ -967,6 +978,10 @@ pub struct Panes {
     pub open_links_in: OpenLinksIn,
     /// How a workspace's tabs and splits nest.
     pub layout: Layout,
+    /// The tabs' text size in points; the tab bar, its icons and padding
+    /// scale with it ([`Panes::tab_scale`]).
+    #[serde(deserialize_with = "tab_font_size")]
+    pub tab_font_size: f32,
 }
 
 /// `panes.layout`.
@@ -999,8 +1014,12 @@ pub enum OpenLinksIn {
     /// shows that kind of tab).
     NewPane,
     /// A new tab in the terminal's own pane.
-    #[default]
     SamePane,
+    /// A new tab in the pane to the right of the terminal, whatever it
+    /// shows; in the terminal's own pane when nothing is to its right. For
+    /// a layout of agents on the left and everything else on the right.
+    #[default]
+    RightPane,
 }
 
 impl OpenLinksIn {
@@ -1009,6 +1028,7 @@ impl OpenLinksIn {
         match self {
             OpenLinksIn::NewPane => "newPane",
             OpenLinksIn::SamePane => "samePane",
+            OpenLinksIn::RightPane => "rightPane",
         }
     }
 }
@@ -1018,6 +1038,27 @@ impl Panes {
     pub fn divider(&self) -> Rgba {
         self.divider_color.unwrap_or_else(|| rgb(pal().border))
     }
+
+    /// How much bigger than the default the tab bars are drawn.
+    pub fn tab_scale(&self) -> f32 {
+        self.tab_font_size / DEFAULT_TAB_FONT_SIZE
+    }
+}
+
+pub const DEFAULT_TAB_FONT_SIZE: f32 = 12.;
+pub const TAB_FONT_SIZES: std::ops::RangeInclusive<f32> = 9.0..=24.0;
+
+fn tab_font_size<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = f32::deserialize(d)?;
+    if TAB_FONT_SIZES.contains(&v) {
+        Ok(v)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "tabFontSize must be from {} to {} points, got {v}",
+            TAB_FONT_SIZES.start(),
+            TAB_FONT_SIZES.end()
+        )))
+    }
 }
 
 impl Default for Panes {
@@ -1026,8 +1067,9 @@ impl Default for Panes {
             resize_step: 20.,
             divider_color: None,
             focus_border_color: None,
-            open_links_in: OpenLinksIn::SamePane,
+            open_links_in: OpenLinksIn::RightPane,
             layout: Layout::TabsInPanes,
+            tab_font_size: DEFAULT_TAB_FONT_SIZE,
         }
     }
 }
@@ -1767,7 +1809,9 @@ pub(crate) mod tests {
         assert_eq!(s.panes.focus_border_color, Some(rgba(0x00ff0080)));
         assert_eq!(Panes::default().focus_border_color, None);
         assert_eq!(s.panes.open_links_in, OpenLinksIn::NewPane);
-        assert_eq!(Panes::default().open_links_in, OpenLinksIn::SamePane);
+        assert_eq!(Panes::default().open_links_in, OpenLinksIn::RightPane);
+        let s = parse(r#"{ "panes": { "openLinksIn": "rightPane" } }"#).unwrap();
+        assert_eq!(s.panes.open_links_in, OpenLinksIn::RightPane);
         assert_eq!(Panes::default().layout, Layout::TabsInPanes);
     }
 
@@ -1781,6 +1825,14 @@ pub(crate) mod tests {
         );
         let e = err(r#"{"panes": {"dividerColor": "red"}}"#);
         assert!(e.contains("\"red\" isn't a color"), "{e}");
+        assert_eq!(
+            parse(r#"{"panes": {"tabFontSize": 15}}"#)
+                .unwrap()
+                .panes
+                .tab_scale(),
+            1.25
+        );
+        assert!(err(r#"{"panes": {"tabFontSize": 100}}"#).contains("tabFontSize"));
         let e = err(r#"{"panes": {"resizeStep": 0}}"#);
         assert!(e.contains("positive"), "{e}");
         assert!(err("{ \"panes\": ").contains("EOF"));

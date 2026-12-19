@@ -7,8 +7,8 @@ use crate::{
     About, CloseTab, CloseWorkspace, CommandPalette, EditDescription, FlashPane, FocusAddressBar,
     FocusDown, FocusLeft, FocusRight, FocusUp, GroupByFolder, JumpToUnread, LastPane,
     MarkOldestUnreadAndJumpNext, MoveWorkspaceDown, MoveWorkspaceUp, NavigateBack, NavigateForward,
-    NewBrowser, NewClaudeChat, NewFolderWorkspace, NewGroup, NewTerminal, NewWorkspace, NextTab,
-    NextWorkspace, OpenConfig, OpenInitLua, OpenSettings, PrevTab, PrevWorkspace, Quit,
+    NewBrowser, NewClaudeChat, NewFolderWorkspace, NewGroup, NewTerminal, NewWorkspace,
+    NewWorktreeWorkspace, NextTab, NextWorkspace, OpenConfig, OpenInitLua, OpenSettings, PrevTab, PrevWorkspace, Quit,
     ReloadConfig, RenameTab, RenameWorkspace, ReopenSession, SplitDown, SplitRight, StartTask,
     ToggleActivity, ToggleClaudeView, ToggleGroup, TogglePaneLayout, ToggleSidebar, ToggleUnread,
     ToggleWorkspaceUnread, ToggleZoom, Ungroup, WorkspaceSwitcher, browser, channel, terminal,
@@ -126,6 +126,7 @@ pub fn set_menus(cx: &mut App) {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New Workspace", NewWorkspace),
+                MenuItem::action("New Project Worktree…", NewWorktreeWorkspace),
                 MenuItem::action("New Workspace Folder…", NewFolderWorkspace),
                 MenuItem::action("Start Task…", StartTask),
                 MenuItem::action("New Terminal Tab", NewTerminal),

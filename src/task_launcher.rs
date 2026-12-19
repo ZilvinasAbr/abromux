@@ -172,7 +172,7 @@ pub fn parse_task_input(raw: &str, jira_base: Option<&str>) -> ParsedTask {
 /// The Jira key `tok` names: a bare key (`PAY-1423`), or a Jira link's
 /// (`…/browse/PAY-1423`, `…?selectedIssue=PAY-1423`) when `jira_base` is the
 /// configured host or the link looks like Jira's.
-fn jira_key_in(tok: &str, jira_base: Option<&str>) -> Option<String> {
+pub(crate) fn jira_key_in(tok: &str, jira_base: Option<&str>) -> Option<String> {
     if links::is_jira_key(tok) {
         return Some(tok.to_string());
     }

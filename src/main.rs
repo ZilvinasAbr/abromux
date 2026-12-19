@@ -25,6 +25,7 @@ mod frame_skip;
 mod gitlab;
 mod icon;
 mod ipc;
+mod jira;
 mod keymap;
 mod keys;
 mod link;
@@ -64,6 +65,7 @@ mod update;
 mod update_view;
 mod vscode;
 mod workspace;
+mod worktree;
 
 use abromux_browser::{
     auto as browser_auto, downloads, find as browser_find, history as browser_history,
@@ -88,7 +90,7 @@ use std::{
 };
 use terminal::{TerminalEvent, TerminalView};
 use theme::*;
-use workspace::{Dir, Node, Pane, Surface, TabDrop, Workspace, git_branch};
+use workspace::{Dir, Head, Node, Pane, Surface, TabDrop, Workspace};
 
 actions!(
     abromux,
@@ -99,9 +101,12 @@ actions!(
         OpenInitLua,
         Quit,
         NewWorkspace,
+        NewWorktreeWorkspace,
         NewFolderWorkspace,
         CleanUpWorkspaceFolder,
         StartTask,
+        LinkJiraTicket,
+        LinkMergeRequest,
         CloseWorkspace,
         RenameWorkspace,
         NextWorkspace,
@@ -388,6 +393,9 @@ struct AbroMux {
     /// Where a dragged workspace would land: beside workspace id, after it
     /// or before.
     ws_drop: Option<(usize, bool)>,
+    /// A tab is being dragged over the space below the sidebar's rows,
+    /// where dropping it makes a new workspace of it.
+    tab_over_new_ws: bool,
     /// Sidebar rows the mouse is over or has just left, fading their
     /// hover look in or out.
     hover_fades: sidebar::HoverFades,
@@ -408,7 +416,7 @@ struct AbroMux {
     tab_drop: Option<(usize, TabDrop, Bounds<Pixels>)>,
     /// The pane area, for drops on its outer edges.
     main_bounds: Rc<Cell<Bounds<Pixels>>>,
-    branches: RefCell<HashMap<String, (Instant, Option<String>)>>,
+    branches: RefCell<HashMap<String, (Instant, Option<Head>)>>,
     /// When each workspace status pill last changed state, for elapsed badges.
     status_since: HashMap<(usize, String), Instant>,
     hints: Option<Hints>,
@@ -507,6 +515,7 @@ impl AbroMux {
             next_group: 0,
             renaming_group: None,
             ws_drop: None,
+            tab_over_new_ws: false,
             hover_fades: Default::default(),
             renaming_tab: None,
             sidebar: true,
@@ -573,7 +582,13 @@ impl AbroMux {
         })
         .detach();
         // The sidebar's merge request titles follow the cache.
-        cx.observe(&gitlab::store(cx), |_, _, cx| cx.notify())
+        cx.observe(&gitlab::store(cx), |this, _, cx| {
+            this.sync_jira_watched(cx);
+            cx.notify();
+        })
+        .detach();
+        jira::init(cx);
+        cx.observe(&jira::store(cx), |_, _, cx| cx.notify())
             .detach();
         let mut banner_clicks = abromux_platform::notify::init();
         cx.spawn_in(window, async move |this, cx| {
@@ -654,6 +669,25 @@ impl AbroMux {
             }
         })
         .detach();
+        // Trackpad pinch: fingers apart zooms the focused pane, together
+        // unzooms it, with the trackpad's tick when it does.
+        let mut pinches = abromux_platform::window::watch_pinches(window);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(pinch) = pinches.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    let ws = &mut this.workspaces[this.active];
+                    let want = pinch == abromux_platform::window::Pinch::Out;
+                    if ws.zoomed().is_some() != want && ws.toggle_zoom() {
+                        abromux_platform::window::haptic_tick();
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut clicks = browser::watch_clicks();
         cx.spawn_in(window, async move |this, cx| {
             while clicks.next().await.is_some() {
@@ -687,6 +721,7 @@ impl AbroMux {
                 let signed_in = this.update_in(cx, |this, window, cx| {
                     this.sync_mr_views(window, cx);
                     this.sync_mr_workspaces(cx);
+                    this.sync_jira_watched(cx);
                     gitlab::store(cx).read(cx).signed_in == Some(true)
                 });
                 let Ok(signed_in) = signed_in else {
@@ -914,6 +949,12 @@ impl AbroMux {
             ws.group.hash(&mut h);
             ws.host.hash(&mut h);
             ws.home.hash(&mut h);
+            ws.worktree.as_ref().map(|w| &w.path).hash(&mut h);
+            if let Some(wt) = &ws.worktree {
+                self.git_head(&wt.path).hash(&mut h);
+            }
+            ws.jira_key.hash(&mut h);
+            ws.mr_key.hash(&mut h);
             ws.active_tab.hash(&mut h);
             hash_node(&ws.root, &mut h, cx);
             for t in ws.win_tabs.iter().flatten() {
@@ -1434,6 +1475,7 @@ impl AbroMux {
         let ws = &self.workspaces[wi];
         let places = gitlab::places(
             ws.home.as_deref(),
+            ws.worktree.as_ref().map(|w| std::path::Path::new(&w.path)),
             &ws.surfaces()
                 .filter(|s| !s.is_remote(cx))
                 .filter_map(|s| s.cwd(cx))
@@ -1795,9 +1837,49 @@ impl AbroMux {
         self.close_surface(id, window, cx);
     }
 
+    fn add_link_surface(
+        &mut self,
+        wi: usize,
+        pane: usize,
+        surface: Surface,
+        plugin_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cx.global::<settings::Settings>().panes.open_links_in {
+            settings::OpenLinksIn::SamePane => {
+                self.add_tab_to(wi, pane, surface, true, window, cx);
+            }
+            settings::OpenLinksIn::RightPane => {
+                let to = self.workspaces[wi].root.neighbor(pane, Dir::Right);
+                self.add_tab_to(wi, to.unwrap_or(pane), surface, true, window, cx);
+            }
+            settings::OpenLinksIn::NewPane => {
+                let ws = &self.workspaces[wi];
+                let right = ws.root.neighbor(pane, Dir::Right).filter(|&r| {
+                    ws.panes()
+                        .find(|p| p.id == r)
+                        .and_then(|p| p.active_surface())
+                        .is_some_and(|s| match plugin_id {
+                            Some(id) => s.is_plugin(id),
+                            None => s.is_browser(cx),
+                        })
+                });
+                match right {
+                    Some(r) => self.add_tab_to(wi, r, surface, true, window, cx),
+                    None => {
+                        self.split_pane(wi, pane, Axis::Horizontal, false, surface, true, window, cx);
+                    }
+                }
+            }
+        }
+    }
+
     /// ⌘-click on a terminal link: web URLs open in a browser tab in the
     /// terminal's pane (with `panes.openLinksIn: "newPane"`, to the right of
-    /// it, a new tab there if that pane already shows one), and
+    /// it, a new tab there if that pane already shows one; with
+    /// `"rightPane"`, a new tab in the pane to the right whatever it shows,
+    /// or the terminal's own pane when there's none), and
     /// so do Markdown files, as Markdown tabs; other local files and folders
     /// open with their default app, and anything that could run code only
     /// in Finder (see `link::local`). Other schemes do nothing.
@@ -1839,19 +1921,10 @@ impl AbroMux {
         else {
             return;
         };
-        let ws = &self.workspaces[wi];
         // A link a plugin shows itself (a GitLab merge request) opens as its
         // tab, where a browser would: in a pane of those to the right.
         let claimed = plugins::claiming(&url, cx);
-        let right = ws.root.neighbor(pane, Dir::Right).filter(|&r| {
-            ws.panes()
-                .find(|p| p.id == r)
-                .and_then(|p| p.active_surface())
-                .is_some_and(|s| match claimed {
-                    Some(p) => s.is_plugin(p.id),
-                    None => s.is_browser(cx),
-                })
-        });
+        let plugin_id = claimed.map(|p| p.id);
         let surface = match claimed
             .map(|p| self.make_plugin(p.id, &serde_json::json!({ "url": url }), window, cx))
         {
@@ -1860,17 +1933,7 @@ impl AbroMux {
             // It couldn't: the page, as before.
             _ => self.make_browser(&url, window, cx),
         };
-        if cx.global::<settings::Settings>().panes.open_links_in == settings::OpenLinksIn::SamePane
-        {
-            self.add_tab_to(wi, pane, surface, true, window, cx);
-            return;
-        }
-        match right {
-            Some(r) => self.add_tab_to(wi, r, surface, true, window, cx),
-            None => {
-                self.split_pane(wi, pane, Axis::Horizontal, false, surface, true, window, cx);
-            }
-        }
+        self.add_link_surface(wi, pane, surface, plugin_id, window, cx);
     }
 
     /// A new browser tab for `url` right after surface `from`, in its pane.
@@ -2069,14 +2132,114 @@ impl AbroMux {
         let Some(ws) = self.workspaces.get(index) else {
             return;
         };
+        let ws_id = ws.id;
         let claude = ws
             .panes()
             .any(|p| p.tabs.iter().any(|s| surface_has_claude(s, cx)))
             || ws.hidden.iter().any(|h| surface_has_claude(&h.surface, cx));
+        if let Some(wt) = ws.worktree.clone() {
+            let mr_merged = self
+                .effective_mr_key(ws, cx)
+                .and_then(|k| {
+                    gitlab::store(cx)
+                        .read(cx)
+                        .mrs
+                        .get(&k)
+                        .and_then(|m| m.light.as_ref())
+                        .map(|l| l.state == "merged")
+                })
+                .unwrap_or(false);
+            let wt_path = std::path::PathBuf::from(&wt.path);
+            let base_ref = wt.base_ref.clone();
+            let repo_path = std::path::PathBuf::from(&wt.repo_path);
+            let inspect = cx
+                .background_executor()
+                .spawn(async move { abromux_core::worktree::inspect(&wt_path, &base_ref) });
+            cx.spawn_in(window, async move |this, cx| {
+                let status = inspect.await;
+                let _ = this.update_in(cx, |_this, window, cx| {
+                    let mut notes = Vec::new();
+                    if status.dirty_files > 0 {
+                        notes.push(format!("{} uncommitted file(s)", status.dirty_files));
+                    }
+                    if status.unpushed_commits > 0 {
+                        notes.push(format!("{} unpushed commit(s)", status.unpushed_commits));
+                    }
+                    if status.detached_commits_ahead > 0 {
+                        notes.push(format!(
+                            "{} detached commit(s) ahead of {}",
+                            status.detached_commits_ahead, wt.base_ref
+                        ));
+                    }
+                    if claude {
+                        notes.push("Claude Code is running".into());
+                    }
+                    let has_unsaved = status.has_unsaved_work();
+                    let info = if notes.is_empty() {
+                        if mr_merged {
+                            format!("No uncommitted changes. Linked MR is merged.\n{}", tilde(&wt.path))
+                        } else {
+                            format!("No uncommitted changes.\n{}", tilde(&wt.path))
+                        }
+                    } else {
+                        format!("⚠ {}\n{}", notes.join(" · "), tilde(&wt.path))
+                    };
+                    let rx = alert::choose(
+                        window,
+                        cx,
+                        alert::Choice {
+                            message: "Close worktree workspace?",
+                            info: &info,
+                            primary: "Close & Delete Worktree",
+                            secondary: "Just Close (Keep Worktree)",
+                            cancel: "Cancel",
+                            destructive_primary: has_unsaved,
+                        },
+                    );
+                    cx.spawn_in(window, async move |this, cx| {
+                        let Ok(choice) = rx.await else {
+                            return;
+                        };
+                        match choice {
+                            alert::ChoiceAnswer::Cancel => {}
+                            alert::ChoiceAnswer::Secondary => {
+                                let _ = this.update_in(cx, |this, window, cx| {
+                                    if let Some(i) = this.ws_index(ws_id) {
+                                        this.close_workspace(i, window, cx);
+                                    }
+                                });
+                            }
+                            alert::ChoiceAnswer::Primary => {
+                                let wt_del = std::path::PathBuf::from(&wt.path);
+                                let _ = this.update_in(cx, |this, window, cx| {
+                                    if let Some(i) = this.ws_index(ws_id) {
+                                        this.close_workspace(i, window, cx);
+                                    }
+                                });
+                                let del = cx.background_executor().spawn(async move {
+                                    abromux_core::worktree::remove(&wt_del, &repo_path, true)
+                                });
+                                if let Err(err) = del.await {
+                                    let _ = this.update_in(cx, |_, window, cx| {
+                                        window.push_notification(
+                                            Notification::error(err)
+                                                .title("Couldn't delete worktree"),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                });
+            })
+            .detach();
+            return;
+        }
         if !claude {
             return self.close_workspace(index, window, cx);
         }
-        let ws_id = ws.id;
         let rx = alert::confirm(
             window,
             cx,
@@ -2097,6 +2260,243 @@ impl AbroMux {
                     }
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Open or focus a Jira ticket tab in the active workspace, respecting `panes.openLinksIn`.
+    pub(crate) fn open_jira_ticket(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(url) = jira::jira_url_for(key, cx) else {
+            window.push_notification(
+                Notification::info("Set your Jira host in Settings › Jira to open tickets.")
+                    .title(format!("Jira ticket {key}")),
+                cx,
+            );
+            return;
+        };
+        let needle = format!("/browse/{}", key.to_ascii_lowercase());
+        let existing = self.workspaces[self.active]
+            .all_surfaces()
+            .find_map(|s| match s {
+                Surface::Browser(b) if b.read(cx).url.to_ascii_lowercase().contains(&needle) => {
+                    Some(b.entity_id())
+                }
+                _ => None,
+            });
+        if let Some(id) = existing {
+            self.reveal_tab(id, window, cx);
+            return;
+        }
+        if self.open_in_system_browser(&url, window, cx) {
+            return;
+        }
+        let wi = self.active;
+        let pane = self.workspaces[wi].focused_pane;
+        let surface = self.make_browser(&url, window, cx);
+        self.add_link_surface(wi, pane, surface, None, window, cx);
+    }
+
+    /// Open or focus a worktree's GitLab merge request, respecting `gitlab.enabled`,
+    /// `gitlab.openLinks`, and `panes.openLinksIn`.
+    pub(crate) fn open_worktree_mr(
+        &mut self,
+        key: abromux_core::links::MrKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wi = self.active;
+        if plugins::opens_links("gitlab", cx) {
+            let st = gitlab::store(cx).read(cx);
+            let url = st.web_url(&key);
+            let existing = self.workspaces[wi]
+                .all_surfaces()
+                .find(|s| gitlab::views::tab_mr(s, st, cx).as_ref() == Some(&key))
+                .map(|s| s.entity_id());
+            if let Some(id) = existing {
+                self.reveal_tab(id, window, cx);
+                return;
+            }
+            let pane = self.workspaces[wi].focused_pane;
+            match self.make_plugin("gitlab", &serde_json::json!({ "url": url }), window, cx) {
+                Ok(surface) => {
+                    self.add_link_surface(wi, pane, surface, Some("gitlab"), window, cx);
+                }
+                Err(e) => {
+                    window.push_notification(Notification::error(format!("{e:#}")), cx);
+                }
+            }
+            return;
+        }
+
+        let Some(url) = self.mr_web_url(&self.workspaces[wi], &key, cx) else {
+            window.push_notification(
+                Notification::info("Set GitLab host or link the full MR URL to open it in a browser.")
+                    .title(key.reference()),
+                cx,
+            );
+            return;
+        };
+        let needle = format!("/{}/-/merge_requests/{}", key.project, key.iid).to_ascii_lowercase();
+        let existing = self.workspaces[wi]
+            .all_surfaces()
+            .find_map(|s| match s {
+                Surface::Browser(b) if b.read(cx).url.to_ascii_lowercase().contains(&needle) => {
+                    Some(b.entity_id())
+                }
+                _ => None,
+            });
+        if let Some(id) = existing {
+            self.reveal_tab(id, window, cx);
+            return;
+        }
+        if self.open_in_system_browser(&url, window, cx) {
+            return;
+        }
+        let pane = self.workspaces[wi].focused_pane;
+        let surface = self.make_browser(&url, window, cx);
+        self.add_link_surface(wi, pane, surface, None, window, cx);
+    }
+
+    pub(crate) fn prompt_link_jira(
+        &mut self,
+        ws_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.workspaces.get(ws_index) else {
+            return;
+        };
+        let ws_id = ws.id;
+        let current = self.effective_jira_key(ws, cx);
+        let from_clip = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .and_then(|t| Self::parse_jira_input(&t, cx));
+        let prefill = from_clip.or(current);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.open_prompt(
+            palette::Prompt {
+                id: 0,
+                title: "Link Jira Ticket (e.g. PAY-1423 or URL; empty to reset to auto)".into(),
+                pick: false,
+                allow_other: false,
+                confirm: Some("Link Ticket".into()),
+                answer: Some(tx),
+            },
+            vec![],
+            Some("PAY-1423 or https://.../browse/PAY-1423".into()),
+            prefill,
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(val) = rx.await else { return };
+            let raw = val["answer"].as_str().unwrap_or("").trim().to_string();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(i) = this.ws_index(ws_id) else {
+                    return;
+                };
+                if raw.is_empty() {
+                    this.workspaces[i].jira_key = None;
+                } else if let Some(key) = Self::parse_jira_input(&raw, cx) {
+                    this.workspaces[i].jira_key = Some(key);
+                } else {
+                    window.push_notification(
+                        Notification::warning("Enter a Jira key like PAY-1423 or a ticket URL."),
+                        cx,
+                    );
+                    return;
+                }
+                this.sync_jira_watched(cx);
+                jira::store(cx).update(cx, |s, cx| s.refresh_now(cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn prompt_link_mr(
+        &mut self,
+        ws_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.workspaces.get(ws_index) else {
+            return;
+        };
+        let ws_id = ws.id;
+        let items: Vec<palette::PromptItem> = {
+            let st = gitlab::store(cx).read(cx);
+            let mut list: Vec<_> = st.mrs.iter().collect();
+            list.sort_by(|(ka, a), (kb, b)| {
+                b.inspected_at
+                    .cmp(&a.inspected_at)
+                    .then_with(|| b.roles.any().cmp(&a.roles.any()))
+                    .then_with(|| ka.cmp(kb))
+            });
+            list.into_iter()
+                .map(|(k, mr)| {
+                    let title = mr
+                        .light
+                        .as_ref()
+                        .map(|l| l.title.clone())
+                        .unwrap_or_else(|| k.reference());
+                    let sub = mr.light.as_ref().map(|l| {
+                        format!("{} · {} · {}", k.reference(), l.source_branch, l.author)
+                    });
+                    (k.reference(), title, sub, None)
+                })
+                .collect()
+        };
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.open_prompt(
+            palette::Prompt {
+                id: 0,
+                title: "Link Merge Request (pick or paste URL / group/project!12)".into(),
+                pick: true,
+                allow_other: true,
+                confirm: Some("Link MR".into()),
+                answer: Some(tx),
+            },
+            items,
+            Some("Search merge requests or paste URL…".into()),
+            None,
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(val) = rx.await else { return };
+            let raw = val["answer"]
+                .as_str()
+                .or_else(|| val["answer"]["text"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(i) = this.ws_index(ws_id) else {
+                    return;
+                };
+                if let Some(key) = abromux_core::links::MrKey::parse(&raw) {
+                    let stored = if raw.starts_with("http://") || raw.starts_with("https://") {
+                        raw
+                    } else {
+                        key.reference()
+                    };
+                    this.workspaces[i].mr_key = Some(stored);
+                    this.sync_jira_watched(cx);
+                    cx.notify();
+                } else if !raw.is_empty() {
+                    window.push_notification(
+                        Notification::warning("Expected a GitLab MR URL or group/project!12"),
+                        cx,
+                    );
+                }
+            });
         })
         .detach();
     }
@@ -2692,7 +3092,12 @@ impl AbroMux {
             (Dir::Right, f32::from(m.right() - pos.x)),
             (
                 Dir::Up,
-                f32::from(pos.y - m.top()) - if has_bar { TABBAR_H } else { 0. },
+                f32::from(pos.y - m.top())
+                    - if has_bar {
+                        TABBAR_H * cx.global::<settings::Settings>().panes.tab_scale()
+                    } else {
+                        0.
+                    },
             ),
             (Dir::Down, f32::from(m.bottom() - pos.y)),
         ]
@@ -3462,16 +3867,22 @@ impl AbroMux {
         }
     }
 
-    fn branch(&self, cwd: &str) -> Option<String> {
+    fn git_head(&self, cwd: &str) -> Option<Head> {
         let mut cache = self.branches.borrow_mut();
         if let Some((at, b)) = cache.get(cwd)
             && at.elapsed() < Duration::from_secs(3)
         {
             return b.clone();
         }
-        let b = git_branch(cwd);
+        let b = workspace::git_head(cwd);
         cache.insert(cwd.to_string(), (Instant::now(), b.clone()));
         b
+    }
+
+    fn branch(&self, cwd: &str) -> Option<String> {
+        self.git_head(cwd).map(|h| match h {
+            Head::Branch(b) | Head::Detached(b) => b,
+        })
     }
 
     // ---- rendering ------------------------------------------------------
@@ -3813,6 +4224,9 @@ impl AbroMux {
         let focused = self.ws().focused_pane == pane_id;
         let tab_hints = focused && self.hints == Some(Hints::Control);
         let tab_count = pane.tabs.len();
+        let ts = cx.global::<settings::Settings>().panes.tab_scale();
+        let z = move |v: f32| px(v * ts);
+        let zoomed = self.ws().zoom == Some(pane_id);
         let tabs = pane.tabs.iter().enumerate().map(|(ti, s)| {
             let active = ti == pane.active;
             let hint = shortcut_digit(ti, tab_count).filter(|_| tab_hints);
@@ -3828,15 +4242,15 @@ impl AbroMux {
                 .id(("tab", sid))
                 .group(group.clone())
                 .h_full()
-                .max_w(px(220.))
-                .min_w(px(80.))
-                .px(px(10.))
+                .max_w(z(220.))
+                .min_w(z(80.))
+                .px(z(10.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(z(6.))
                 .border_r_1()
                 .border_color(rgb(pal().border))
-                .text_size(px(12.))
+                .text_size(z(12.))
                 .cursor_pointer()
                 .when(active, |d| {
                     d.bg(rgb(pal().pane_bg)).text_color(rgb(pal().text))
@@ -3853,7 +4267,7 @@ impl AbroMux {
                             .top_0()
                             .left_0()
                             .w_full()
-                            .h(px(2.))
+                            .h(z(2.))
                             .bg(rgb(pal().accent)),
                     )
                 })
@@ -3910,29 +4324,29 @@ impl AbroMux {
                 .when(unread, |d| {
                     d.text_color(rgb(pal().text)).child(
                         div()
-                            .size(px(6.))
+                            .size(z(6.))
                             .flex_none()
                             .rounded_full()
                             .bg(rgb(pal().accent_bright)),
                     )
                 })
                 .child(if s.claude_running(cx) {
-                    claude_spinner(px(12.)).into_any_element()
+                    claude_spinner(z(12.)).into_any_element()
                 } else {
                     icon(s.icon(cx))
-                        .size(px(12.))
+                        .size(z(12.))
                         .text_color(icon_color(s.icon(cx), active || unread))
                         .into_any_element()
                 })
                 .child(match renaming.clone() {
                     Some(input) => div()
                         .flex_1()
-                        .min_w(px(60.))
-                        .h(px(20.))
-                        .px(px(4.))
+                        .min_w(z(60.))
+                        .h(z(20.))
+                        .px(z(4.))
                         .flex()
                         .items_center()
-                        .rounded(px(4.))
+                        .rounded(z(4.))
                         .bg(rgba(pal().field_bg))
                         .border_1()
                         .border_color(rgb(pal().accent))
@@ -3948,7 +4362,7 @@ impl AbroMux {
                         .child(
                             Input::new(&input)
                                 .appearance(false)
-                                .text_size(px(12.))
+                                .text_size(z(12.))
                                 .h_full()
                                 .px_0()
                                 .py_0(),
@@ -3964,13 +4378,35 @@ impl AbroMux {
                 .when_some(hint, |d, n| {
                     d.child(hint_pill(keymap::default_label(&format!("tab{n}"))))
                 })
+                // Shown on the active tab, left of its ×, while this pane is
+                // zoomed (⌘⇧↩ or a pinch); a click unzooms.
+                .when(active && zoomed && renaming.is_none(), |d| {
+                    d.child(
+                        div()
+                            .id(("pane-zoom", pane_id))
+                            .flex_none()
+                            .rounded(z(3.))
+                            .p(z(2.))
+                            .hover(|d| d.bg(tint(0x18)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspaces[this.active].toggle_zoom();
+                                cx.notify();
+                            }))
+                            .child(
+                                icon("maximize-2")
+                                    .size(z(11.))
+                                    .text_color(rgb(pal().accent)),
+                            ),
+                    )
+                })
                 .when(hint.is_none() && renaming.is_none(), |d| {
                     d.child(
                         div()
                             .id(("tab-close", sid))
                             .flex_none()
-                            .rounded(px(3.))
-                            .p(px(2.))
+                            .rounded(z(3.))
+                            .p(z(2.))
                             .when(!active, |d| {
                                 d.invisible().group_hover(group.clone(), |d| d.visible())
                             })
@@ -3979,27 +4415,18 @@ impl AbroMux {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_close_surface(sid, window, cx)
                             }))
-                            .child(icon("x").size(px(10.)).text_color(rgb(pal().muted))),
+                            .child(icon("x").size(z(10.)).text_color(rgb(pal().muted))),
                     )
                 })
         });
 
-        let claude_mode: Option<bool> = if abromux_platform::MACOS {
-            match pane.active_surface() {
-                Some(Surface::Browser(b)) if b.read(cx).chat.is_some() => Some(true),
-                Some(Surface::Terminal(t)) if t.read(cx).has_claude() => Some(false),
-                _ => None,
-            }
-        } else {
-            None
-        };
         let focus_pane = move |this: &mut Self, cx: &mut Context<Self>| {
             this.workspaces[this.active].focused_pane = pane_id;
             cx.notify();
         };
         let tab_bar = div()
             .id(("tabbar", pane_id))
-            .h(px(TABBAR_H))
+            .h(z(TABBAR_H))
             .flex_none()
             .flex()
             .items_center()
@@ -4033,66 +4460,6 @@ impl AbroMux {
                             cx,
                         )
                     })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(6.))
-                    // Visible Chat | Term switcher (⌥⌘Y) whenever the active tab runs Claude Code.
-                    .when_some(claude_mode, |d, is_chat| {
-                        let seg = |label: &'static str, on: bool| {
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .text_size(px(10.5))
-                                .font_weight(if on {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .bg(if on { tint(0x22) } else { rgba(0) })
-                                .text_color(if on {
-                                    rgb(pal().text)
-                                } else {
-                                    rgb(pal().muted)
-                                })
-                                .child(label)
-                        };
-                        d.child(
-                            div()
-                                .id(("claude-mode-switch", pane_id))
-                                .flex()
-                                .items_center()
-                                .gap(px(1.))
-                                .p(px(2.))
-                                .rounded(px(6.))
-                                .bg(tint(0x0e))
-                                .border_1()
-                                .border_color(rgb(pal().border))
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(rgb(pal().accent)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.workspaces[this.active].focused_pane = pane_id;
-                                    this.toggle_claude_view(window, cx);
-                                }))
-                                .child(seg("Chat", is_chat))
-                                .child(seg("Term", !is_chat)),
-                        )
-                    })
-                    // Shown while this pane is zoomed (⌘⇧↩); a click unzooms.
-                    .when(self.ws().zoom == Some(pane_id), |d| {
-                        d.child(
-                            tinted_icon_button(("pane-zoom", pane_id), "maximize-2", pal().accent)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspaces[this.active].toggle_zoom();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
             );
 
         let content = match pane.active_surface() {
@@ -4237,6 +4604,8 @@ impl AbroMux {
     /// The selected workspace's window tabs, as Ghostty's tab bar: each
     /// shows its focused pane's tab, with a count when it has splits.
     fn render_win_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ts = cx.global::<settings::Settings>().panes.tab_scale();
+        let z = move |v: f32| px(v * ts);
         let ws = self.ws();
         let n = ws.tab_count();
         let hints = self.hints == Some(Hints::Control);
@@ -4271,15 +4640,15 @@ impl AbroMux {
                         .group(group.clone())
                         .h_full()
                         .flex_1()
-                        .max_w(px(260.))
-                        .min_w(px(90.))
-                        .px(px(10.))
+                        .max_w(z(260.))
+                        .min_w(z(90.))
+                        .px(z(10.))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(z(6.))
                         .border_r_1()
                         .border_color(rgb(pal().border))
-                        .text_size(px(12.))
+                        .text_size(z(12.))
                         .cursor_pointer()
                         .when(active, |d| {
                             d.bg(rgb(pal().pane_bg))
@@ -4291,7 +4660,7 @@ impl AbroMux {
                                         .top_0()
                                         .left_0()
                                         .w_full()
-                                        .h(px(2.))
+                                        .h(z(2.))
                                         .bg(rgb(pal().accent)),
                                 )
                         })
@@ -4358,29 +4727,29 @@ impl AbroMux {
                         .when(unread, |d| {
                             d.text_color(rgb(pal().text)).child(
                                 div()
-                                    .size(px(6.))
+                                    .size(z(6.))
                                     .flex_none()
                                     .rounded_full()
                                     .bg(rgb(pal().accent_bright)),
                             )
                         })
                         .child(if running {
-                            claude_spinner(px(12.)).into_any_element()
+                            claude_spinner(z(12.)).into_any_element()
                         } else {
                             icon(s.icon(cx))
-                                .size(px(12.))
+                                .size(z(12.))
                                 .text_color(icon_color(s.icon(cx), active || unread))
                                 .into_any_element()
                         })
                         .child(match renaming {
                             Some((_, input)) => div()
                                 .flex_1()
-                                .min_w(px(60.))
-                                .h(px(20.))
-                                .px(px(4.))
+                                .min_w(z(60.))
+                                .h(z(20.))
+                                .px(z(4.))
                                 .flex()
                                 .items_center()
-                                .rounded(px(4.))
+                                .rounded(z(4.))
                                 .bg(rgba(pal().field_bg))
                                 .border_1()
                                 .border_color(rgb(pal().accent))
@@ -4398,7 +4767,7 @@ impl AbroMux {
                                 .child(
                                     Input::new(input)
                                         .appearance(false)
-                                        .text_size(px(12.))
+                                        .text_size(z(12.))
                                         .h_full()
                                         .px_0()
                                         .py_0(),
@@ -4415,10 +4784,10 @@ impl AbroMux {
                             d.child(
                                 div()
                                     .flex_none()
-                                    .px(px(5.))
-                                    .rounded(px(3.))
+                                    .px(z(5.))
+                                    .rounded(z(3.))
                                     .bg(tint(0x14))
-                                    .text_size(px(10.))
+                                    .text_size(z(10.))
                                     .text_color(rgb(pal().muted))
                                     .child(format!("{panes}")),
                             )
@@ -4431,8 +4800,8 @@ impl AbroMux {
                                 div()
                                     .id(("wintab-close", i))
                                     .flex_none()
-                                    .rounded(px(3.))
-                                    .p(px(2.))
+                                    .rounded(z(3.))
+                                    .p(z(2.))
                                     .when(!active, |d| {
                                         d.invisible().group_hover(group.clone(), |d| d.visible())
                                     })
@@ -4443,7 +4812,7 @@ impl AbroMux {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.close_win_tab(i, window, cx)
                                     }))
-                                    .child(icon("x").size(px(10.)).text_color(rgb(pal().muted))),
+                                    .child(icon("x").size(z(10.)).text_color(rgb(pal().muted))),
                             )
                         })
                         .into_any_element(),
@@ -4452,7 +4821,7 @@ impl AbroMux {
             .collect();
         div()
             .id("wintabs")
-            .h(px(TABBAR_H))
+            .h(z(TABBAR_H))
             .flex_none()
             .flex()
             .items_center()
@@ -4474,7 +4843,7 @@ impl AbroMux {
                     .id("wintab-new")
                     .flex_none()
                     .h_full()
-                    .px(px(10.))
+                    .px(z(10.))
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -4490,11 +4859,11 @@ impl AbroMux {
                     .on_drop(cx.listener(|this, d: &DraggedTab, window, cx| {
                         this.tab_to_win_tab(d.sid, window, cx)
                     }))
-                    .child(icon("plus").size(px(12.)).text_color(rgb(pal().muted))),
+                    .child(icon("plus").size(z(12.)).text_color(rgb(pal().muted))),
             )
             .child(
                 div()
-                    .w(px(40.))
+                    .w(z(40.))
                     .h_full()
                     .flex_none()
                     .on_mouse_down(MouseButton::Left, |ev, window, _| {
@@ -4795,6 +5164,11 @@ impl Render for AbroMux {
                     this.new_workspace_here(window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &NewWorktreeWorkspace, window, cx| {
+                    this.toggle_palette(palette::Mode::NewWorktree, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &NewFolderWorkspace, window, cx| {
                 this.prompt_new_folder_workspace(window, cx)
             }))
@@ -4803,6 +5177,12 @@ impl Render for AbroMux {
             }))
             .on_action(cx.listener(|this, _: &StartTask, window, cx| {
                 this.toggle_palette(palette::Mode::NewTask, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LinkJiraTicket, window, cx| {
+                this.prompt_link_jira(this.active, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LinkMergeRequest, window, cx| {
+                this.prompt_link_mr(this.active, window, cx);
             }))
             .on_action(cx.listener(|this, _: &EditDescription, window, cx| {
                 this.start_describe(this.active, window, cx)
@@ -5270,8 +5650,9 @@ struct DraggedTab {
 }
 
 impl Render for DraggedTab {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        render_drag_chip(self.icon, self.title.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ts = cx.global::<settings::Settings>().panes.tab_scale();
+        render_drag_chip(self.icon, self.title.clone(), ts)
     }
 }
 
@@ -5284,30 +5665,32 @@ struct DraggedWinTab {
 }
 
 impl Render for DraggedWinTab {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        render_drag_chip(self.icon, self.title.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ts = cx.global::<settings::Settings>().panes.tab_scale();
+        render_drag_chip(self.icon, self.title.clone(), ts)
     }
 }
 
-fn render_drag_chip(icon_name: &'static str, title: SharedString) -> Div {
+fn render_drag_chip(icon_name: &'static str, title: SharedString, ts: f32) -> Div {
+    let z = move |v: f32| px(v * ts);
     div()
-        .h(px(TABBAR_H))
-        .max_w(px(220.))
-        .px(px(10.))
+        .h(z(TABBAR_H))
+        .max_w(z(220.))
+        .px(z(10.))
         .flex()
         .items_center()
-        .gap(px(6.))
-        .rounded(px(5.))
+        .gap(z(6.))
+        .rounded(z(5.))
         .border_1()
         .border_color(rgb(pal().accent))
         .bg(rgb(pal().pane_bg))
         .opacity(0.9)
-        .text_size(px(12.))
+        .text_size(z(12.))
         .text_color(rgb(pal().text))
         .font_family(abromux_platform::fonts::ui())
         .child(
             icon(icon_name)
-                .size(px(12.))
+                .size(z(12.))
                 .text_color(icon_color(icon_name, true)),
         )
         .child(div().min_w_0().truncate().child(title))
@@ -5653,6 +6036,11 @@ fn run_app(cwd: Option<String>) {
                 Some("CommandPalette > Input"),
             ),
             KeyBinding::new("enter", palette::Confirm, Some("CommandPalette > Input")),
+            KeyBinding::new(
+                "alt-enter",
+                palette::ConfirmAlt,
+                Some("CommandPalette > Input"),
+            ),
             KeyBinding::new("escape", palette::Dismiss, Some("CommandPalette > Input")),
             KeyBinding::new("tab", palette::ToggleScope, Some("CommandPalette > Input")),
             KeyBinding::new(

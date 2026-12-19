@@ -44,8 +44,8 @@ pub fn checkout_names(home: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The places of a workspace: its folder's checkouts, and terminal cwds.
-pub fn places(home: Option<&Path>, cwds: &[String]) -> Vec<Place> {
+/// The places of a workspace: its folder's checkouts, worktree root, and terminal cwds.
+pub fn places(home: Option<&Path>, worktree: Option<&Path>, cwds: &[String]) -> Vec<Place> {
     let mut out = vec![];
     if let Some(home) = home {
         for c in checkouts(home) {
@@ -54,6 +54,12 @@ pub fn places(home: Option<&Path>, cwds: &[String]) -> Vec<Place> {
                 branch: c.branch,
             });
         }
+    }
+    if let Some(wt) = worktree {
+        out.push(Place {
+            dir: wt.to_path_buf(),
+            branch: None,
+        });
     }
     for c in cwds {
         out.push(Place {

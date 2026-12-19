@@ -40,6 +40,22 @@ pub fn workspaces_dir() -> PathBuf {
     home().join(".abromux").join(dir)
 }
 
+/// Where single-repo worktrees (⇧⌘N) live unless `app.worktreesDirectory`
+/// says otherwise: `~/.abromux/worktrees`, or `~/.abromux/worktrees-nightly` /
+/// `worktrees-nightly-<name>`, so channels keep apart.
+pub fn worktrees_dir() -> PathBuf {
+    worktrees_dir_for(flavor())
+}
+
+fn worktrees_dir_for(flavor: Option<&str>) -> PathBuf {
+    let dir = match flavor {
+        None => "worktrees".into(),
+        Some("") => "worktrees-nightly".into(),
+        Some(name) => format!("worktrees-nightly-{name}"),
+    };
+    home().join(".abromux").join(dir)
+}
+
 fn support_dir_of(flavor: Option<&str>) -> PathBuf {
     base().join(dir_name(flavor))
 }
@@ -105,5 +121,21 @@ mod tests {
         assert_eq!(name("nightly").unwrap(), "abromux-nightly");
         assert_eq!(name("nightly-zoom").unwrap(), "abromux-nightly-zoom");
         assert!(name("nightly-").is_none() && name("./x.json").is_none());
+    }
+
+    #[test]
+    fn worktree_channels() {
+        assert_eq!(
+            worktrees_dir_for(None).file_name().unwrap(),
+            "worktrees"
+        );
+        assert_eq!(
+            worktrees_dir_for(Some("")).file_name().unwrap(),
+            "worktrees-nightly"
+        );
+        assert_eq!(
+            worktrees_dir_for(Some("worktree")).file_name().unwrap(),
+            "worktrees-nightly-worktree"
+        );
     }
 }

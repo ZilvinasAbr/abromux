@@ -166,6 +166,7 @@ impl WkPage {
         browser_native::install(wk, o.frame_script, page_tx);
         // wry's delegate class exists now that a webview does.
         browser_native::downloads_install();
+        browser_native::dialogs_install(wk);
         browser_native::page_shortcuts_install();
         if let Some(keys) = o.page_keys_first {
             browser_native::page_keys_first(wk, keys);

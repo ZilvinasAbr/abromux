@@ -158,7 +158,8 @@ impl AbroMux {
             .iter()
             .map(|ws| {
                 let cwds: Vec<String> = ws.surfaces().filter_map(|s| s.cwd(cx)).collect();
-                (ws.id, places(ws.home.as_deref(), &cwds))
+                let wt = ws.worktree.as_ref().map(|w| std::path::Path::new(&w.path));
+                (ws.id, places(ws.home.as_deref(), wt, &cwds))
             })
             .collect();
         store(cx).update(cx, |s, cx| s.set_workspaces(map, cx));

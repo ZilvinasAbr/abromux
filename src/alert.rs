@@ -27,16 +27,45 @@ pub struct Confirm<'a> {
     pub skip_key: &'a str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceAnswer {
+    Primary,
+    Secondary,
+    Cancel,
+}
+
+pub struct Choice<'a> {
+    pub message: &'a str,
+    pub info: &'a str,
+    pub primary: &'a str,
+    pub secondary: &'a str,
+    pub cancel: &'a str,
+    pub destructive_primary: bool,
+}
+
+enum Kind {
+    Confirm {
+        button: SharedString,
+        suppress: SharedString,
+        skip_key: String,
+        ticked: bool,
+        tx: Option<oneshot::Sender<bool>>,
+    },
+    Choose {
+        primary: SharedString,
+        secondary: SharedString,
+        cancel: SharedString,
+        destructive_primary: bool,
+        tx: Option<oneshot::Sender<ChoiceAnswer>>,
+    },
+}
+
 /// The sheet on screen, at most one in the app.
 struct Open {
     window: AnyWindowHandle,
     message: SharedString,
     info: SharedString,
-    button: SharedString,
-    suppress: SharedString,
-    skip_key: String,
-    ticked: bool,
-    tx: Option<oneshot::Sender<bool>>,
+    kind: Kind,
     focus: FocusHandle,
     /// What had focus before, to give it back.
     restore: Option<FocusHandle>,
@@ -67,9 +96,63 @@ pub fn confirm(window: &mut Window, cx: &mut App, c: Confirm) -> oneshot::Receiv
         let _ = tx.send(true);
         return rx;
     }
+    let msg = c.message.to_string();
+    let info = c.info.to_string();
+    let button = c.button.to_string();
+    let suppress = c.suppress.to_string();
+    let skip_key = c.skip_key.to_string();
+    open_sheet(window, cx, move |target, restore, focus| Open {
+        window: target,
+        message: msg.into(),
+        info: info.into(),
+        kind: Kind::Confirm {
+            button: button.into(),
+            suppress: suppress.into(),
+            skip_key,
+            ticked: false,
+            tx: Some(tx),
+        },
+        focus,
+        restore,
+    });
+    rx
+}
+
+/// Present a 3-button modal choice sheet (`Primary`, `Secondary`, `Cancel`).
+pub fn choose(window: &mut Window, cx: &mut App, c: Choice) -> oneshot::Receiver<ChoiceAnswer> {
+    let (tx, rx) = oneshot::channel();
+    let msg = c.message.to_string();
+    let info = c.info.to_string();
+    let primary = c.primary.to_string();
+    let secondary = c.secondary.to_string();
+    let cancel = c.cancel.to_string();
+    let destructive_primary = c.destructive_primary;
+    let opened = open_sheet(window, cx, move |target, restore, focus| Open {
+        window: target,
+        message: msg.into(),
+        info: info.into(),
+        kind: Kind::Choose {
+            primary: primary.into(),
+            secondary: secondary.into(),
+            cancel: cancel.into(),
+            destructive_primary,
+            tx: Some(tx),
+        },
+        focus,
+        restore,
+    });
+    let _ = opened;
+    rx
+}
+
+fn open_sheet(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl FnOnce(AnyWindowHandle, Option<FocusHandle>, FocusHandle) -> Open + 'static,
+) -> bool {
     let sheets = cx.default_global::<Sheets>();
     if sheets.open.is_some() {
-        return rx;
+        return false;
     }
     let here = window.window_handle();
     let target = if sheets.layered.contains(&here) {
@@ -77,27 +160,14 @@ pub fn confirm(window: &mut Window, cx: &mut App, c: Confirm) -> oneshot::Receiv
     } else if let Some(&w) = sheets.layered.first() {
         w
     } else {
-        let _ = tx.send(true);
-        return rx;
-    };
-    let open = |restore, focus| Open {
-        window: target,
-        message: c.message.to_string().into(),
-        info: c.info.to_string().into(),
-        button: c.button.to_string().into(),
-        suppress: c.suppress.to_string().into(),
-        skip_key: c.skip_key.to_string(),
-        ticked: false,
-        tx: Some(tx),
-        focus,
-        restore,
+        return false;
     };
     if target == here {
         let focus = cx.focus_handle();
         let restore = window.focused(cx);
         abromux_platform::window::focus_gpui(window);
         window.focus(&focus);
-        cx.global_mut::<Sheets>().open = Some(open(restore, focus));
+        cx.global_mut::<Sheets>().open = Some(build(target, restore, focus));
         window.refresh();
     } else {
         let _ = target.update(cx, |_, window, cx| {
@@ -106,26 +176,49 @@ pub fn confirm(window: &mut Window, cx: &mut App, c: Confirm) -> oneshot::Receiv
             let restore = window.focused(cx);
             abromux_platform::window::focus_gpui(window);
             window.focus(&focus);
-            cx.global_mut::<Sheets>().open = Some(open(restore, focus));
+            cx.global_mut::<Sheets>().open = Some(build(target, restore, focus));
             window.refresh();
         });
     }
-    rx
+    true
 }
 
 /// Close the sheet with the user's answer.
-fn answer(ok: bool, window: &mut Window, cx: &mut App) {
+fn answer_confirm(ok: bool, window: &mut Window, cx: &mut App) {
     let Some(mut open) = cx.global_mut::<Sheets>().open.take() else {
         return;
     };
-    if ok && open.ticked && !open.skip_key.is_empty() {
-        abromux_platform::prefs::set_bool(&open.skip_key, true);
+    if let Kind::Confirm {
+        ticked,
+        skip_key,
+        mut tx,
+        ..
+    } = open.kind
+    {
+        if ok && ticked && !skip_key.is_empty() {
+            abromux_platform::prefs::set_bool(&skip_key, true);
+        }
+        if let Some(tx) = tx.take() {
+            let _ = tx.send(ok);
+        }
     }
     if let Some(restore) = open.restore.take() {
         window.focus(&restore);
     }
-    if let Some(tx) = open.tx.take() {
-        let _ = tx.send(ok);
+    window.refresh();
+}
+
+fn answer_choice(choice: ChoiceAnswer, window: &mut Window, cx: &mut App) {
+    let Some(mut open) = cx.global_mut::<Sheets>().open.take() else {
+        return;
+    };
+    if let Kind::Choose { mut tx, .. } = open.kind
+        && let Some(tx) = tx.take()
+    {
+        let _ = tx.send(choice);
+    }
+    if let Some(restore) = open.restore.take() {
+        window.focus(&restore);
     }
     window.refresh();
 }
@@ -164,68 +257,162 @@ impl Render for Layer {
 }
 
 fn render_sheet(open: &Open) -> AnyElement {
-    let ticked = open.ticked;
-    let checkbox = div()
-        .id("alert-suppress")
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .cursor_pointer()
-        .on_click(|_, window, cx| {
-            if let Some(o) = cx.global_mut::<Sheets>().open.as_mut() {
-                o.ticked = !o.ticked;
-            }
-            window.refresh();
-        })
-        .child(
-            div()
-                .size(px(14.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .border_1()
-                .when(ticked, |d| {
-                    d.bg(rgb(pal().accent))
-                        .border_color(rgb(pal().accent))
-                        .child(icon("check").size(px(10.)).text_color(rgb(0xffffff)))
-                })
-                .when(!ticked, |d| {
-                    d.bg(rgb(pal().input_bg)).border_color(rgb(pal().border))
-                }),
-        )
-        .child(open.suppress.clone());
-    let button = |id: &'static str, label: SharedString, primary: bool, ok: bool| {
+    let is_choose = matches!(open.kind, Kind::Choose { .. });
+    let sheet_btn = |id: &'static str, label: SharedString, bg: Option<u32>, fg: Option<u32>| {
         div()
             .id(id)
             .flex_1()
             .flex()
             .justify_center()
-            .py(px(5.))
+            .py(px(6.))
+            .px(px(10.))
             .rounded(px(6.))
-            .text_size(px(13.))
-            .when(primary, |d| {
-                d.bg(rgb(pal().accent)).text_color(rgb(0xffffff))
-            })
-            .when(!primary, |d| d.bg(rgba(pal().hover)))
+            .text_size(px(12.5))
+            .when_some(bg, |d, c| d.bg(rgb(c)))
+            .when(bg.is_none(), |d| d.bg(rgba(pal().hover)))
+            .when_some(fg, |d, c| d.text_color(rgb(c)))
             .cursor_pointer()
             .hover(|s| s.opacity(0.85))
             .active(|s| s.opacity(0.7))
-            .on_click(move |_, window, cx| answer(ok, window, cx))
             .child(label)
+    };
+    let footer = match &open.kind {
+        Kind::Confirm {
+            button,
+            suppress,
+            ticked,
+            ..
+        } => {
+            let ticked = *ticked;
+            let checkbox = (!suppress.is_empty()).then(|| {
+                div()
+                    .id("alert-suppress")
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .on_click(|_, window, cx| {
+                        if let Some(Open {
+                            kind: Kind::Confirm { ticked, .. },
+                            ..
+                        }) = cx.global_mut::<Sheets>().open.as_mut()
+                        {
+                            *ticked = !*ticked;
+                        }
+                        window.refresh();
+                    })
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .when(ticked, |d| {
+                                d.bg(rgb(pal().accent))
+                                    .border_color(rgb(pal().accent))
+                                    .child(icon("check").size(px(10.)).text_color(rgb(0xffffff)))
+                            })
+                            .when(!ticked, |d| {
+                                d.bg(rgb(pal().input_bg)).border_color(rgb(pal().border))
+                            }),
+                    )
+                    .child(suppress.clone())
+            });
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .children(checkbox)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            sheet_btn("alert-cancel", "Cancel".into(), None, None)
+                                .on_click(|_, window, cx| answer_confirm(false, window, cx)),
+                        )
+                        .child(
+                            sheet_btn(
+                                "alert-ok",
+                                button.clone(),
+                                Some(pal().accent),
+                                Some(0xffffff),
+                            )
+                            .on_click(|_, window, cx| answer_confirm(true, window, cx)),
+                        ),
+                )
+                .into_any_element()
+        }
+        Kind::Choose {
+            primary,
+            secondary,
+            cancel,
+            destructive_primary,
+            ..
+        } => {
+            let primary_bg = if *destructive_primary {
+                0xd94848
+            } else {
+                pal().accent
+            };
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    sheet_btn("alert-primary", primary.clone(), Some(primary_bg), Some(0xffffff))
+                        .on_click(|_, window, cx| {
+                            answer_choice(ChoiceAnswer::Primary, window, cx)
+                        }),
+                )
+                .child(
+                    sheet_btn("alert-secondary", secondary.clone(), None, None).on_click(
+                        |_, window, cx| answer_choice(ChoiceAnswer::Secondary, window, cx),
+                    ),
+                )
+                .child(
+                    sheet_btn("alert-cancel", cancel.clone(), None, None)
+                        .on_click(|_, window, cx| answer_choice(ChoiceAnswer::Cancel, window, cx)),
+                )
+                .into_any_element()
+        }
     };
     let card = div()
         .id("alert-sheet")
         .key_context("AlertSheet")
         .track_focus(&open.focus)
-        .on_key_down(|ev, window, cx| {
+        .on_key_down(move |ev, window, cx| {
             let k = &ev.keystroke;
             let plain = !k.modifiers.modified();
             match k.key.as_str() {
-                "enter" if plain => answer(true, window, cx),
-                "escape" if plain => answer(false, window, cx),
-                "." if k.modifiers.platform && !k.modifiers.shift => answer(false, window, cx),
+                "enter" if plain => {
+                    if is_choose {
+                        answer_choice(ChoiceAnswer::Primary, window, cx);
+                    } else {
+                        answer_confirm(true, window, cx);
+                    }
+                }
+                "escape" if plain => {
+                    if is_choose {
+                        answer_choice(ChoiceAnswer::Cancel, window, cx);
+                    } else {
+                        answer_confirm(false, window, cx);
+                    }
+                }
+                "." if k.modifiers.platform && !k.modifiers.shift => {
+                    if is_choose {
+                        answer_choice(ChoiceAnswer::Cancel, window, cx);
+                    } else {
+                        answer_confirm(false, window, cx);
+                    }
+                }
                 _ => return,
             }
             cx.stop_propagation();
@@ -265,17 +452,7 @@ fn render_sheet(open: &Open) -> AnyElement {
                     .child(open.info.clone()),
             )
         })
-        .when(!open.suppress.is_empty(), |d| {
-            d.child(div().w_full().child(checkbox))
-        })
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .gap(px(8.))
-                .child(button("alert-cancel", "Cancel".into(), false, false))
-                .child(button("alert-ok", open.button.clone(), true, true)),
-        );
+        .child(footer);
     // The whole window takes the mouse, so nothing under the sheet can be
     // clicked while it's up.
     div()

@@ -122,5 +122,9 @@ mod tests {
             origin("https://acme.atlassian.net/browse/X-1").as_deref(),
             Some("https://acme.atlassian.net")
         );
+        assert_eq!(
+            origin("http://localhost:8931/browse/PAY-1").as_deref(),
+            Some("http://localhost:8931")
+        );
     }
 }

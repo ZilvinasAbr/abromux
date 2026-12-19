@@ -24,6 +24,7 @@ pub const MACOS: bool = cfg!(target_os = "macos");
 
 pub mod dirs;
 pub mod files;
+pub mod keychain;
 pub mod prefs;
 pub mod primary;
 

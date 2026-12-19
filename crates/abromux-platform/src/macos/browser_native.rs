@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn abx_hover(webview: *mut c_void, url: *const c_char);
     fn abx_snapshot(webview: *mut c_void, ctx: *mut c_void, done: ImageFn);
     fn abx_downloads_install();
+    fn abx_dialogs_install(webview: *mut c_void);
     fn abx_page_shortcuts_install();
     fn abx_page_keys_first(webview: *mut c_void, app_keys: *const c_char);
     fn abx_webview_focus(webview: *mut c_void);
@@ -200,6 +201,13 @@ pub fn downloads_install() {
 pub fn page_keys_first(wk: *mut Object, app_keys: &[&str]) {
     let keys = cstr(&app_keys.join(" "));
     unsafe { abx_page_keys_first(wk as _, keys.as_ptr()) };
+}
+
+/// Show a page's `alert()`, `confirm()` and `prompt()` as sheets over its
+/// window; wry leaves them out, so WebKit skipped them. Call it for each
+/// webview, just made (wry registers its delegate class with the first).
+pub fn dialogs_install(wk: *mut Object) {
+    unsafe { abx_dialogs_install(wk as _) };
 }
 
 /// Let the app's shortcuts (⌘T, ⌘W, ⌘=, …) work while a page has keyboard

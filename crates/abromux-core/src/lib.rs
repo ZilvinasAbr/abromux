@@ -23,3 +23,4 @@ pub mod settings;
 pub mod status;
 pub mod text;
 pub mod wire;
+pub mod worktree;
