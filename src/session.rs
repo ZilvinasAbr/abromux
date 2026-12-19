@@ -893,7 +893,8 @@ impl AbroMux {
                 url, name, ref_id, ..
             } if crate::settings::terminal_browser(&url, cx)
                 && !crate::markdown::is_markdown_url(&url)
-                && !crate::claude_chat::is_chat_url(&url) =>
+                && !crate::claude_chat::is_chat_url(&url)
+                && !crate::vscode::is_vscode_url(&url) =>
             {
                 (self.make_browser(&url, window, cx), name, ref_id, None)
             }
@@ -1121,6 +1122,15 @@ fn tab_state(s: &Surface, scrollback: bool, refs: &Refs, state_ids: &Refs, cx: &
                 ref_id,
             }
         }
+        // A VS Code tab comes back on its folder (VS Code keeps which files
+        // were open), through whichever server runs then.
+        Surface::Browser(b) if let Some(t) = &b.read(cx).vscode => TabState::Browser {
+            url: crate::vscode::tab_url(&crate::vscode::Target::folder(&t.folder)),
+            name: b.read(cx).custom_title.clone(),
+            history: None,
+            zoom: Some(b.read(cx).zoom()).filter(|&z| z != 1.0),
+            ref_id,
+        },
         Surface::Browser(b) => TabState::Browser {
             url: b.read(cx).url.clone(),
             name: b.read(cx).custom_title.clone(),

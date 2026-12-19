@@ -314,7 +314,8 @@ pub enum BrowserEngine {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct EditorSettings {
-    /// The terminal editor a file opens in, in a pane of its own.
+    /// The editor a file opens in, in a pane of its own: a terminal one, or
+    /// VS Code in a tab (`crate::vscode`).
     pub program: EditorProgram,
 }
 
@@ -324,6 +325,8 @@ pub enum EditorProgram {
     #[default]
     Nvim,
     Tode,
+    #[serde(rename = "vscode", alias = "vsCode", alias = "code")]
+    VsCode,
 }
 
 impl EditorProgram {
@@ -332,6 +335,7 @@ impl EditorProgram {
         match self {
             EditorProgram::Nvim => "nvim",
             EditorProgram::Tode => "tode",
+            EditorProgram::VsCode => "vscode",
         }
     }
 }
@@ -2130,6 +2134,8 @@ pub(crate) mod tests {
         assert_eq!(Settings::default().editor.program, EditorProgram::Nvim);
         let s = parse(r#"{"editor": {"program": "tode"}}"#).unwrap();
         assert_eq!(s.editor.program, EditorProgram::Tode);
+        let s = parse(r#"{"editor": {"program": "vscode"}}"#).unwrap();
+        assert_eq!(s.editor.program, EditorProgram::VsCode);
         assert!(parse(r#"{"editor": {"program": "emacs"}}"#).is_err());
     }
 

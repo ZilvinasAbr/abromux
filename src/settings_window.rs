@@ -1639,7 +1639,7 @@ fn general_page() -> Page {
                      whose default app is abromux) opens in, in a new pane beside the \
                      focused one.",
                     &["editor", "program"],
-                    &[("nvim", "Neovim"), ("tode", "tode")],
+                    &[("nvim", "Neovim"), ("tode", "tode"), ("vscode", "VS Code")],
                     |s| s.editor.program.key(),
                 )],
             ),

@@ -167,6 +167,9 @@ impl WkPage {
         // wry's delegate class exists now that a webview does.
         browser_native::downloads_install();
         browser_native::page_shortcuts_install();
+        if let Some(keys) = o.page_keys_first {
+            browser_native::page_keys_first(wk, keys);
+        }
         // NSViews don't clip by default since macOS 14; keep the page from
         // drawing past its frame over the focused pane's border just outside.
         let _: () = unsafe { msg_send![wk, setClipsToBounds: true] };

@@ -37,6 +37,7 @@ impl Surface {
             },
             Surface::Browser(b) if b.read(cx).markdown => "markdown",
             Surface::Browser(b) if b.read(cx).chat.is_some() => "claude",
+            Surface::Browser(b) if b.read(cx).vscode.is_some() => "pencil",
             Surface::Browser(_) => "globe",
             Surface::Plugin(p) => p.icon(cx),
         }

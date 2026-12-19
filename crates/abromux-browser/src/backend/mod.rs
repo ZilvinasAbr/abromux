@@ -44,6 +44,9 @@ pub struct PageOptions {
     /// Files dropped on the page come as [`PageEvent::FilesDropped`]
     /// instead of reaching the page.
     pub file_drops: bool,
+    /// The page has ⌘ and ⌃ keys before the app, except these (as
+    /// `ctrl-alt-shift-cmd-x`): for a page that is an app (VS Code tabs).
+    pub page_keys_first: Option<&'static [&'static str]>,
 }
 
 /// What a page reports, in the order it happens.

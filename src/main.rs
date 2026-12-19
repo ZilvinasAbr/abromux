@@ -62,6 +62,7 @@ mod theme;
 mod titlebar;
 mod update;
 mod update_view;
+mod vscode;
 mod workspace;
 
 use abromux_browser::{
@@ -1054,6 +1055,7 @@ impl AbroMux {
                 );
             }
             session::save(&s);
+            vscode::stop();
             async {}
         })
         .detach();
@@ -1312,8 +1314,9 @@ impl AbroMux {
     /// terminal running `terminal-browser` (the built-in one, with a
     /// warning, if it isn't installed).
     fn make_browser(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) -> Surface {
-        // Claude tabs are the built-in browser's page, whatever the engine.
-        if claude_chat::is_chat_url(url) {
+        // Claude and VS Code tabs are the built-in browser's page, whatever
+        // the engine.
+        if claude_chat::is_chat_url(url) || vscode::is_vscode_url(url) {
             return self.make_builtin_browser(url, window, cx);
         }
         // Markdown tabs' scheme is the built-in browser's; without one
