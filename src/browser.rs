@@ -11,6 +11,7 @@ use crate::{
     markdown,
     settings::Settings,
     theme::*,
+    vscode,
 };
 pub use abromux_browser::backend::watch_clicks;
 use abromux_browser::backend::{self, Answer, PageBackend, PageEvent, PageOptions, Pixels};
@@ -295,6 +296,9 @@ pub struct BrowserView {
     chat_lines: Option<mpsc::UnboundedSender<(u64, claude_chat::Line)>>,
     /// Its entity id, which a phone's copy of a Claude tab is tapped by.
     stream_id: u64,
+    /// A VS Code tab (src/vscode.rs): what it opens. It saves as its
+    /// `abromux-vscode://` address, not the server's page.
+    pub vscode: Option<vscode::Target>,
 }
 
 impl EventEmitter<BrowserEvent> for BrowserView {}
@@ -347,16 +351,35 @@ impl BrowserView {
             (None, None)
         };
         let is_chat = chat_at.is_some();
-        let vimium = !is_chat && cx.try_global::<Settings>().is_some_and(|s| s.browser.vimium);
-        let init_scripts = if vimium {
+        let vscode_at = vscode::parse(url);
+        let vimium = !is_chat
+            && vscode_at.is_none()
+            && cx
+                .try_global::<Settings>()
+                .is_some_and(|s| s.browser.vimium);
+        let init_scripts = if vscode_at.is_some() {
+            // VS Code handles its own links and keys.
+            vec![vscode::PAGE_SCRIPT]
+        } else if vimium {
             vec![LINKS_SCRIPT, VIMIUM_SCRIPT]
         } else {
             vec![LINKS_SCRIPT]
         };
+        // A VS Code tab shows how its server is getting on until it's up.
+        let first_url = if vscode_at.is_some() {
+            let title = if vscode::installed() {
+                "Starting VS Code…"
+            } else {
+                "Downloading VS Code…"
+            };
+            vscode::status_page(title, "", crate::theme::is_dark())
+        } else {
+            url.to_string()
+        };
         let (page_tx, mut page_rx) = mpsc::unbounded::<PageEvent>();
         let page: Rc<dyn PageBackend> = backend::new_page(
             PageOptions {
-                url: url.to_string(),
+                url: first_url,
                 blank_bg: pal().pane_bg,
                 init_scripts,
                 frame_script: PAGE_SCRIPT,
@@ -366,6 +389,7 @@ impl BrowserView {
                 // A Claude tab takes dropped files itself (WebKit won't tell
                 // a page where a dropped file is).
                 file_drops: is_chat,
+                page_keys_first: vscode_at.as_ref().map(|_| vscode::APP_KEYS),
             },
             page_tx,
             window,
@@ -384,7 +408,12 @@ impl BrowserView {
                     PageEvent::DownloadDone { url, ok } => WebMsg::DownloadDone { url, ok },
                     PageEvent::Ipc(body) if is_chat => WebMsg::ChatIpc(body),
                     PageEvent::FilesDropped(paths) => WebMsg::ChatDrop(paths),
-                    PageEvent::NewTab(url) => WebMsg::OpenTab { url, focus: true },
+                    // A window VS Code opens on its server (Open Folder…)
+                    // is another VS Code tab.
+                    PageEvent::NewTab(url) => WebMsg::OpenTab {
+                        url: vscode::tab_url_for_server_page(&url).unwrap_or(url),
+                        focus: true,
+                    },
                     PageEvent::Ipc(body) => match ipc_request(&body) {
                         Some(msg) => msg,
                         None => continue,
@@ -467,7 +496,7 @@ impl BrowserView {
                             return;
                         }
                         WebMsg::Title(t) => {
-                            if !this.markdown && this.chat.is_none() {
+                            if !this.markdown && this.chat.is_none() && this.vscode.is_none() {
                                 browser_history::retitle(&this.url, &t);
                             }
                             this.load_title = Some(t.clone());
@@ -484,7 +513,15 @@ impl BrowserView {
                             } else {
                                 u
                             };
-                            if finished && !this.markdown {
+                            // A VS Code tab follows the folder it moved to;
+                            // its pages (on a port of this run) aren't history.
+                            if let Some(t) = &mut this.vscode {
+                                if let Some(moved) = vscode::tab_url_for_server_page(&u)
+                                    .and_then(|t| vscode::parse(&t))
+                                {
+                                    *t = moved;
+                                }
+                            } else if finished && !this.markdown {
                                 browser_history::visit(&u, this.load_title.as_deref());
                             } else {
                                 this.load_title = None;
@@ -603,7 +640,65 @@ impl BrowserView {
             chat,
             chat_lines,
             stream_id,
+            vscode: vscode_at,
         }
+        .start_vscode(cx)
+    }
+
+    /// A VS Code tab's server: installed and started off the main thread
+    /// (the status page says how far), then the tab logs in with the run's
+    /// cookie and loads VS Code on its folder.
+    fn start_vscode(self, cx: &mut Context<Self>) -> Self {
+        let Some(target) = self.vscode.clone() else {
+            return self;
+        };
+        enum Launch {
+            Progress(u64),
+            Ready(u16, String),
+            Failed(String),
+        }
+        let (tx, mut rx) = mpsc::unbounded::<Launch>();
+        std::thread::spawn(move || {
+            let p = tx.clone();
+            let r = vscode::ensure_running(move |n| {
+                let _ = p.unbounded_send(Launch::Progress(n));
+            });
+            let _ = tx.unbounded_send(match r {
+                Ok((port, token)) => Launch::Ready(port, token),
+                Err(e) => Launch::Failed(e),
+            });
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(msg) = rx.next().await {
+                match msg {
+                    Launch::Progress(n) => {
+                        let js = vscode::status_update_js(
+                            "Downloading VS Code…",
+                            &format!("code-server {} · {} MB", vscode::VERSION, n / 1_000_000),
+                        );
+                        let _ = this.update(cx, |this, cx| this.page.run(&js, cx));
+                    }
+                    Launch::Ready(port, token) => {
+                        let Ok(set) = this.update(cx, |this, _| {
+                            this.page.set_cookies(&vscode::cookie_json(&token))
+                        }) else {
+                            break;
+                        };
+                        let _ = set.await;
+                        let url = vscode::server_url(port, &target);
+                        let _ = this.update(cx, |this, cx| this.navigate(&url, cx));
+                        break;
+                    }
+                    Launch::Failed(e) => {
+                        let js = vscode::status_update_js("Couldn't start VS Code", &e);
+                        let _ = this.update(cx, |this, cx| this.page.run(&js, cx));
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+        self
     }
 
     /// A Claude tab's plumbing: the transcript of a resumed session, read
@@ -885,8 +980,9 @@ impl BrowserView {
     }
 
     pub fn focus_address(this: &Entity<Self>, window: &mut Window, cx: &mut App) {
-        // Markdown and Claude tabs have no address bar.
-        if this.read(cx).markdown || this.read(cx).chat.is_some() {
+        // Markdown, Claude and VS Code tabs have no address bar.
+        if this.read(cx).markdown || this.read(cx).chat.is_some() || this.read(cx).vscode.is_some()
+        {
             this.read(cx).page.focus(cx);
             this.update(cx, |this, cx| this.page_focused(window, cx));
             return;
@@ -1868,8 +1964,8 @@ impl Render for BrowserView {
             .flex()
             .flex_col()
             .bg(rgb(pal().pane_bg))
-            // A Claude tab is all page: no toolbar.
-            .when(self.chat.is_none(), |d| {
+            // A Claude or VS Code tab is all page: no toolbar.
+            .when(self.chat.is_none() && self.vscode.is_none(), |d| {
                 d.child(
                     div()
                         .h(px(34.))

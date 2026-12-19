@@ -13,6 +13,7 @@ use crate::{
     settings::{EditorProgram, Settings},
     terminal::TerminalApp,
     terminal_browser::shell_quote,
+    vscode,
     workspace::Surface,
 };
 use gpui::{App, Axis, Context, Window};
@@ -42,14 +43,16 @@ impl TerminalApp for Tab {
 }
 
 /// The shell command that edits `file` with `program`, or None if it isn't
-/// installed. A bare `tode <file>` hands the file to a tode window that's
-/// already open and exits, so `-n` keeps it in this pane.
+/// installed or isn't a terminal editor. A bare `tode <file>` hands the
+/// file to a tode window that's already open and exits, so `-n` keeps it in
+/// this pane.
 pub fn command(program: EditorProgram, file: &Path) -> Option<String> {
-    let bin = crate::paths::find_program(program.key())?;
     let flags = match program {
         EditorProgram::Nvim => "",
         EditorProgram::Tode => " -n",
+        EditorProgram::VsCode => return None,
     };
+    let bin = crate::paths::find_program(program.key())?;
     Some(format!(
         "exec {}{flags} {}",
         shell_quote(&bin.to_string_lossy()),
@@ -82,6 +85,9 @@ impl AbroMux {
         cx: &mut Context<Self>,
     ) -> Result<Surface, String> {
         let program = cx.global::<Settings>().editor.program;
+        if program == EditorProgram::VsCode {
+            return Ok(self.make_vscode(file, cwd.as_deref(), window, cx));
+        }
         let command = command(program, file).ok_or_else(|| {
             format!(
                 "`editor.program` is {0}, but {0} isn't on PATH or in ~/.local/bin, \
@@ -101,6 +107,32 @@ impl AbroMux {
             });
         }
         Ok(s)
+    }
+
+    /// A VS Code tab on `file`: a folder opens as VS Code's workspace; a
+    /// file opens in `cwd` (the workspace's folder when it's in it).
+    fn make_vscode(
+        &mut self,
+        file: &Path,
+        cwd: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Surface {
+        let target = if file.is_dir() {
+            vscode::Target::folder(file)
+        } else {
+            let folder = cwd
+                .map(PathBuf::from)
+                .filter(|d| d.is_absolute())
+                .or_else(|| file.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("/"));
+            vscode::Target {
+                folder,
+                file: Some(file.into()),
+                line: None,
+            }
+        };
+        self.make_browser(&vscode::tab_url(&target), window, cx)
     }
 
     /// Open what macOS handed the app (a file opened from Finder): files

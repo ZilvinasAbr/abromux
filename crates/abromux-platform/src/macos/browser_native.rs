@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn abx_downloads_install();
     fn abx_dialogs_install(webview: *mut c_void);
     fn abx_page_shortcuts_install();
+    fn abx_page_keys_first(webview: *mut c_void, app_keys: *const c_char);
     fn abx_webview_focus(webview: *mut c_void);
     fn abx_download_progress(url: *const c_char, written: *mut i64, total: *mut i64) -> bool;
     fn abx_download_cancel(url: *const c_char) -> bool;
@@ -193,6 +194,13 @@ pub fn place(wk: *mut Object, page: Rect, shown: Rect) {
 /// registers its class then); later calls do nothing.
 pub fn downloads_install() {
     unsafe { abx_downloads_install() };
+}
+
+/// Let `wk`'s page have ⌘ and ⌃ keys before the app's shortcuts, except
+/// `app_keys` (as `ctrl-alt-shift-cmd-x`). Needs [`page_shortcuts_install`].
+pub fn page_keys_first(wk: *mut Object, app_keys: &[&str]) {
+    let keys = cstr(&app_keys.join(" "));
+    unsafe { abx_page_keys_first(wk as _, keys.as_ptr()) };
 }
 
 /// Show a page's `alert()`, `confirm()` and `prompt()` as sheets over its

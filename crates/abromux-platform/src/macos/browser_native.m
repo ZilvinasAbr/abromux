@@ -21,6 +21,7 @@ typedef void (*ABXImageFn)(void *ctx, const uint8_t *bgra, uint32_t width, uint3
 
 static NSString *const kHandler = @"abromuxPage";
 static char kBridgeKey;
+static char kAppKeysKey;
 
 static NSString *JSON(id obj) {
     if (!obj || obj == NSNull.null) return @"null";
@@ -534,6 +535,45 @@ static BOOL IsFunctionKey(NSEvent *e) {
     return ch >= NSUpArrowFunctionKey && ch <= NSModeSwitchFunctionKey;
 }
 
+/// A key press as the app's lists name it: `ctrl-`, `alt-`, `shift-`,
+/// `cmd-` in that order, then the key (the character it types without
+/// modifiers, lower-cased, so ⌘⇧[ is `shift-cmd-{`, or `left`, `tab`…).
+static NSString *KeyName(NSEvent *e) {
+    NSEventModifierFlags m = e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    NSMutableString *s = [NSMutableString string];
+    if (m & NSEventModifierFlagControl) [s appendString:@"ctrl-"];
+    if (m & NSEventModifierFlagOption) [s appendString:@"alt-"];
+    if (m & NSEventModifierFlagShift) [s appendString:@"shift-"];
+    if (m & NSEventModifierFlagCommand) [s appendString:@"cmd-"];
+    switch (e.keyCode) {
+        case 123: [s appendString:@"left"]; return s;
+        case 124: [s appendString:@"right"]; return s;
+        case 125: [s appendString:@"down"]; return s;
+        case 126: [s appendString:@"up"]; return s;
+        case 48: [s appendString:@"tab"]; return s;
+        case 36: [s appendString:@"enter"]; return s;
+        case 53: [s appendString:@"escape"]; return s;
+        default: break;
+    }
+    NSString *c = e.charactersIgnoringModifiers ?: @"";
+    [s appendString:c.lowercaseString];
+    return s;
+}
+
+/// The last key handed to a keys-first page, so the same event coming
+/// back (the page didn't use it) goes to the app instead.
+static __weak NSEvent *gResentKey = nil;
+
+/// Let `webview`'s page have ⌘ and ⌃ keys before the app, except the ones
+/// in `app_keys` (space-separated, as `KeyName` writes them). For a page
+/// that is an app of its own (VS Code), whose shortcuts would otherwise
+/// lose to the app's. A key the page leaves alone still reaches the app.
+void abx_page_keys_first(void *webview, const char *app_keys) {
+    WKWebView *wv = (__bridge WKWebView *)webview;
+    NSArray *keys = [[NSString stringWithUTF8String:app_keys] componentsSeparatedByString:@" "];
+    objc_setAssociatedObject(wv, &kAppKeysKey, [NSSet setWithArray:keys], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 /// While a page has keyboard focus, WebKit takes every key, ⌘ ones too, and
 /// the app never sees them. So (once) watch key presses with ⌘ or ⌃ and
 /// offer them to gpui's view first: one the app handles (⌘T, ⌘W, ⌘=, ⌘⇧P…)
@@ -592,6 +632,19 @@ void abx_page_shortcuts_install(void) {
                                                   return e;
                                               }
                                               if (!w || !InWebView(w.firstResponder)) return e;
+                                              // A page that takes keys first (`abx_page_keys_first`) gets
+                                              // the key straight away: left as it is, AppKit would offer it
+                                              // to gpui's view before the page. (Not through
+                                              // `performKeyEquivalent:`, which wry turns down for a child
+                                              // webview.) One the page doesn't use, WebKit sends again
+                                              // through `-[NSApp sendEvent:]`; that one goes to the app.
+                                              WKWebView *page = WebViewOf(w.firstResponder);
+                                              NSSet *appKeys = objc_getAssociatedObject(page, &kAppKeysKey);
+                                              if (appKeys && e != gResentKey && ![appKeys containsObject:KeyName(e)]) {
+                                                  gResentKey = e;
+                                                  [page keyDown:e];
+                                                  return nil;
+                                              }
                                               NSView *g = GPUIView(w.contentView);
                                               if (!g) return e;
                                               return [g performKeyEquivalent:e] ? nil : e;
