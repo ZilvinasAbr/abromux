@@ -15,7 +15,8 @@ use crate::{
     one_line,
     status::{self, RUNNING, SUCCESS, WARNING},
     workspace::{
-        Dir, LogLevel, Progress, Status, Surface, Workspace, git_branch, group_span, parse_color,
+        Dir, LogLevel, Place, Progress, Row, Status, Surface, Workspace, git_branch, in_group,
+        parse_color,
     },
 };
 use anyhow::{Context as _, anyhow, bail};
@@ -858,10 +859,7 @@ impl AbroMux {
                     .map(|g| self.find_group(g))
                     .transpose()?;
                 let prev = self.workspaces.get(self.active).map(|w| w.id);
-                if let Some((start, _)) = group.and_then(|g| group_span(&self.workspaces, g)) {
-                    // With one of its workspaces selected, the new one lands in the group.
-                    self.active = start;
-                }
+                self.place_next = group.map(|g| Place::Last(Some(g)));
                 let focus = bool_param(p, "focus", true);
                 // Its first terminal gets the folder, env and host too.
                 self.building_home = folder.clone();
@@ -897,7 +895,7 @@ impl AbroMux {
                 }
                 // On another machine: in its server's group (it may move).
                 let id = self.workspaces[wi].id;
-                if str_param(p, "group").is_none() {
+                if group.is_none() {
                     self.join_server_group(wi, cx);
                 }
                 let wi = self.ws_index(id).unwrap_or(wi);
@@ -941,10 +939,10 @@ impl AbroMux {
                     bail!("reorder-workspace needs --index, --before or --after");
                 };
                 let id = self.workspaces[wi].id;
-                let group = self.workspaces[wi].group;
                 let dry = bool_param(p, "dry_run", false);
                 let order = self.reorder(dry, cx, |ws, groups| {
-                    crate::workspace::move_workspace(ws, groups, wi, to, group);
+                    let at = crate::workspace::place_at(ws, groups, id, to);
+                    crate::workspace::place(ws, groups, Row::Workspace(id), at);
                 });
                 let at = order.iter().position(|&w| w == id).unwrap_or(to);
                 json!({ "workspace": format!("workspace:{id}"), "index": at })
@@ -965,8 +963,18 @@ impl AbroMux {
                     }
                 }
                 let dry = bool_param(p, "dry_run", false);
-                let order = self.reorder(dry, cx, |ws, _| {
-                    ws.sort_by_key(|w| ids.iter().position(|&id| id == w.id));
+                let order = self.reorder(dry, cx, |ws, gs| {
+                    // A group goes where the first of its workspaces does.
+                    for w in ws.iter_mut() {
+                        let at = ids.iter().position(|&id| id == w.id);
+                        w.rank = 2 * at.unwrap_or(ids.len()) as i64;
+                    }
+                    for i in 0..gs.len() {
+                        let first = ws.iter().filter(|w| in_group(gs, w, gs[i].id));
+                        if let Some(r) = first.map(|w| w.rank).min() {
+                            gs[i].rank = r - 1;
+                        }
+                    }
                 });
                 json!(
                     order
@@ -981,6 +989,17 @@ impl AbroMux {
                     .map(|g| self.describe_group(g.id))
                     .collect::<Vec<_>>()
             ),
+            "group.create" if bool_param(p, "empty", false) => {
+                let parent = str_param(p, "parent")
+                    .map(|s| self.find_group(s))
+                    .transpose()?;
+                if parent.is_some_and(|g| self.groups.iter().any(|x| x.id == g && x.cleanup)) {
+                    bail!("a group can't go into Cleanup");
+                }
+                let name = one_line(str_param(p, "name").unwrap_or("New Group"));
+                let g = self.new_empty_group(name, Place::Last(parent), cx);
+                self.describe_group(g)
+            }
             "group.create" => {
                 let wi = self.workspace_target(p)?;
                 let g = self.new_group(wi, cx).context("no workspace")?;
@@ -993,6 +1012,16 @@ impl AbroMux {
                 let wi = self.workspace_target(p)?;
                 let g = self.find_group(str_param(p, "group").context("missing --group")?)?;
                 self.set_group(wi, Some(g), cx);
+                self.describe_group(g)
+            }
+            "group.move" => {
+                let g = self.find_group(str_param(p, "group").context("missing --group")?)?;
+                let parent = str_param(p, "parent")
+                    .map(|s| self.find_group(s))
+                    .transpose()?;
+                if !self.place(Row::Group(g), Place::Last(parent), cx) {
+                    bail!("a group can't go into itself, or into or out of Cleanup");
+                }
                 self.describe_group(g)
             }
             "group.remove" => {
@@ -3589,6 +3618,7 @@ impl AbroMux {
             ("surface", "surface"),
             ("tab", "surface"),
             ("group", "group"),
+            ("parent", "group"),
         ];
         if !keys.iter().any(|(k, kind)| is_name(k, kind)) {
             return Ok(None);
@@ -3607,11 +3637,13 @@ impl AbroMux {
                 q[k] = json!(self.surface_named(str_param(p, k).unwrap(), within, cx)?);
             }
         }
-        if is_name("group", "group") {
-            q["group"] = json!(format!(
-                "group:{}",
-                self.find_group(str_param(p, "group").unwrap())?
-            ));
+        for k in ["group", "parent"] {
+            if is_name(k, "group") {
+                q[k] = json!(format!(
+                    "group:{}",
+                    self.find_group(str_param(p, k).unwrap())?
+                ));
+            }
         }
         Ok(Some(q))
     }
@@ -4121,6 +4153,7 @@ impl AbroMux {
             "name": g.name,
             "color": g.color.map(|c| format!("#{c:06x}")),
             "collapsed": g.collapsed,
+            "parent": g.parent.map(|p| format!("group:{p}")),
             "workspaces": self.workspaces.iter().filter(|w| w.group == Some(id)).map(|w| format!("workspace:{}", w.id)).collect::<Vec<_>>(),
         })
     }
@@ -4377,7 +4410,8 @@ impl AbroMux {
                 self.next_ws = next.max(m.id as usize);
                 // Renumbered: later changes from that server find it.
                 if taken && let Some(o) = &on_key {
-                    self.remote_ids.insert((o.clone(), m.id), self.workspaces[wi].id);
+                    self.remote_ids
+                        .insert((o.clone(), m.id), self.workspaces[wi].id);
                 }
                 self.workspaces[wi].host = host.clone();
                 if host.is_some() {
@@ -4411,13 +4445,8 @@ impl AbroMux {
         };
         let to = index.min(self.workspaces.len() - 1);
         if to != wi {
-            let selected = self.workspaces.get(self.active).map(|w| w.id);
-            let w = self.workspaces.remove(wi);
-            self.workspaces.insert(to, w);
-            if let Some(i) = selected.and_then(|id| self.workspaces.iter().position(|w| w.id == id))
-            {
-                self.active = i;
-            }
+            let at = crate::workspace::place_at(&self.workspaces, &self.groups, id, to);
+            self.place(Row::Workspace(id), at, cx);
         }
     }
 
@@ -4469,12 +4498,7 @@ impl AbroMux {
 
     /// Whether workspace `w` matches the single-tree model `m` (including
     /// window tabs folded as right-nested 50/50 horizontal splits).
-    fn has_workspace_layout(
-        &self,
-        w: &Workspace,
-        mut m: &abromux_model::Node,
-        cx: &App,
-    ) -> bool {
+    fn has_workspace_layout(&self, w: &Workspace, mut m: &abromux_model::Node, cx: &App) -> bool {
         use abromux_model::Node as M;
         let n = w.tab_count();
         for i in 0..n {
@@ -4780,8 +4804,7 @@ impl AbroMux {
                     cwd: w.cwd(cx),
                     group: w
                         .group
-                        .and_then(|g| self.groups.iter().find(|x| x.id == g))
-                        .map(|g| g.name.clone()),
+                        .map(|g| crate::workspace::group_label(&self.groups, g)),
                     // The model has one tree per workspace: window tabs
                     // past the first go in as splits, so their terminals
                     // stay known to the server.

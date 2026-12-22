@@ -225,14 +225,20 @@ pub const METHODS: &[Method] = &[
     m(
         "group.create",
         "group create",
-        "A new sidebar group holding the workspace.",
-        "@workspace;name?:string Its name",
+        "A new sidebar group holding the workspace, in the group it was in.",
+        "@workspace;name?:string Its name;empty?:boolean Hold nothing yet, rather than the workspace;parent?:ref With empty: the group to put it in (default: the top level)",
     ),
     m(
         "group.add",
         "group add",
         "Put a workspace in a group.",
         "group:ref The group;@workspace",
+    ),
+    m(
+        "group.move",
+        "group move",
+        "Move a group, with all that's in it, into another.",
+        "group:ref The group;parent?:ref The group to put it in (default: the top level)",
     ),
     m(
         "group.remove",

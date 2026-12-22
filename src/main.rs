@@ -42,8 +42,8 @@ mod plugins;
 mod quit;
 mod remote;
 mod server;
-mod servers;
 mod server_status;
+mod servers;
 mod session;
 mod settings;
 mod settings_window;
@@ -191,6 +191,8 @@ actions!(
         GroupByServer,
         Ungroup,
         ToggleGroup,
+        CollapseAllGroups,
+        ExpandAllGroups,
         ReopenSession,
         GoToMergeRequest,
         RefreshMergeRequests,
@@ -206,7 +208,8 @@ const DEFAULT_URL: &str = "";
 const HINT_DELAY: Duration = Duration::from_millis(300);
 /// Sidebar width: default and the range its edge can be dragged within.
 const SIDEBAR_WIDTH: f32 = abromux_core::session::SIDEBAR_WIDTH;
-const SIDEBAR_MIN: f32 = 180.;
+/// Room for the traffic lights and all the titlebar's buttons.
+const SIDEBAR_MIN: f32 = 216.;
 const SIDEBAR_MAX: f32 = 480.;
 /// Height of the titlebar row the traffic lights sit in.
 const TITLEBAR_H: f32 = 38.;
@@ -260,6 +263,8 @@ impl Assets {
             "chevron-right",
             "chevron-down",
             "chevron-up",
+            "chevrons-down-up",
+            "chevrons-up-down",
             "rotate-cw",
             "panel-left",
             "bell",
@@ -270,6 +275,8 @@ impl Assets {
             "gitlab",
             "jira",
             "folder",
+            "folder-open",
+            "folder-plus",
             "search",
             "circle-x",
             "pencil",
@@ -390,9 +397,28 @@ struct AbroMux {
     groups: Vec<workspace::Group>,
     next_group: usize,
     renaming_group: Option<(usize, Entity<InputState>)>,
-    /// Where a dragged workspace would land: beside workspace id, after it
-    /// or before.
-    ws_drop: Option<(usize, bool)>,
+    /// The new group being named, which Escape takes away again.
+    fresh_group: Option<usize>,
+    /// Where the next new workspace goes, if not where the settings say.
+    place_next: Option<workspace::Place>,
+    /// The rank below which the session being restored goes.
+    restored_from: i64,
+    /// The folded group's place the sidebar row being dragged would go to.
+    row_drop: Option<workspace::Place>,
+    /// That row, where the pointer is, and its x and how many groups the
+    /// row was in when it last moved up or down.
+    drag_row: Option<workspace::Row>,
+    drag_at: Point<Pixels>,
+    drag_from: Option<(Pixels, usize)>,
+    /// Where in the row it's held, and how wide the row is.
+    drag_grip: Point<Pixels>,
+    drag_width: Pixels,
+    /// Where everything was before it, until it's dropped.
+    drag_home: Option<sidebar::DragHome>,
+    /// The sidebar is scrolling for a drag near its edge.
+    drag_scrolling: bool,
+    /// Counts changes of `row_drop`, for the wait before one unfolds a group.
+    spring: usize,
     /// A tab is being dragged over the space below the sidebar's rows,
     /// where dropping it makes a new workspace of it.
     tab_over_new_ws: bool,
@@ -514,7 +540,18 @@ impl AbroMux {
             groups: vec![],
             next_group: 0,
             renaming_group: None,
-            ws_drop: None,
+            fresh_group: None,
+            place_next: None,
+            restored_from: 0,
+            row_drop: None,
+            drag_row: None,
+            drag_at: Point::default(),
+            drag_from: None,
+            drag_grip: Point::default(),
+            drag_width: px(0.),
+            drag_home: None,
+            drag_scrolling: false,
+            spring: 0,
             tab_over_new_ws: false,
             hover_fades: Default::default(),
             renaming_tab: None,
@@ -938,6 +975,8 @@ impl AbroMux {
             g.id.hash(&mut h);
             g.name.hash(&mut h);
             g.collapsed.hash(&mut h);
+            g.parent.hash(&mut h);
+            g.rank.hash(&mut h);
         }
         self.workspaces.len().hash(&mut h);
         for ws in &self.workspaces {
@@ -1868,7 +1907,16 @@ impl AbroMux {
                 match right {
                     Some(r) => self.add_tab_to(wi, r, surface, true, window, cx),
                     None => {
-                        self.split_pane(wi, pane, Axis::Horizontal, false, surface, true, window, cx);
+                        self.split_pane(
+                            wi,
+                            pane,
+                            Axis::Horizontal,
+                            false,
+                            surface,
+                            true,
+                            window,
+                            cx,
+                        );
                     }
                 }
             }
@@ -2177,7 +2225,10 @@ impl AbroMux {
                     let has_unsaved = status.has_unsaved_work();
                     let info = if notes.is_empty() {
                         if mr_merged {
-                            format!("No uncommitted changes. Linked MR is merged.\n{}", tilde(&wt.path))
+                            format!(
+                                "No uncommitted changes. Linked MR is merged.\n{}",
+                                tilde(&wt.path)
+                            )
                         } else {
                             format!("No uncommitted changes.\n{}", tilde(&wt.path))
                         }
@@ -2335,21 +2386,21 @@ impl AbroMux {
 
         let Some(url) = self.mr_web_url(&self.workspaces[wi], &key, cx) else {
             window.push_notification(
-                Notification::info("Set GitLab host or link the full MR URL to open it in a browser.")
-                    .title(key.reference()),
+                Notification::info(
+                    "Set GitLab host or link the full MR URL to open it in a browser.",
+                )
+                .title(key.reference()),
                 cx,
             );
             return;
         };
         let needle = format!("/{}/-/merge_requests/{}", key.project, key.iid).to_ascii_lowercase();
-        let existing = self.workspaces[wi]
-            .all_surfaces()
-            .find_map(|s| match s {
-                Surface::Browser(b) if b.read(cx).url.to_ascii_lowercase().contains(&needle) => {
-                    Some(b.entity_id())
-                }
-                _ => None,
-            });
+        let existing = self.workspaces[wi].all_surfaces().find_map(|s| match s {
+            Surface::Browser(b) if b.read(cx).url.to_ascii_lowercase().contains(&needle) => {
+                Some(b.entity_id())
+            }
+            _ => None,
+        });
         if let Some(id) = existing {
             self.reveal_tab(id, window, cx);
             return;
@@ -2446,9 +2497,10 @@ impl AbroMux {
                         .as_ref()
                         .map(|l| l.title.clone())
                         .unwrap_or_else(|| k.reference());
-                    let sub = mr.light.as_ref().map(|l| {
-                        format!("{} · {} · {}", k.reference(), l.source_branch, l.author)
-                    });
+                    let sub = mr
+                        .light
+                        .as_ref()
+                        .map(|l| format!("{} · {} · {}", k.reference(), l.source_branch, l.author));
                     (k.reference(), title, sub, None)
                 })
                 .collect()
@@ -2604,13 +2656,9 @@ impl AbroMux {
             active: 0,
         };
         let focused = pane.id;
-        let mut ws = Workspace::new(id, None, Node::Leaf(pane), focused);
-        let (index, group) = self.new_workspace_slot(cx);
-        ws.group = group;
-        let index = self.insert_workspace(index, ws);
-        if let Some(g) = self.groups.iter_mut().find(|g| Some(g.id) == group) {
-            g.collapsed = false;
-        }
+        let ws = Workspace::new(id, None, Node::Leaf(pane), focused);
+        let to = self.new_workspace_slot(cx);
+        let index = self.insert_workspace(to, ws);
         if select {
             self.select_workspace(index, window, cx);
         }
@@ -2618,21 +2666,20 @@ impl AbroMux {
         index
     }
 
-    /// Put `ws` at `index`, keeping the selected workspace selected.
-    /// Returns where it went: never below the cleanup group unless it's in it.
-    fn insert_workspace(&mut self, index: usize, ws: Workspace) -> usize {
-        let mut index = index.min(self.workspaces.len());
-        if let Some(c) = self.groups.iter().find(|g| g.cleanup)
-            && ws.group != Some(c.id)
-            && let Some((start, _)) = workspace::group_span(&self.workspaces, c.id)
-        {
-            index = index.min(start);
+    /// Put `ws` at `to`, unfolding the groups it's in and keeping the
+    /// selected workspace selected. Returns its index.
+    fn insert_workspace(&mut self, to: workspace::Place, ws: Workspace) -> usize {
+        let id = ws.id;
+        let active = self.workspaces.get(self.active).map(|w| w.id);
+        self.workspaces.push(ws);
+        let row = workspace::Row::Workspace(id);
+        workspace::place(&mut self.workspaces, &mut self.groups, row, to);
+        workspace::tidy_groups(&mut self.workspaces, &mut self.groups);
+        self.unfold_group(workspace::parent_of(&self.workspaces, &self.groups, row));
+        if let Some(i) = active.and_then(|id| self.ws_index(id)) {
+            self.active = i;
         }
-        self.workspaces.insert(index, ws);
-        if self.workspaces.len() > 1 && self.active >= index {
-            self.active += 1;
-        }
-        index
+        self.ws_index(id).unwrap_or(0)
     }
 
     fn close_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4929,9 +4976,11 @@ struct Animations {
     group_folds: Option<HashMap<usize, bool>>,
     /// Groups folding (true) or unfolding, by id.
     folding: HashMap<usize, (bool, usize, motion::Motion)>,
-    /// Each workspace row's height in the sidebar as last drawn, by
-    /// workspace id: how far a folding group's rows shrink.
-    row_heights: Rc<RefCell<HashMap<usize, Pixels>>>,
+    /// Each sidebar row's height as last drawn: how far a folding group's
+    /// rows shrink.
+    row_heights: Rc<RefCell<HashMap<workspace::Row, Pixels>>>,
+    /// Where those rows were, to glide them when they move.
+    row_tops: RefCell<sidebar::RowTops>,
 }
 
 /// A node of a split tree, by its pane's or split's id.
@@ -5058,7 +5107,7 @@ impl Render for AbroMux {
         }
         if !cx.has_active_drag() {
             self.tab_drop = None;
-            self.ws_drop = None;
+            self.end_row_drag(cx);
         }
         self.track_animations(cx);
         self.check_float(window, cx);
@@ -5164,11 +5213,9 @@ impl Render for AbroMux {
                     this.new_workspace_here(window, cx)
                 }),
             )
-            .on_action(
-                cx.listener(|this, _: &NewWorktreeWorkspace, window, cx| {
-                    this.toggle_palette(palette::Mode::NewWorktree, window, cx);
-                }),
-            )
+            .on_action(cx.listener(|this, _: &NewWorktreeWorkspace, window, cx| {
+                this.toggle_palette(palette::Mode::NewWorktree, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewFolderWorkspace, window, cx| {
                 this.prompt_new_folder_workspace(window, cx)
             }))
@@ -5207,6 +5254,8 @@ impl Render for AbroMux {
                     this.ungroup(g, cx)
                 }
             }))
+            .on_action(cx.listener(|this, _: &CollapseAllGroups, _, cx| this.fold_all(true, cx)))
+            .on_action(cx.listener(|this, _: &ExpandAllGroups, _, cx| this.fold_all(false, cx)))
             .on_action(cx.listener(|this, _: &ToggleGroup, _, cx| {
                 if let Some(g) = this.ws().group {
                     this.toggle_group(g, cx)
@@ -5497,7 +5546,17 @@ impl Render for AbroMux {
                 this.modifiers_changed(&ev.modifiers, w, cx)
             }))
             // Pressing a key while holding ⌘/⌃ means a shortcut, not a look at the hints.
-            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| this.set_hints(None, cx)))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.set_hints(None, cx);
+                // Escape lets go of a dragged row where it was.
+                if ev.keystroke.key == "escape"
+                    && this.drag_row.is_some()
+                    && cx.stop_active_drag(window)
+                {
+                    this.end_row_drag(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .when(self.resizing_sidebar, |d| d.cursor_col_resize())
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
@@ -5907,9 +5966,7 @@ fn server_command(args: &[String]) -> i32 {
             match abromux_server::tailnet::start(cfg, &socket) {
                 Ok(addrs) => {
                     for a in addrs {
-                        eprintln!(
-                            "abromux server: on the tailnet at {a}"
-                        );
+                        eprintln!("abromux server: on the tailnet at {a}");
                     }
                 }
                 Err(e) => {

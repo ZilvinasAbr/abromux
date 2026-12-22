@@ -457,6 +457,9 @@ pub struct Workspace {
     /// The id of the [`Group`] it's in. A group's workspaces sit together
     /// in the sidebar; [`tidy_groups`] keeps them so.
     pub group: Option<usize>,
+    /// Its place among the workspaces and groups beside it: lower is higher
+    /// up. [`tidy_groups`] numbers them.
+    pub rank: i64,
     /// Its folder, if it was made with one (`workspace.create`'s `folder`,
     /// as the workspace folders script does): `$ABROMUX_WORKSPACE_DIR` in its
     /// terminals, and where files and repos are looked for first.
@@ -830,6 +833,7 @@ impl Workspace {
             description: None,
             color: None,
             group: None,
+            rank: i64::MAX,
             home: None,
             env: Default::default(),
             host: None,
@@ -1217,8 +1221,9 @@ impl Workspace {
     }
 }
 
-/// Workspaces in a sidebar section: a header named `name` above the
-/// workspaces whose `group` is `id`, which can be folded away.
+/// A folder in the sidebar: a header named `name` above the workspaces whose
+/// `group` is `id` and the groups whose `parent` is, which can be folded
+/// away. Only a way to arrange workspaces: nothing on disk matches it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     pub id: usize,
@@ -1226,165 +1231,298 @@ pub struct Group {
     pub color: Option<u32>,
     pub collapsed: bool,
     /// The "Cleanup" group: workspaces whose folder is being cleaned up and
-    /// deleted. Always last in the sidebar.
+    /// deleted. Always last in the sidebar, and never in or around another.
     pub cleanup: bool,
+    /// The group it's in; None at the top level.
+    pub parent: Option<usize>,
+    /// Its place among what's beside it, as a workspace's `rank`.
+    pub rank: i64,
+}
+
+impl Group {
+    /// A new group in `parent`. Until it's [`place`]d it goes where the
+    /// first of the workspaces in it is.
+    pub fn new(id: usize, name: String, parent: Option<usize>) -> Self {
+        Self {
+            id,
+            name,
+            color: None,
+            collapsed: false,
+            cleanup: false,
+            parent,
+            rank: UNPLACED,
+        }
+    }
+}
+
+/// The rank of a group that goes where its first workspace is.
+pub const UNPLACED: i64 = i64::MIN;
+
+/// A row of the sidebar's tree, by its workspace's or group's id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Row {
+    Workspace(usize),
+    Group(usize),
+}
+
+/// A place in the sidebar's tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The first thing in a group (None: at the top level).
+    First(Option<usize>),
+    /// The last thing in a group, or at the top level (above the cleanup
+    /// group, which stays last).
+    Last(Option<usize>),
+    /// Right above a row, in the group that's in.
+    Before(Row),
+    /// Right below a row and all that's in it, in the group that's in.
+    After(Row),
 }
 
 /// The name the cleanup group gets.
 pub const CLEANUP_GROUP: &str = "Cleanup";
 
-/// Put each group's workspaces right after its first one, keeping every
-/// other order as it was, move the cleanup group to the end, and drop
-/// groups nobody is in.
+/// The ids of `group` and the groups around it, outermost first; empty for
+/// None.
+pub fn group_path(groups: &[Group], group: Option<usize>) -> Vec<usize> {
+    let mut path = vec![];
+    let mut next = group;
+    while let Some(g) = next.and_then(|id| groups.iter().find(|g| g.id == id)) {
+        // A loop can only come from a hand-edited session.
+        if path.contains(&g.id) {
+            break;
+        }
+        path.push(g.id);
+        next = g.parent;
+    }
+    path.reverse();
+    path
+}
+
+/// `group`'s name with those around it: `Work / API`.
+pub fn group_label(groups: &[Group], group: usize) -> String {
+    group_path(groups, Some(group))
+        .iter()
+        .filter_map(|id| groups.iter().find(|g| g.id == *id))
+        .map(|g| g.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Whether `w` is in `group`, or in a group somewhere inside it.
+pub fn in_group(groups: &[Group], w: &Workspace, group: usize) -> bool {
+    group_path(groups, w.group).contains(&group)
+}
+
+fn is_cleanup(groups: &[Group], group: Option<usize>) -> bool {
+    group.is_some_and(|id| groups.iter().any(|g| g.id == id && g.cleanup))
+}
+
+fn rank(ws: &[Workspace], groups: &[Group], row: Row) -> Option<i64> {
+    match row {
+        Row::Workspace(id) => ws.iter().find(|w| w.id == id).map(|w| w.rank),
+        Row::Group(id) => groups.iter().find(|g| g.id == id).map(|g| g.rank),
+    }
+}
+
+/// The group `row` is in.
+pub fn parent_of(ws: &[Workspace], groups: &[Group], row: Row) -> Option<usize> {
+    match row {
+        Row::Workspace(id) => ws.iter().find(|w| w.id == id)?.group,
+        Row::Group(id) => groups.iter().find(|g| g.id == id)?.parent,
+    }
+}
+
+/// What's right in group `parent` (None: at the top level), top to bottom.
+pub fn rows_in(ws: &[Workspace], groups: &[Group], parent: Option<usize>) -> Vec<Row> {
+    let mut rows: Vec<(bool, i64, Row)> = groups
+        .iter()
+        .filter(|g| g.parent == parent)
+        .map(|g| (g.cleanup, g.rank, Row::Group(g.id)))
+        .chain(
+            ws.iter()
+                .filter(|w| w.group == parent)
+                .map(|w| (false, w.rank, Row::Workspace(w.id))),
+        )
+        .collect();
+    rows.sort_by_key(|(cleanup, rank, _)| (*cleanup, *rank));
+    rows.into_iter().map(|(_, _, row)| row).collect()
+}
+
+/// The sidebar's whole tree, top to bottom: each row and how many groups
+/// it's in.
+pub fn tree(ws: &[Workspace], groups: &[Group]) -> Vec<(Row, usize)> {
+    fn walk(
+        ws: &[Workspace],
+        groups: &[Group],
+        parent: Option<usize>,
+        depth: usize,
+        out: &mut Vec<(Row, usize)>,
+    ) {
+        for row in rows_in(ws, groups, parent) {
+            out.push((row, depth));
+            if let Row::Group(id) = row {
+                walk(ws, groups, Some(id), depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(ws.len() + groups.len());
+    walk(ws, groups, None, 0, &mut out);
+    out
+}
+
+/// Put the workspaces in the order the sidebar's tree has them, and number
+/// its rows, leaving gaps for [`place`]. Mends groups in a loop or in one
+/// that's gone, keeps the cleanup group last at the top level, and drops it
+/// once it's empty. Other groups stay when they're empty.
 pub fn tidy_groups(ws: &mut Vec<Workspace>, groups: &mut Vec<Group>) {
+    groups.retain(|g| !g.cleanup || ws.iter().any(|w| w.group == Some(g.id)));
+    let ids: Vec<usize> = groups.iter().map(|g| g.id).collect();
+    let cleanup: Vec<usize> = groups.iter().filter(|g| g.cleanup).map(|g| g.id).collect();
+    for i in 0..groups.len() {
+        let g = &groups[i];
+        let lost = g.cleanup
+            || g.parent.is_some_and(|p| {
+                !ids.contains(&p)
+                    || cleanup.contains(&p)
+                    || group_path(groups, Some(p)).contains(&g.id)
+            });
+        if lost {
+            groups[i].parent = None;
+        }
+    }
     for w in ws.iter_mut() {
-        if w.group.is_some_and(|g| !groups.iter().any(|x| x.id == g)) {
+        if w.group.is_some_and(|g| !ids.contains(&g)) {
             w.group = None;
         }
     }
-    let mut out: Vec<Workspace> = Vec::with_capacity(ws.len());
-    let mut rest: Vec<Option<Workspace>> = ws.drain(..).map(Some).collect();
-    for i in 0..rest.len() {
-        let Some(w) = rest[i].take() else { continue };
-        let g = w.group;
-        out.push(w);
-        if let Some(g) = g {
-            for later in rest[i + 1..].iter_mut() {
-                if later.as_ref().is_some_and(|l| l.group == Some(g)) {
-                    out.push(later.take().unwrap());
+    for i in 0..groups.len() {
+        if groups[i].rank == UNPLACED {
+            let first = ws
+                .iter()
+                .filter(|w| in_group(groups, w, groups[i].id))
+                .map(|w| w.rank)
+                .min();
+            groups[i].rank = first.map_or(i64::MAX, |r| r.saturating_sub(1));
+        }
+    }
+    let mut at = std::collections::HashMap::new();
+    for (i, (row, _)) in tree(ws, groups).into_iter().enumerate() {
+        at.insert(row, 2 * i as i64);
+    }
+    for w in ws.iter_mut() {
+        w.rank = at.get(&Row::Workspace(w.id)).copied().unwrap_or(i64::MAX);
+    }
+    for g in groups.iter_mut() {
+        g.rank = at.get(&Row::Group(g.id)).copied().unwrap_or(i64::MAX);
+    }
+    ws.sort_by_key(|w| w.rank);
+}
+
+/// The group a row put at `to` is in.
+pub fn place_parent(ws: &[Workspace], groups: &[Group], to: Place) -> Option<usize> {
+    match to {
+        Place::First(g) | Place::Last(g) => g,
+        Place::Before(row) | Place::After(row) => parent_of(ws, groups, row),
+    }
+}
+
+/// Whether `row` can go to `to`. A group doesn't go in itself, in a group
+/// inside it or in the cleanup group, which itself stays where it is.
+pub fn fits(ws: &[Workspace], groups: &[Group], row: Row, to: Place) -> bool {
+    if let Place::Before(r) | Place::After(r) = to
+        && rank(ws, groups, r).is_none()
+    {
+        return false;
+    }
+    match row {
+        Row::Workspace(_) => true,
+        Row::Group(id) => {
+            let parent = place_parent(ws, groups, to);
+            !is_cleanup(groups, Some(id))
+                && !is_cleanup(groups, parent)
+                && !group_path(groups, parent).contains(&id)
+        }
+    }
+}
+
+/// Move `row`, with all that's in it, to `to`. Returns whether it could.
+pub fn place(ws: &mut Vec<Workspace>, groups: &mut Vec<Group>, row: Row, to: Place) -> bool {
+    if !fits(ws, groups, row, to) {
+        return false;
+    }
+    if to != Place::Before(row) && to != Place::After(row) {
+        let parent = place_parent(ws, groups, to);
+        let r = match to {
+            Place::First(_) => i64::MIN + 1,
+            Place::Last(_) => i64::MAX,
+            Place::Before(x) => rank(ws, groups, x).unwrap_or(0).saturating_sub(1),
+            Place::After(x) => rank(ws, groups, x).unwrap_or(0).saturating_add(1),
+        };
+        match row {
+            Row::Workspace(id) => {
+                if let Some(w) = ws.iter_mut().find(|w| w.id == id) {
+                    (w.group, w.rank) = (parent, r);
+                }
+            }
+            Row::Group(id) => {
+                if let Some(g) = groups.iter_mut().find(|g| g.id == id) {
+                    (g.parent, g.rank) = (parent, r);
                 }
             }
         }
     }
-    // The cleanup group goes last, below everything else.
-    let cleanup: Vec<usize> = groups.iter().filter(|g| g.cleanup).map(|g| g.id).collect();
-    let (mut rest, last): (Vec<Workspace>, Vec<Workspace>) = out
-        .into_iter()
-        .partition(|w| !w.group.is_some_and(|g| cleanup.contains(&g)));
-    rest.extend(last);
-    *ws = rest;
-    groups.retain(|g| ws.iter().any(|w| w.group == Some(g.id)));
-}
-
-/// The indexes `[start, end)` of the workspaces in group `group`
-/// (contiguous after [`tidy_groups`]).
-pub fn group_span(ws: &[Workspace], group: usize) -> Option<(usize, usize)> {
-    let start = ws.iter().position(|w| w.group == Some(group))?;
-    let len = ws[start..]
-        .iter()
-        .take_while(|w| w.group == Some(group))
-        .count();
-    Some((start, start + len))
-}
-
-/// Move workspace `from` so it sits at `to` (an index into the list
-/// without it), in group `group`. Returns its new index.
-pub fn move_workspace(
-    ws: &mut Vec<Workspace>,
-    groups: &mut Vec<Group>,
-    from: usize,
-    to: usize,
-    group: Option<usize>,
-) -> usize {
-    let mut w = ws.remove(from);
-    w.group = group;
-    let id = w.id;
-    ws.insert(to.min(ws.len()), w);
-    tidy_groups(ws, groups);
-    ws.iter().position(|w| w.id == id).expect("still there")
-}
-
-/// Where [`move_group`] takes a group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GroupMove {
-    Up,
-    Down,
-    Top,
-    Bottom,
-}
-
-/// The sidebar's units around group `group`: how many come before it, and
-/// how many in all, not counting it or the cleanup group. A unit is a
-/// whole group or one ungrouped workspace.
-fn group_units(ws: &[Workspace], groups: &[Group], group: usize) -> (Vec<usize>, usize) {
-    let cleanup = |w: &Workspace| {
-        w.group
-            .is_some_and(|g| groups.iter().any(|x| x.id == g && x.cleanup))
-    };
-    // Each unit's first index, in `ws` without the group.
-    let mut starts = vec![];
-    let mut at = 0;
-    let mut i = 0;
-    while i < ws.len() {
-        let w = &ws[i];
-        let len = match w.group {
-            Some(g) => ws[i..].iter().take_while(|x| x.group == Some(g)).count(),
-            None => 1,
-        };
-        if w.group != Some(group) {
-            if cleanup(w) {
-                break;
-            }
-            starts.push(at);
-            at += len;
-        }
-        i += len;
-    }
-    let before = ws
-        .iter()
-        .position(|w| w.group == Some(group))
-        .map_or(0, |s| starts.iter().filter(|&&u| u < s).count());
-    (starts, before)
-}
-
-/// Whether group `group` can move up and down: never the cleanup group,
-/// and never below it.
-pub fn group_can_move(ws: &[Workspace], groups: &[Group], group: usize) -> (bool, bool) {
-    if groups.iter().any(|g| g.id == group && g.cleanup) || group_span(ws, group).is_none() {
-        return (false, false);
-    }
-    let (units, before) = group_units(ws, groups, group);
-    (before > 0, before < units.len())
-}
-
-/// Move group `group` as a block past one neighbor (a workspace or a whole
-/// group), or to the top or bottom of the list (above the cleanup group,
-/// which stays last). Returns whether it moved.
-pub fn move_group(
-    ws: &mut Vec<Workspace>,
-    groups: &mut Vec<Group>,
-    group: usize,
-    to: GroupMove,
-) -> bool {
-    let (up, down) = group_can_move(ws, groups, group);
-    let ok = match to {
-        GroupMove::Up | GroupMove::Top => up,
-        GroupMove::Down | GroupMove::Bottom => down,
-    };
-    if !ok {
-        return false;
-    }
-    let (units, before) = group_units(ws, groups, group);
-    let (start, end) = group_span(ws, group).expect("can move");
-    let block: Vec<Workspace> = ws.drain(start..end).collect();
-    let unit = match to {
-        GroupMove::Up => before - 1,
-        GroupMove::Down => before + 1,
-        GroupMove::Top => 0,
-        GroupMove::Bottom => units.len(),
-    };
-    // Past the last unit is the cleanup group's start, or the end.
-    let at = units.get(unit).copied().unwrap_or_else(|| {
-        ws.iter()
-            .position(|w| {
-                w.group
-                    .is_some_and(|g| groups.iter().any(|x| x.id == g && x.cleanup))
-            })
-            .unwrap_or(ws.len())
-    });
-    ws.splice(at..at, block);
     tidy_groups(ws, groups);
     true
+}
+
+/// The place in its own group that puts workspace `id` at `index` of the
+/// workspaces, or as near as its group allows.
+pub fn place_at(ws: &[Workspace], groups: &[Group], id: usize, index: usize) -> Place {
+    let group = parent_of(ws, groups, Row::Workspace(id));
+    let depth = group_path(groups, group).len();
+    index
+        .checked_sub(1)
+        .and_then(|i| ws.iter().filter(|w| w.id != id).nth(i))
+        .and_then(|above| {
+            let path = group_path(groups, above.group);
+            match path.get(depth) {
+                Some(&g) if group.is_none() || path.contains(&group?) => Some(Row::Group(g)),
+                _ if above.group == group => Some(Row::Workspace(above.id)),
+                _ => None,
+            }
+        })
+        .map_or(Place::First(group), Place::After)
+}
+
+/// Dissolve group `group`: what's in it takes its place.
+pub fn dissolve(ws: &mut Vec<Workspace>, groups: &mut Vec<Group>, group: usize) {
+    for row in rows_in(ws, groups, Some(group)) {
+        place(ws, groups, row, Place::Before(Row::Group(group)));
+    }
+    groups.retain(|g| g.id != group);
+    tidy_groups(ws, groups);
+}
+
+/// Where moving `row` one up or down takes it: past what's beside it, or,
+/// for a workspace at its group's edge, out of the group. None if it can't.
+pub fn nudged(ws: &[Workspace], groups: &[Group], row: Row, down: bool) -> Option<Place> {
+    let parent = parent_of(ws, groups, row);
+    let rows = rows_in(ws, groups, parent);
+    let at = rows.iter().position(|r| *r == row)?;
+    let next = if down {
+        Some(at + 1)
+    } else {
+        at.checked_sub(1)
+    };
+    let place = if down { Place::After } else { Place::Before };
+    let to = match next.and_then(|i| rows.get(i)) {
+        Some(Row::Group(g)) if is_cleanup(groups, Some(*g)) => return None,
+        Some(r) => place(*r),
+        None if matches!(row, Row::Workspace(_)) => place(Row::Group(parent?)),
+        None => return None,
+    };
+    fits(ws, groups, row, to).then_some(to)
 }
 
 /// What's checked out where `dir` is.
@@ -1797,125 +1935,148 @@ mod tests {
             .map(|(i, g)| {
                 let mut w = Workspace::new(i, None, Node::Leaf(pane(i)), i);
                 w.group = *g;
+                w.rank = 2 * i as i64;
                 w
             })
             .collect()
     }
-    fn order(ws: &[Workspace]) -> Vec<(usize, Option<usize>)> {
-        ws.iter().map(|w| (w.id, w.group)).collect()
-    }
     fn group(id: usize) -> Group {
+        Group::new(id, format!("g{id}"), None)
+    }
+    fn inside(id: usize, parent: usize) -> Group {
+        Group::new(id, format!("g{id}"), Some(parent))
+    }
+    fn cleanup(id: usize) -> Group {
         Group {
-            id,
-            name: format!("g{id}"),
-            color: None,
-            collapsed: false,
-            cleanup: false,
+            cleanup: true,
+            ..group(id)
         }
     }
+    /// The tree as text: `7[0 8[] 1] 2`.
+    fn show(ws: &[Workspace], groups: &[Group]) -> String {
+        fn list(ws: &[Workspace], groups: &[Group], parent: Option<usize>) -> String {
+            let rows: Vec<String> = rows_in(ws, groups, parent)
+                .into_iter()
+                .map(|r| match r {
+                    Row::Workspace(id) => id.to_string(),
+                    Row::Group(id) => format!("{id}[{}]", list(ws, groups, Some(id))),
+                })
+                .collect();
+            rows.join(" ")
+        }
+        // The list is always the tree's workspaces, in order.
+        let flat: Vec<Row> = tree(ws, groups)
+            .into_iter()
+            .map(|(r, _)| r)
+            .filter(|r| matches!(r, Row::Workspace(_)))
+            .collect();
+        let ids: Vec<Row> = ws.iter().map(|w| Row::Workspace(w.id)).collect();
+        assert_eq!(flat, ids);
+        list(ws, groups, None)
+    }
+    use Row::{Group as G, Workspace as W};
 
     #[test]
-    fn cleanup_group_stays_last() {
-        let mut groups = vec![
-            group(7),
-            Group {
-                cleanup: true,
-                ..group(8)
-            },
-        ];
-        let mut ws = wss(&[Some(8), None, Some(7), Some(8), None]);
+    fn tidying_lays_out_the_tree() {
+        // 7 holds 8, which holds 9; 5 isn't a group.
+        let mut groups = vec![inside(9, 8), inside(8, 7), group(7), cleanup(6)];
+        let mut ws = wss(&[Some(6), Some(7), None, Some(9), Some(7), Some(8), Some(5)]);
         tidy_groups(&mut ws, &mut groups);
-        assert_eq!(
-            order(&ws),
-            [
-                (1, None),
-                (2, Some(7)),
-                (4, None),
-                (0, Some(8)),
-                (3, Some(8))
-            ]
-        );
-        // Dropping a workspace below it puts it back above.
-        let at = move_workspace(&mut ws, &mut groups, 0, 4, None);
-        assert_eq!(at, 2);
-        assert_eq!(order(&ws)[3..], [(0, Some(8)), (3, Some(8))]);
-    }
-
-    #[test]
-    fn groups_stay_together() {
-        let mut groups = vec![group(7), group(8)];
-        let mut ws = wss(&[Some(7), None, Some(7), Some(9)]);
+        assert_eq!(show(&ws, &groups), "7[1 8[9[3] 5] 4] 2 6 6[0]");
+        assert_eq!(group_path(&groups, Some(9)), [7, 8, 9]);
+        let before = (show(&ws, &groups), groups.clone());
         tidy_groups(&mut ws, &mut groups);
-        assert_eq!(
-            order(&ws),
-            [(0, Some(7)), (2, Some(7)), (1, None), (3, None)],
-            "members follow the first; an unknown group is dropped"
-        );
-        assert_eq!(groups, [group(7)], "and so is one nobody's in");
-        assert_eq!(group_span(&ws, 7), Some((0, 2)));
-        assert_eq!(group_span(&ws, 8), None);
+        assert_eq!((show(&ws, &groups), groups.clone()), before, "settled");
     }
 
     #[test]
-    fn moving_in_and_out_of_groups() {
-        let mut groups = vec![group(7)];
-        let mut ws = wss(&[None, Some(7), Some(7), None]);
-        // Into the group, at its end.
-        assert_eq!(move_workspace(&mut ws, &mut groups, 3, 3, Some(7)), 3);
-        assert_eq!(
-            order(&ws),
-            [(0, None), (1, Some(7)), (2, Some(7)), (3, Some(7))]
-        );
-        // Out of it, above it.
-        assert_eq!(move_workspace(&mut ws, &mut groups, 2, 0, None), 0);
-        assert_eq!(
-            order(&ws),
-            [(2, None), (0, None), (1, Some(7)), (3, Some(7))]
-        );
-        // A grouped one dropped among ungrouped ones is pulled back to its group.
-        assert_eq!(move_workspace(&mut ws, &mut groups, 3, 0, Some(7)), 0);
-        assert_eq!(
-            order(&ws),
-            [(3, Some(7)), (1, Some(7)), (2, None), (0, None)]
-        );
+    fn broken_nesting_is_mended() {
+        let mut groups = vec![inside(7, 8), inside(8, 7), inside(9, 99)];
+        let mut ws = wss(&[Some(7), Some(8), Some(9)]);
+        tidy_groups(&mut ws, &mut groups);
+        assert_eq!(show(&ws, &groups), "7[0 8[1]] 9[2]");
     }
 
     #[test]
-    fn moving_groups() {
-        let mut groups = vec![
-            group(7),
-            group(8),
-            Group {
-                cleanup: true,
-                ..group(9)
-            },
-        ];
-        // 0 | [1 2]=7 | 3 | [4]=8 | [5]=cleanup
-        let mut ws = wss(&[None, Some(7), Some(7), None, Some(8), Some(9)]);
-        assert_eq!(group_can_move(&ws, &groups, 7), (true, true));
-        assert_eq!(group_can_move(&ws, &groups, 8), (true, false));
-        assert_eq!(group_can_move(&ws, &groups, 9), (false, false));
+    fn empty_groups_keep_their_place() {
+        let mut groups = vec![group(7), inside(8, 7), cleanup(9)];
+        let mut ws = wss(&[None, Some(8), None, Some(9)]);
+        tidy_groups(&mut ws, &mut groups);
+        assert_eq!(show(&ws, &groups), "0 7[8[1]] 2 9[3]");
+        assert!(place(&mut ws, &mut groups, W(1), Place::First(None)));
+        assert_eq!(show(&ws, &groups), "1 0 7[8[]] 2 9[3]");
+        assert!(place(&mut ws, &mut groups, W(3), Place::After(G(7))));
+        assert_eq!(show(&ws, &groups), "1 0 7[8[]] 3 2", "cleanup goes");
+        ws.remove(1);
+        tidy_groups(&mut ws, &mut groups);
+        assert_eq!(show(&ws, &groups), "1 7[8[]] 3 2");
+        assert!(place(&mut ws, &mut groups, G(8), Place::Last(None)));
+        assert!(place(&mut ws, &mut groups, G(7), Place::Last(Some(8))));
+        assert_eq!(show(&ws, &groups), "1 3 2 8[7[]]");
+    }
 
-        assert!(move_group(&mut ws, &mut groups, 7, GroupMove::Down));
-        let ids = |ws: &[Workspace]| ws.iter().map(|w| w.id).collect::<Vec<_>>();
-        assert_eq!(ids(&ws), [0, 3, 1, 2, 4, 5], "past one workspace");
-        assert!(move_group(&mut ws, &mut groups, 7, GroupMove::Down));
-        assert_eq!(ids(&ws), [0, 3, 4, 1, 2, 5], "past a whole group");
-        assert!(!move_group(&mut ws, &mut groups, 7, GroupMove::Down));
-        assert!(move_group(&mut ws, &mut groups, 7, GroupMove::Top));
-        assert_eq!(ids(&ws), [1, 2, 0, 3, 4, 5]);
-        assert!(!move_group(&mut ws, &mut groups, 7, GroupMove::Up));
-        assert!(move_group(&mut ws, &mut groups, 7, GroupMove::Bottom));
-        assert_eq!(ids(&ws), [0, 3, 4, 1, 2, 5], "above the cleanup group");
-        assert!(move_group(&mut ws, &mut groups, 7, GroupMove::Up));
-        assert_eq!(ids(&ws), [0, 3, 1, 2, 4, 5]);
-        assert!(!move_group(&mut ws, &mut groups, 9, GroupMove::Top));
+    #[test]
+    fn placing_rows() {
+        let mut groups = vec![group(7), group(8), cleanup(9)];
+        let mut ws = wss(&[Some(7), Some(7), None, Some(8), Some(9)]);
+        tidy_groups(&mut ws, &mut groups);
+        let mut go = |row, to| {
+            let ok = place(&mut ws, &mut groups, row, to);
+            (ok, show(&ws, &groups))
+        };
+        let t = |s: &str| (true, s.to_string());
+        assert_eq!(go(G(8), Place::After(W(0))), t("7[0 8[3] 1] 2 9[4]"));
+        let no = (false, "7[0 8[3] 1] 2 9[4]".to_string());
+        assert_eq!(go(G(7), Place::First(Some(8))), no);
+        assert_eq!(go(G(7), Place::Before(W(3))), no);
+        assert_eq!(go(G(7), Place::Last(Some(9))), no);
+        assert_eq!(go(G(9), Place::First(None)), no);
+        assert_eq!(go(W(2), Place::After(W(77))), no);
+        assert_eq!(go(W(3), Place::After(W(3))), t("7[0 8[3] 1] 2 9[4]"));
+        assert_eq!(go(W(2), Place::Before(G(8))), t("7[0 2 8[3] 1] 9[4]"));
+        assert_eq!(go(W(3), Place::Last(None)), t("7[0 2 8[] 1] 3 9[4]"));
+        assert_eq!(go(W(0), Place::Last(Some(8))), t("7[2 8[0] 1] 3 9[4]"));
+        assert_eq!(go(G(7), Place::Last(None)), t("3 7[2 8[0] 1] 9[4]"));
+        assert_eq!(go(W(3), Place::After(G(9))), t("7[2 8[0] 1] 3 9[4]"));
+        dissolve(&mut ws, &mut groups, 7);
+        assert_eq!(show(&ws, &groups), "2 8[0] 1 3 9[4]");
+    }
 
-        // Without a cleanup group, the bottom is the end.
-        let mut groups = vec![group(7)];
-        let mut ws = wss(&[Some(7), None, None]);
-        assert!(move_group(&mut ws, &mut groups, 7, GroupMove::Bottom));
-        assert_eq!(ids(&ws), [1, 2, 0]);
+    #[test]
+    fn nudging_rows() {
+        let mut groups = vec![group(7), inside(8, 7), cleanup(9)];
+        let mut ws = wss(&[Some(7), Some(8), None, Some(9)]);
+        tidy_groups(&mut ws, &mut groups);
+        let mut go = |row, down| {
+            let to = nudged(&ws, &groups, row, down)?;
+            assert!(place(&mut ws, &mut groups, row, to));
+            Some(show(&ws, &groups))
+        };
+        assert_eq!(go(W(0), true).unwrap(), "7[8[1] 0] 2 9[3]", "past 8");
+        assert_eq!(go(G(8), true).unwrap(), "7[0 8[1]] 2 9[3]");
+        assert_eq!(go(G(8), true), None, "groups stay in theirs");
+        assert_eq!(go(W(1), true).unwrap(), "7[0 8[] 1] 2 9[3]", "out of 8");
+        assert_eq!(go(W(1), true).unwrap(), "7[0 8[]] 1 2 9[3]");
+        assert_eq!(go(W(1), false).unwrap(), "1 7[0 8[]] 2 9[3]", "past 7");
+        assert_eq!(go(W(1), false), None);
+        assert_eq!(go(W(2), true), None, "not below cleanup");
+        assert_eq!(go(G(9), false), None);
+    }
+
+    #[test]
+    fn placing_by_index() {
+        let mut groups = vec![group(7), inside(8, 7)];
+        let mut ws = wss(&[None, Some(7), Some(8), Some(7), None]);
+        tidy_groups(&mut ws, &mut groups);
+        assert_eq!(show(&ws, &groups), "0 7[1 8[2] 3] 4");
+        let at = |id, i| place_at(&ws, &groups, id, i);
+        assert_eq!(at(4, 0), Place::First(None));
+        assert_eq!(at(4, 1), Place::After(W(0)));
+        assert_eq!(at(4, 2), Place::After(G(7)));
+        assert_eq!(at(1, 0), Place::First(Some(7)));
+        assert_eq!(at(1, 2), Place::After(G(8)));
+        assert_eq!(at(1, 3), Place::After(W(3)));
+        assert_eq!(at(2, 4), Place::First(Some(8)));
     }
 
     #[test]

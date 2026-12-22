@@ -13,7 +13,7 @@
 
 use crate::{
     AbroMux,
-    workspace::{Group, Node, Surface, Workspace},
+    workspace::{self, Group, Node, Surface, Workspace},
 };
 pub use abromux_core::session::*;
 use gpui::{App, Axis, Bounds, Context, Pixels, Window, point, px, size};
@@ -226,6 +226,7 @@ impl AbroMux {
                         })
                     })
                     .collect(),
+                row: Some(ws.rank),
                 group: ws
                     .group
                     .and_then(|g| self.groups.iter().position(|x| x.id == g)),
@@ -313,6 +314,10 @@ impl AbroMux {
                     color: g.color,
                     collapsed: g.collapsed,
                     cleanup: g.cleanup,
+                    parent: g
+                        .parent
+                        .and_then(|p| self.groups.iter().position(|x| x.id == p)),
+                    row: Some(g.rank),
                 })
                 .collect(),
             placements: self.placements.list(),
@@ -487,7 +492,19 @@ impl AbroMux {
             }
         };
         // A saved group still on screen is joined again: the group of an
-        // open workspace restored from it, or else one of the same name.
+        // open workspace restored from it, or else one of the same name in
+        // groups of the same names.
+        let saved_label = |g: usize| {
+            let (mut names, mut next) = (vec![], Some(g));
+            while let Some(g) = next.and_then(|i| saved.groups.get(i))
+                && names.len() < saved.groups.len()
+            {
+                names.push(g.name.as_str());
+                next = g.parent;
+            }
+            names.reverse();
+            names.join(" / ")
+        };
         let reuse: Vec<Option<usize>> = (0..saved.groups.len())
             .map(|g| {
                 let from_member = launch_ids.as_ref().and_then(|ids| {
@@ -500,13 +517,15 @@ impl AbroMux {
                         .and_then(|i| self.workspaces[i].group)
                 });
                 from_member.or_else(|| {
+                    let label = saved_label(g);
                     self.groups
                         .iter()
-                        .find(|x| x.name == saved.groups[g].name)
+                        .find(|x| workspace::group_label(&self.groups, x.id) == label)
                         .map(|x| x.id)
                 })
             })
             .collect();
+        let had: Vec<usize> = self.groups.iter().map(|g| g.id).collect();
         let group_ids = self.new_groups(&saved.groups, |g| reuse[g]);
         let states: Vec<WorkspaceState> = wanted
             .iter()
@@ -514,6 +533,14 @@ impl AbroMux {
             .collect();
         let first = self.workspaces.len();
         let ids = self.add_workspaces(states, &group_ids, window, cx);
+        // Only the groups those are in come back with them.
+        let used: Vec<usize> = self
+            .workspaces
+            .iter()
+            .flat_map(|w| workspace::group_path(&self.groups, w.group))
+            .collect();
+        self.groups
+            .retain(|g| had.contains(&g.id) || used.contains(&g.id));
         if from_launch && let Some((_, launch)) = &mut self.launch_session {
             for (&i, id) in wanted.iter().zip(&ids) {
                 launch[i] = *id;
@@ -535,29 +562,51 @@ impl AbroMux {
         added
     }
 
+    /// A rank below every row there is.
+    fn rows_end(&self) -> i64 {
+        let ranks = self.workspaces.iter().map(|w| w.rank);
+        ranks
+            .chain(self.groups.iter().map(|g| g.rank))
+            .max()
+            .map_or(0, |r| r.saturating_add(2))
+    }
+
     /// An id for each saved group: `reuse`'s, or a new group.
     fn new_groups(
         &mut self,
         groups: &[GroupState],
         reuse: impl Fn(usize) -> Option<usize>,
     ) -> Vec<usize> {
-        groups
+        let base = self.rows_end();
+        self.restored_from = base;
+        let mut made = vec![];
+        let ids: Vec<usize> = groups
             .iter()
             .enumerate()
             .map(|(i, g)| {
                 reuse(i).unwrap_or_else(|| {
                     self.next_group += 1;
                     self.groups.push(Group {
-                        id: self.next_group,
-                        name: g.name.clone(),
                         color: g.color,
                         collapsed: g.collapsed,
                         cleanup: g.cleanup,
+                        rank: g
+                            .row
+                            .map_or(workspace::UNPLACED, |r| base.saturating_add(r)),
+                        ..Group::new(self.next_group, g.name.clone(), None)
                     });
+                    made.push((self.next_group, g.parent));
                     self.next_group
                 })
             })
-            .collect()
+            .collect();
+        // Once they all have ids.
+        for (id, parent) in made {
+            if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+                g.parent = parent.and_then(|p| ids.get(p).copied());
+            }
+        }
+        ids
     }
 
     /// Build the saved workspaces after the open ones, each saved group in
@@ -582,6 +631,12 @@ impl AbroMux {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Option<usize>> {
+        // Where `new_groups` put their groups, or below everything.
+        let base = if group_ids.is_empty() {
+            self.rows_end()
+        } else {
+            self.restored_from
+        };
         // Held shells keep their surface numbers: leave those free.
         for ws in &states {
             self.next_surface = self.next_surface.max(ws.root.max_surface());
@@ -604,7 +659,7 @@ impl AbroMux {
             .next_ws
             .max(keep.iter().flatten().copied().max().unwrap_or(0));
         let mut ids = vec![];
-        for (state, keep) in states.into_iter().zip(keep) {
+        for (at, (state, keep)) in states.into_iter().zip(keep).enumerate() {
             let id = keep.unwrap_or_else(|| {
                 self.next_ws += 1;
                 self.next_ws
@@ -745,6 +800,7 @@ impl AbroMux {
                 }
             }
             ws.group = state.group.and_then(|g| group_ids.get(g).copied());
+            ws.rank = base.saturating_add(state.row.unwrap_or(2 * at as i64));
             self.workspaces.push(ws);
             ids.push(Some(id));
         }

@@ -4,8 +4,9 @@
 //! outside a browser).
 
 use crate::{
-    About, CloseTab, CloseWorkspace, CommandPalette, EditDescription, FlashPane, FocusAddressBar,
-    FocusDown, FocusLeft, FocusRight, FocusUp, GroupByFolder, JumpToUnread, LastPane,
+    About, CloseTab, CloseWorkspace, CollapseAllGroups, CommandPalette, EditDescription,
+    ExpandAllGroups, FlashPane, FocusAddressBar, FocusDown, FocusLeft, FocusRight, FocusUp,
+    GroupByFolder, JumpToUnread, LastPane,
     MarkOldestUnreadAndJumpNext, MoveWorkspaceDown, MoveWorkspaceUp, NavigateBack, NavigateForward,
     NewBrowser, NewClaudeChat, NewFolderWorkspace, NewGroup, NewTerminal, NewWorkspace,
     NewWorktreeWorkspace, NextTab, NextWorkspace, OpenConfig, OpenInitLua, OpenSettings, PrevTab, PrevWorkspace, Quit,
@@ -246,6 +247,8 @@ pub fn set_menus(cx: &mut App) {
                         MenuItem::action("New Group from Workspace", NewGroup),
                         MenuItem::action("Group Workspaces by Folder", GroupByFolder),
                         MenuItem::action("Collapse or Expand Group", ToggleGroup),
+                        MenuItem::action("Collapse All Groups", CollapseAllGroups),
+                        MenuItem::action("Expand All Groups", ExpandAllGroups),
                         MenuItem::action("Ungroup Workspaces", Ungroup),
                     ],
                 }),

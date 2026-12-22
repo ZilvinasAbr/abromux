@@ -19,6 +19,8 @@ pub enum Kind {
     Sidebar,
     /// A sidebar group's rows folding away or back.
     Group,
+    /// Sidebar rows gliding to where they were moved.
+    Glide,
     /// A new pane fading in.
     PaneIn,
     /// A split opening or a pane closing: the divider gliding.
@@ -37,6 +39,7 @@ impl Kind {
             Kind::Sidebar | Kind::Group => 160,
             Kind::PaneIn => 140,
             Kind::Split => 180,
+            Kind::Glide => 200,
             Kind::CopyShine => 450,
             Kind::Pulse => 700,
         }

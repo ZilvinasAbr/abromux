@@ -87,6 +87,10 @@ pub const ACTIONS: &[Act] = {
         "groupWorkspacesByServer", Some("Group Workspaces by Server"), GroupByServer, [(None, [])];
         "ungroupWorkspaces", Some("Ungroup Workspaces"), Ungroup, [(None, [])];
         "toggleWorkspaceGroup", Some("Collapse or Expand Group"), ToggleGroup, [(None, [])];
+        "collapseAllGroups", Some("Collapse All Groups"), CollapseAllGroups,
+            [(None, ["ctrl-cmd-up"])];
+        "expandAllGroups", Some("Expand All Groups"), ExpandAllGroups,
+            [(None, ["ctrl-cmd-down"])];
         "reopenPreviousSession", Some("Reopen Previous Session"), ReopenSession,
             [(None, ["cmd-shift-o"])];
         "checkForUpdates", Some("Check for Updates"), update::CheckForUpdates, [(None, [])];
@@ -246,6 +250,8 @@ pub const LINUX: &[(&str, Keys)] = &[
     ("startTask", &[(None, &["ctrl-alt-shift-n"])]),
     ("renameWorkspace", &[(None, &["ctrl-alt-r"])]),
     ("editWorkspaceDescription", &[(None, &["ctrl-alt-e"])]),
+    ("collapseAllGroups", &[(None, &["ctrl-alt-shift-up"])]),
+    ("expandAllGroups", &[(None, &["ctrl-alt-shift-down"])]),
     ("reopenPreviousSession", &[(None, &["ctrl-alt-o"])]),
     ("nextWorkspace", &[(None, &["ctrl-alt-pagedown", "ctrl-alt-]"])]),
     ("previousWorkspace", &[(None, &["ctrl-alt-pageup", "ctrl-alt-["])]),

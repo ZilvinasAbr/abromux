@@ -149,13 +149,9 @@ impl AbroMux {
             active: 0,
         };
         let focused = pane.id;
-        let mut ws = Workspace::new(ws_id, name, Node::Leaf(pane), focused);
-        let (index, group) = self.new_workspace_slot(cx);
-        ws.group = group;
-        let index = self.insert_workspace(index, ws);
-        if let Some(g) = self.groups.iter_mut().find(|g| Some(g.id) == group) {
-            g.collapsed = false;
-        }
+        let ws = Workspace::new(ws_id, name, Node::Leaf(pane), focused);
+        let to = self.new_workspace_slot(cx);
+        let index = self.insert_workspace(to, ws);
         // By owner: inserting may have shifted the source workspace along.
         let from = self.workspaces.iter().position(|w| {
             w.id != ws_id && (w.is_pinned(id) || w.status.iter().any(|s| s.owner == Some(id)))
