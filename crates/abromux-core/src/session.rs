@@ -108,6 +108,13 @@ pub struct GroupState {
     pub collapsed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleanup: bool,
+    /// Index into the session's `groups` of the one it's in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<usize>,
+    /// Its place in the sidebar, as a workspace's `row`. A session from
+    /// before groups had one puts each where its first workspace is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<i64>,
 }
 
 fn yes() -> bool {
@@ -157,6 +164,10 @@ pub struct WorkspaceState {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<u32>,
+    /// Its place in the sidebar among workspaces and groups: lower is
+    /// higher up. Without one they're in the order they're listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<i64>,
     /// Index into the session's `groups`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<usize>,
@@ -493,6 +504,7 @@ mod tests {
                 name_surface: None,
                 description: Some("Ship it\n- build".into()),
                 color: Some(0x1565c0),
+                row: Some(2),
                 group: Some(0),
                 home: Some("/tmp/ws".into()),
                 env: Default::default(),
@@ -600,6 +612,8 @@ mod tests {
                 color: None,
                 collapsed: true,
                 cleanup: false,
+                parent: None,
+                row: Some(0),
             }],
             placements: vec![Placement {
                 screens: "0,0,1512x982".into(),

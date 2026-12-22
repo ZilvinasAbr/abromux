@@ -456,12 +456,8 @@ impl AbroMux {
         let mut ws = Workspace::new(id, Some(display_name), Node::Leaf(pane), focused);
         ws.home = Some(prep.folder);
         ws.env = env;
-        let (index, group) = self.new_workspace_slot(cx);
-        ws.group = group;
-        let index = self.insert_workspace(index, ws);
-        if let Some(g) = self.groups.iter_mut().find(|g| Some(g.id) == group) {
-            g.collapsed = false;
-        }
+        let to = self.new_workspace_slot(cx);
+        let index = self.insert_workspace(to, ws);
         self.select_workspace(index, window, cx);
 
         // Open/pin detected GitLab MR or Jira ticket in a split beside the agent.

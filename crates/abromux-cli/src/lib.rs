@@ -54,9 +54,11 @@ Commands:
   reorder-workspace [--workspace <ref>] (--index <n> | --before <ref> | --after <ref>) [--dry-run]
   reorder-workspaces --order <ref>,<ref>,... [--dry-run]     (unnamed ones follow in their order)
   group list
-  group create [--workspace <ref>] [--name <title>]          (a sidebar group holding the workspace)
+  group create [--workspace <ref>] [--name <title>]          (a sidebar group holding the workspace, in the group it was in)
+  group create --empty [--name <title>] [--parent <ref>]      (one with nothing in it yet)
   group add --group <ref> [--workspace <ref>]
   group remove [--workspace <ref>]
+  group move --group <ref> [--parent <ref>]                  (into another group, with all that's in it; default: the top level)
   group rename|color|collapse|expand|ungroup [--group <ref>] [<title>|<color>]   (default: the workspace's group)
   group by-folder                                            (group ungrouped workspaces that share a repo/folder)
   group by-server                                            (group ungrouped workspaces on other machines, one per server)
@@ -284,6 +286,7 @@ const SWITCHES: &[&str] = &[
     "compact",
     "exact",
     "dry-run",
+    "empty",
     "force",
     "closed",
     "all-read",
@@ -856,6 +859,7 @@ fn dispatch(
                 "create" => "group.create",
                 "add" => "group.add",
                 "remove" => "group.remove",
+                "move" => "group.move",
                 "by-folder" => "group.by_folder",
                 "by-server" => "group.by_server",
                 "rename" | "color" | "collapse" | "expand" | "ungroup" => {
@@ -2165,8 +2169,12 @@ fn group_line(g: &Value) -> String {
     } else {
         ""
     };
+    let parent = match g["parent"].as_str() {
+        Some(p) => format!("  [in {p}]"),
+        None => String::new(),
+    };
     format!(
-        "{}  {}  {}{folded}",
+        "{}  {}  {}{parent}{folded}",
         s(&g["ref"]),
         s(&g["name"]),
         ws.join(",")

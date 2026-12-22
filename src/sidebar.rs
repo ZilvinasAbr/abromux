@@ -5,7 +5,9 @@
 //! (`settings::SidebarSettings`), cmux's names for the same things.
 
 use crate::{
-    AbroMux, Hints, SIDEBAR_WIDTH, TITLEBAR_H, focus_selected, hint_pill, one_line,
+    AbroMux, Hints, SIDEBAR_WIDTH, TITLEBAR_H, focus_selected, hint_pill,
+    motion::Motion,
+    one_line,
     paths::tilde,
     pins::DIGITS,
     select_all_on_double_click,
@@ -13,7 +15,7 @@ use crate::{
     shortcut_digit,
     theme::*,
     titlebar,
-    workspace::{self, Group, GroupMove, Workspace, group_span},
+    workspace::{self, Group, Place, Row, Workspace},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -23,12 +25,16 @@ use gpui_component::{
     notification::Notification,
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
-/// How far a group's workspaces sit in from the sidebar's edge.
-const GROUP_INDENT: f32 = 18.;
+/// How far what's in a group sits in from the group's header.
+const GROUP_INDENT: f32 = 12.;
+/// Groups nested deeper than this sit no further in, so rows keep room.
+const MAX_INDENTS: usize = 8;
 /// A workspace title's line height (unzoomed), which its rename field
 /// matches so the row keeps its height while renaming.
 const TITLE_LINE: f32 = 20.;
@@ -44,17 +50,135 @@ fn ease_out_cubic(t: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
 
-/// A sidebar row that fades its hover look in and out.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HoverRow {
-    Workspace(usize),
-    Group(usize),
+/// How far in from the sidebar's edge a row in `depth` groups sits.
+fn indent(depth: usize) -> Pixels {
+    px(8. + GROUP_INDENT * depth.min(MAX_INDENTS) as f32)
+}
+
+/// Near the list's top or bottom edge a drag scrolls it: how near.
+const SCROLL_EDGE: f32 = 36.;
+/// How long a drag rests on a folded group before it unfolds.
+const SPRING_OPEN: Duration = Duration::from_millis(550);
+/// How far sideways a drag goes to land one group further in or out.
+const DEPTH_STEP: f32 = 18.;
+/// The gap between the sidebar's rows.
+const ROW_GAP: f32 = 2.;
+
+/// A row the sidebar shows.
+struct Shown {
+    row: Row,
+    /// How many group headers it sits under.
+    depth: usize,
+    /// The groups it's in, outermost first.
+    path: Vec<usize>,
+}
+
+/// The rows as last laid out, to glide them to where they go next.
+#[derive(Default)]
+pub struct RowTops {
+    rows: Vec<Row>,
+    tops: HashMap<Row, f32>,
+    /// A group was folding or unfolding, which moves the rows by itself.
+    folding: bool,
+    /// The row just let go: how far down the list and across it was.
+    dropped: Option<(Row, Point<f32>)>,
+    glide: Option<Glide>,
+    count: usize,
+}
+
+/// Where everything was when a drag began, to put it back.
+pub struct DragHome {
+    workspaces: HashMap<usize, (Option<usize>, i64)>,
+    groups: HashMap<usize, (Option<usize>, i64)>,
+}
+
+/// What a drag's pointer is over.
+enum Aim {
+    /// The row in hand, or somewhere it can't go: it stays where it is.
+    Stay,
+    To(Place),
+    /// Still between the same rows, but further in or out.
+    Sideways(Place),
+}
+
+/// Rows on their way to where they now are.
+struct Glide {
+    n: usize,
+    at: Instant,
+    motion: Motion,
+    /// How far from its place each started; None for a new row, which
+    /// fades in.
+    from: HashMap<Row, Option<f32>>,
+    /// The row just let go, and how far right of its place it was.
+    dropped: Option<(Row, f32)>,
+}
+
+impl Glide {
+    /// How far from its place `row` is now.
+    fn offset(&self, row: Row) -> f32 {
+        let from = self.from.get(&row).copied().flatten().unwrap_or(0.);
+        from * (1. - self.motion.progress(self.at.elapsed()))
+    }
+}
+
+impl RowTops {
+    /// Take in `rows` with their `heights`, and start a glide if they moved.
+    fn track(&mut self, rows: &[(Row, usize, f32)], folding: bool, motion: Option<Motion>) {
+        let mut tops = HashMap::new();
+        let mut y = 0.;
+        for (row, _, h) in rows {
+            tops.insert(*row, y);
+            y += h + ROW_GAP;
+        }
+        let keys: Vec<Row> = rows.iter().map(|(r, ..)| *r).collect();
+        if self
+            .glide
+            .as_ref()
+            .is_some_and(|g| g.at.elapsed() > g.motion.duration)
+        {
+            self.glide = None;
+        }
+        let settled = !folding && !self.folding && !self.rows.is_empty();
+        let dropped = self.dropped.take();
+        if (keys != self.rows || dropped.is_some())
+            && settled
+            && let Some(motion) = motion
+        {
+            let from = tops
+                .iter()
+                .map(|(row, top)| {
+                    let was = match dropped {
+                        Some((r, at)) if r == *row => Some(at.y),
+                        _ => self
+                            .tops
+                            .get(row)
+                            .map(|t| t + self.glide.as_ref().map_or(0., |g| g.offset(*row))),
+                    };
+                    (*row, was.map(|w| w - top))
+                })
+                .collect();
+            self.count += 1;
+            self.glide = Some(Glide {
+                n: self.count,
+                at: Instant::now(),
+                motion,
+                from,
+                dropped: dropped.and_then(|(row, at)| {
+                    let depth = rows.iter().find(|r| r.0 == row)?.1;
+                    Some((row, at.x - f32::from(indent(depth))))
+                }),
+            });
+        }
+        self.folding = folding;
+        self.rows = keys;
+        self.tops = tops;
+    }
 }
 
 /// Rows the mouse is over or has just left.
 #[derive(Default)]
 pub struct HoverFades {
-    rows: HashMap<HoverRow, HoverFade>,
+    rows: HashMap<Row, HoverFade>,
     /// Counts changes, so each fade is a new animation.
     changes: usize,
 }
@@ -90,7 +214,7 @@ impl HoverFade {
 }
 
 impl HoverFades {
-    fn set(&mut self, row: HoverRow, on: bool) -> bool {
+    fn set(&mut self, row: Row, on: bool) -> bool {
         let old = self.rows.get(&row);
         if old.is_some_and(|f| f.on == on) || (old.is_none() && !on) {
             return false;
@@ -113,7 +237,7 @@ impl HoverFades {
     /// it takes no clicks) once it has faded out.
     fn apply<E: IntoElement + Styled + 'static>(
         &self,
-        row: HoverRow,
+        row: Row,
         part: &'static str,
         el: E,
     ) -> AnyElement {
@@ -124,7 +248,7 @@ impl HoverFades {
     /// hover look takes the place of.
     fn apply_inverse<E: IntoElement + Styled + 'static>(
         &self,
-        row: HoverRow,
+        row: Row,
         part: &'static str,
         el: E,
     ) -> AnyElement {
@@ -133,7 +257,7 @@ impl HoverFades {
 
     fn fade<E: IntoElement + Styled + 'static>(
         &self,
-        row: HoverRow,
+        row: Row,
         part: &'static str,
         el: E,
         inverse: bool,
@@ -157,55 +281,26 @@ impl HoverFades {
 }
 
 impl AbroMux {
-    fn set_hover(&mut self, row: HoverRow, on: bool, cx: &mut Context<Self>) {
+    fn set_hover(&mut self, row: Row, on: bool, cx: &mut Context<Self>) {
         if self.hover_fades.set(row, on) {
             cx.notify();
         }
     }
 }
 
-/// A workspace row being dragged.
+/// A workspace, or a group with all that's in it, being dragged.
 #[derive(Clone)]
-pub struct DraggedWorkspace {
-    id: usize,
-    name: SharedString,
+pub struct DraggedRow {
+    row: Row,
+    /// Where in the row it was taken hold of, known once the drag starts.
+    grip: Rc<Cell<Point<Pixels>>>,
 }
 
-/// A group header being dragged, which moves the whole group.
-#[derive(Clone)]
-pub struct DraggedGroup {
-    id: usize,
-    name: SharedString,
-}
-
-impl Render for DraggedWorkspace {
+impl Render for DraggedRow {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        drag_chip(self.name.clone())
+        // The sidebar draws the row itself under the pointer (`held_row`).
+        Empty
     }
-}
-
-impl Render for DraggedGroup {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        drag_chip(self.name.clone())
-    }
-}
-
-fn drag_chip(name: SharedString) -> Div {
-    div()
-        .w(px(SIDEBAR_WIDTH - 16.))
-        .px(px(10.))
-        .py(px(7.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(rgb(pal().accent))
-        .bg(rgb(pal().pane_bg))
-        .opacity(0.9)
-        .text_size(px(12.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(pal().text))
-        .font_family(abromux_platform::fonts::ui())
-        .truncate()
-        .child(name)
 }
 
 /// `path` as the sidebar shows it: `~/code/api`, or `…/api` with
@@ -279,16 +374,20 @@ impl AbroMux {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Vec<Workspace>, &mut Vec<Group>),
     ) -> Vec<usize> {
-        let before: Vec<(usize, Option<usize>)> =
-            self.workspaces.iter().map(|w| (w.id, w.group)).collect();
+        let before: HashMap<usize, (Option<usize>, i64)> = self
+            .workspaces
+            .iter()
+            .map(|w| (w.id, (w.group, w.rank)))
+            .collect();
         let groups = self.groups.clone();
         self.rearrange(cx, f);
         let after = self.workspaces.iter().map(|w| w.id).collect();
         if dry {
             self.rearrange(cx, |ws, gs| {
-                ws.sort_by_key(|w| before.iter().position(|(id, _)| *id == w.id));
-                for (w, (_, g)) in ws.iter_mut().zip(&before) {
-                    w.group = *g;
+                for w in ws.iter_mut() {
+                    if let Some(b) = before.get(&w.id) {
+                        (w.group, w.rank) = *b;
+                    }
                 }
                 *gs = groups;
             });
@@ -296,216 +395,492 @@ impl AbroMux {
         after
     }
 
-    /// Where a new workspace goes and the group it joins, given the
-    /// selected one and the `newWorkspacePlacement` settings.
-    pub(crate) fn new_workspace_slot(&self, cx: &App) -> (usize, Option<usize>) {
+    /// Where a new workspace goes, given the selected one and the
+    /// `newWorkspacePlacement` settings, or where `place_next` says.
+    pub(crate) fn new_workspace_slot(&mut self, cx: &App) -> Place {
+        if let Some(to) = self.place_next.take() {
+            return to;
+        }
         let s = cx.global::<Settings>();
-        let n = self.workspaces.len();
         let Some(cur) = self.workspaces.get(self.active) else {
-            return (n, None);
+            return Place::Last(None);
         };
-        // Nothing new joins the cleanup group; outside it, it lands above.
-        if let Some(g) = cur.group
-            && !self.groups.iter().any(|x| x.id == g && x.cleanup)
-            && let Some((start, end)) = group_span(&self.workspaces, g)
-        {
-            let at = match s.workspace_groups.new_workspace_placement {
-                Placement::Top => start + 1,
-                Placement::AfterCurrent => self.active + 1,
-                Placement::End => end,
-            };
-            return (at, Some(g));
-        }
-        let at = match s.app.new_workspace_placement {
-            Placement::Top => 0,
-            Placement::AfterCurrent => self.active + 1,
-            Placement::End => n,
-        };
-        (at, None)
-    }
-
-    /// Move workspace `from` to just before or `after` workspace `onto`,
-    /// into `onto`'s group, except that just above a group's first
-    /// workspace is outside the group.
-    pub(crate) fn drop_workspace(
-        &mut self,
-        from: usize,
-        onto: usize,
-        after: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let n = self.workspaces.len();
-        if from >= n || onto >= n {
-            return;
-        }
-        let mut group = self.workspaces[onto].group;
-        let first_of_group = onto == 0 || self.workspaces[onto - 1].group != group;
-        if !after && first_of_group {
-            group = None;
-        }
-        // The slot in the list without `from`.
-        let mut to = onto + after as usize;
-        if from < to {
-            to -= 1;
-        }
-        if to == from && group == self.workspaces[from].group {
-            return;
-        }
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_workspace(ws, groups, from, to, group)
-        });
-    }
-
-    /// Put workspace `from` first in group `group` (dropped on its header).
-    pub(crate) fn drop_on_group(&mut self, from: usize, group: usize, cx: &mut Context<Self>) {
-        let Some((start, _)) = group_span(&self.workspaces, group) else {
-            return;
-        };
-        let to = if from < start { start - 1 } else { start };
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_workspace(ws, groups, from, to, Some(group))
-        });
-    }
-
-    /// Move group `group` as a block to where workspace `onto` (or the group
-    /// it's in) is.
-    pub(crate) fn drop_group(&mut self, group: usize, onto: usize, cx: &mut Context<Self>) {
-        let Some((start, end)) = group_span(&self.workspaces, group) else {
-            return;
-        };
-        if (start..end).contains(&onto) {
-            return;
-        }
-        // Land beside the target's whole group, never inside it.
-        let (t0, t1) = match self.workspaces[onto].group {
-            Some(g) => group_span(&self.workspaces, g).unwrap_or((onto, onto + 1)),
-            None => (onto, onto + 1),
-        };
-        self.rearrange(cx, |ws, _| {
-            let block: Vec<Workspace> = ws.drain(start..end).collect();
-            let at = if onto > start { t1 - block.len() } else { t0 };
-            ws.splice(at..at, block);
-        });
-    }
-
-    /// Move a workspace one place up or down. Inside a group it stays in the
-    /// group until it reaches the edge, then steps out; outside one it hops
-    /// over a whole group.
-    pub(crate) fn nudge_workspace(&mut self, index: usize, down: bool, cx: &mut Context<Self>) {
-        let n = self.workspaces.len();
-        if index >= n {
-            return;
-        }
-        let group = self.workspaces[index].group;
-        let next = if down {
-            index + 1
-        } else {
-            index.wrapping_sub(1)
-        };
-        let neighbor = self.workspaces.get(next).map(|w| w.group);
-        let (to, group) = match (group, neighbor) {
-            (None, None) => return,
-            // At the end of the list: a grouped one just leaves its group.
-            (Some(_), None) => (index, None),
-            (Some(g), Some(ng)) if ng == Some(g) => (next, group),
-            (Some(_), Some(_)) => (index, None),
-            (None, Some(Some(g))) => {
-                let (start, end) = group_span(&self.workspaces, g).expect("in it");
-                if down { (end - 1, None) } else { (start, None) }
+        let after = Place::After(Row::Workspace(cur.id));
+        match cur.group {
+            // Nothing new joins the cleanup group; outside it, it lands above.
+            Some(g) if !self.groups.iter().any(|x| x.id == g && x.cleanup) => {
+                match s.workspace_groups.new_workspace_placement {
+                    Placement::Top => self
+                        .workspaces
+                        .iter()
+                        .find(|w| w.group == Some(g))
+                        .map_or(after, |w| Place::After(Row::Workspace(w.id))),
+                    Placement::AfterCurrent => after,
+                    Placement::End => Place::Last(Some(g)),
+                }
             }
-            (None, Some(None)) => (next, None),
-        };
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_workspace(ws, groups, index, to, group)
-        });
+            group => match s.app.new_workspace_placement {
+                Placement::Top => Place::First(None),
+                Placement::AfterCurrent if group.is_none() => after,
+                _ => Place::Last(None),
+            },
+        }
     }
 
-    pub(crate) fn workspace_to_top(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(w) = self.workspaces.get(index) else {
+    /// Move `row`, with all that's in it, to `to`. Returns whether it could
+    /// (`workspace::fits`).
+    pub(crate) fn place(&mut self, row: Row, to: Place, cx: &mut Context<Self>) -> bool {
+        self.rearrange(cx, |ws, groups| workspace::place(ws, groups, row, to))
+    }
+
+    /// Unfold group `group` and those around it, so what's in it shows.
+    pub(crate) fn unfold_group(&mut self, group: Option<usize>) {
+        for id in workspace::group_path(&self.groups, group) {
+            if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+                g.collapsed = false;
+            }
+        }
+    }
+
+    /// Every group from the top of the sidebar down, with its
+    /// [`group_label`](workspace::group_label).
+    fn groups_listed(&self) -> Vec<(usize, String)> {
+        workspace::tree(&self.workspaces, &self.groups)
+            .into_iter()
+            .filter_map(|(row, _)| match row {
+                Row::Group(g) => Some((g, workspace::group_label(&self.groups, g))),
+                Row::Workspace(_) => None,
+            })
+            .collect()
+    }
+
+    // ---- dragging rows --------------------------------------------------
+
+    /// The rows on screen, top to bottom. A folded group still shows its
+    /// selected workspace, under the last header that shows.
+    fn shown_rows(&self) -> Vec<Shown> {
+        let active = self.workspaces.get(self.active).map(|w| w.id);
+        workspace::tree(&self.workspaces, &self.groups)
+            .into_iter()
+            .filter_map(|(row, depth)| {
+                let parent = workspace::parent_of(&self.workspaces, &self.groups, row);
+                let path = workspace::group_path(&self.groups, parent);
+                let mut depth = depth;
+                if self.folded_away(&path) {
+                    let held = path.iter().any(|g| self.holds(Row::Group(*g)));
+                    if held || !matches!(row, Row::Workspace(id) if Some(id) == active) {
+                        return None;
+                    }
+                    depth = path.iter().position(|g| self.is_folded(*g))? + 1;
+                }
+                Some(Shown { row, depth, path })
+            })
+            .collect()
+    }
+
+    fn row_height(&self, row: Row) -> f32 {
+        let heights = self.anim.row_heights.borrow();
+        let like = |r: &Row| std::mem::discriminant(r) == std::mem::discriminant(&row);
+        // One not drawn yet is about as tall as others of its kind.
+        heights
+            .get(&row)
+            .or_else(|| heights.iter().find(|(r, _)| like(r)).map(|(_, h)| h))
+            .map_or(28., |h| f32::from(*h))
+    }
+
+    /// Whether `row` is the one being dragged.
+    fn holds(&self, row: Row) -> bool {
+        self.drag_home.is_some() && self.drag_row == Some(row)
+    }
+
+    /// What the pointer at `at` asks for `dragged`, which shows where it
+    /// would land. Over a group's header that's in the group, first; over a
+    /// header's top edge or the top half of a workspace, above it; else
+    /// below it, in the same group. Over the dragged row itself, sideways
+    /// takes it into or out of the groups that end above it.
+    fn aim(&self, dragged: Row, at: Point<Pixels>) -> Aim {
+        let list = self.sidebar_scroll.bounds();
+        if at.y < list.top() {
+            return Aim::To(Place::First(None));
+        }
+        let mut y = f32::from(at.y - list.top() - self.sidebar_scroll.offset().y);
+        let rows = self.shown_rows();
+        let mut hit = None;
+        for (i, r) in rows.iter().enumerate() {
+            let h = self.row_height(r.row) + ROW_GAP;
+            if y < h {
+                hit = Some((i, y / h));
+                break;
+            }
+            y -= h;
+        }
+        let Some((i, part)) = hit else {
+            return Aim::To(Place::Last(None));
+        };
+        let r = &rows[i];
+        let next = rows.get(i + 1);
+        let to = match r.row {
+            row if row == dragged => {
+                let above = i.checked_sub(1).map(|i| &rows[i]);
+                return match self.sideways(r, above, next, at) {
+                    Some(to) if workspace::fits(&self.workspaces, &self.groups, dragged, to) => {
+                        Aim::Sideways(to)
+                    }
+                    _ => Aim::Stay,
+                };
+            }
+            Row::Group(_) if part < 0.25 => Place::Before(r.row),
+            // A header with nothing showing under it has a bottom edge too.
+            Row::Group(_) if part > 0.75 && next.is_none_or(|n| n.depth <= r.depth) => {
+                Place::After(r.row)
+            }
+            Row::Group(g) => Place::First(Some(g)),
+            Row::Workspace(_) if part < 0.5 => Place::Before(r.row),
+            Row::Workspace(_) => Place::After(r.row),
+        };
+        if workspace::fits(&self.workspaces, &self.groups, dragged, to) {
+            Aim::To(to)
+        } else {
+            Aim::Stay
+        }
+    }
+
+    /// Where the dragged row `r`, between `above` and `below`, goes for how
+    /// far sideways the pointer went since it got there; None to stay.
+    fn sideways(
+        &self,
+        r: &Shown,
+        above: Option<&Shown>,
+        below: Option<&Shown>,
+        at: Point<Pixels>,
+    ) -> Option<Place> {
+        let above = above?;
+        let (from_x, from_depth) = self.drag_from?;
+        let steps = (f32::from(at.x - from_x) / DEPTH_STEP).trunc() as i32;
+        let open = matches!(above.row, Row::Group(g) if !self.is_folded(g));
+        let deepest = above.depth + open as usize;
+        let shallowest = below.map_or(0, |b| b.depth).min(deepest);
+        let depth = (from_depth as i32 + steps).clamp(shallowest as i32, deepest as i32) as usize;
+        if depth == r.depth {
+            return None;
+        }
+        Some(match above.row {
+            Row::Group(g) if depth > above.depth => Place::First(Some(g)),
+            _ => match above.path.get(depth) {
+                Some(&g) => Place::After(Row::Group(g)),
+                None => Place::After(above.row),
+            },
+        })
+    }
+
+    /// The pointer moved to `at` with `row` in hand.
+    fn drag_row_to(&mut self, held: &DraggedRow, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let row = held.row;
+        if self.drag_home.is_none() {
+            let groups = self.groups.iter();
+            self.drag_home = Some(DragHome {
+                workspaces: self
+                    .workspaces
+                    .iter()
+                    .map(|w| (w.id, (w.group, w.rank)))
+                    .collect(),
+                groups: groups.map(|g| (g.id, (g.parent, g.rank))).collect(),
+            });
+            self.drag_row = Some(row);
+            let depth = self.depth_of(row);
+            self.drag_from = Some((at.x, depth));
+            self.drag_grip = held.grip.get();
+            self.drag_width = px(self.sidebar_width - 8.) - indent(depth);
+        }
+        self.drag_at = at;
+        // It moves with the pointer.
+        cx.notify();
+        self.follow_drag(cx);
+        self.scroll_for_drag(cx);
+    }
+
+    fn depth_of(&self, row: Row) -> usize {
+        let parent = workspace::parent_of(&self.workspaces, &self.groups, row);
+        workspace::group_path(&self.groups, parent).len()
+    }
+
+    /// Move the dragged row to where the pointer has it. Off the sidebar it
+    /// goes back where it was; a folded group only lights up, and takes it in
+    /// once it's dropped or the group unfolds.
+    fn follow_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.drag_row else {
             return;
         };
-        let group = w.group;
-        let to = group
-            .and_then(|g| group_span(&self.workspaces, g))
-            .map_or(0, |(start, _)| start);
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_workspace(ws, groups, index, to, group)
-        });
+        if self.drag_at.x > px(self.sidebar_width) {
+            self.set_row_drop(None, cx);
+            self.drag_back(cx);
+            return;
+        }
+        let aim = self.aim(row, self.drag_at);
+        let (Aim::To(to) | Aim::Sideways(to)) = aim else {
+            self.set_row_drop(None, cx);
+            return;
+        };
+        let into = workspace::place_parent(&self.workspaces, &self.groups, to);
+        let path = workspace::group_path(&self.groups, into);
+        if path.iter().any(|g| self.is_folded(*g)) {
+            self.set_row_drop(Some(to), cx);
+            return;
+        }
+        self.set_row_drop(None, cx);
+        let was = workspace::tree(&self.workspaces, &self.groups);
+        self.place(row, to, cx);
+        if matches!(aim, Aim::To(_)) && was != workspace::tree(&self.workspaces, &self.groups) {
+            // Sideways counts from where it last moved up or down.
+            self.drag_from = Some((self.drag_at.x, self.depth_of(row)));
+        }
+    }
+
+    /// Put everything back where it was when the drag began.
+    fn drag_back(&mut self, cx: &mut Context<Self>) {
+        let Some(home) = &self.drag_home else {
+            return;
+        };
+        let mut moved = false;
+        for w in &mut self.workspaces {
+            if let Some(&at) = home.workspaces.get(&w.id) {
+                moved |= (w.group, w.rank) != at;
+                (w.group, w.rank) = at;
+            }
+        }
+        for g in &mut self.groups {
+            if let Some(&at) = home.groups.get(&g.id) {
+                moved |= (g.parent, g.rank) != at;
+                (g.parent, g.rank) = at;
+            }
+        }
+        if moved {
+            self.rearrange(cx, |_, _| ());
+        }
+    }
+
+    fn set_row_drop(&mut self, to: Option<Place>, cx: &mut Context<Self>) {
+        if self.row_drop == to {
+            return;
+        }
+        self.row_drop = to;
+        self.spring += 1;
+        cx.notify();
+        // Resting on a folded group unfolds it.
+        if let Some(Place::First(Some(g))) = to
+            && self.is_folded(g)
+        {
+            let n = self.spring;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SPRING_OPEN).await;
+                this.update(cx, |this, cx| {
+                    if this.spring == n && cx.has_active_drag() {
+                        this.unfold_group(Some(g));
+                        this.follow_drag(cx);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Scroll the list while a drag is held near its top or bottom edge,
+    /// faster the nearer it is.
+    fn scroll_for_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag_scrolling || self.drag_scroll_step() == 0. {
+            return;
+        }
+        self.drag_scrolling = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let more = this.update(cx, |this, cx| {
+                    let step = this.drag_scroll_step();
+                    if step == 0. || !cx.has_active_drag() {
+                        this.drag_scrolling = false;
+                        return false;
+                    }
+                    let mut to = this.sidebar_scroll.offset();
+                    to.y = (to.y + px(step))
+                        .min(px(0.))
+                        .max(-this.sidebar_scroll.max_offset().height);
+                    this.sidebar_scroll.set_offset(to);
+                    this.follow_drag(cx);
+                    cx.notify();
+                    true
+                });
+                if !more.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn drag_scroll_step(&self) -> f32 {
+        let list = self.sidebar_scroll.bounds();
+        let at = self.drag_at;
+        if at.x > px(self.sidebar_width) {
+            return 0.;
+        }
+        let up = SCROLL_EDGE - f32::from(at.y - list.top());
+        let down = SCROLL_EDGE - f32::from(list.bottom() - at.y);
+        let y = self.sidebar_scroll.offset().y;
+        let speed = |d: f32| (d / SCROLL_EDGE).min(1.) * 9.;
+        if up > 0. && y < px(0.) {
+            speed(up)
+        } else if down > 0. && y > -self.sidebar_scroll.max_offset().height {
+            -speed(down)
+        } else {
+            0.
+        }
+    }
+
+    /// Let go of `row`: it stays where it shows, or goes in the folded group
+    /// that's lit.
+    fn drop_row(&mut self, row: Row, cx: &mut Context<Self>) {
+        if let Some(to) = self.row_drop.take() {
+            self.place(row, to, cx);
+        }
+        self.let_go();
+        self.drag_home = None;
+        self.end_row_drag(cx);
+        cx.notify();
+    }
+
+    /// Have the held row glide to its place from where the pointer has it.
+    fn let_go(&mut self) {
+        let Some(row) = self.drag_row else {
+            return;
+        };
+        let at = self.drag_at - self.drag_grip;
+        let down = at.y - self.sidebar_scroll.bounds().top() - self.sidebar_scroll.offset().y;
+        self.anim.row_tops.borrow_mut().dropped =
+            Some((row, point(f32::from(at.x), f32::from(down))));
+    }
+
+    /// The row in hand, whole, under the pointer and over everything else.
+    fn held_row(&self, row: AnyElement) -> AnyElement {
+        let at = self.drag_at - self.drag_grip;
+        deferred(
+            div()
+                .absolute()
+                // The row has its own margins, 8 on each side.
+                .left(at.x - px(8.))
+                .top(at.y)
+                .w(self.drag_width + px(16.))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .mx(px(8.))
+                        .rounded(px(7.))
+                        .bg(rgb(pal().pane_bg))
+                        .shadow_md(),
+                )
+                .child(row),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    /// The drag is over. Unless the row was dropped, it goes back.
+    pub(crate) fn end_row_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag_home.is_some() {
+            self.let_go();
+            self.drag_back(cx);
+        }
+        self.drag_home = None;
+        self.row_drop = None;
+        self.drag_row = None;
+        self.drag_from = None;
+        self.spring += 1;
+    }
+
+    // ---- moving rows ----------------------------------------------------
+
+    /// Move a row one place up or down, past a whole group beside it. A
+    /// workspace at its group's edge steps out into the one around it.
+    pub(crate) fn nudge(&mut self, row: Row, down: bool, cx: &mut Context<Self>) {
+        if let Some(to) = workspace::nudged(&self.workspaces, &self.groups, row, down) {
+            self.place(row, to, cx);
+        }
+    }
+
+    pub(crate) fn nudge_workspace(&mut self, index: usize, down: bool, cx: &mut Context<Self>) {
+        if let Some(w) = self.workspaces.get(index) {
+            self.nudge(Row::Workspace(w.id), down, cx);
+        }
+    }
+
+    /// To the top of its group, or of the list.
+    pub(crate) fn workspace_to_top(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(w) = self.workspaces.get(index) {
+            self.place(Row::Workspace(w.id), Place::First(w.group), cx);
+        }
     }
 
     /// To the end of its group, or of the list (above the cleanup group, which
     /// stays last).
     pub(crate) fn workspace_to_bottom(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(w) = self.workspaces.get(index) else {
-            return;
-        };
-        let group = w.group;
-        let cleanup = self
-            .groups
-            .iter()
-            .find(|g| g.cleanup)
-            .and_then(|g| group_span(&self.workspaces, g.id));
-        // An index into the list without it.
-        let to = match (group, cleanup) {
-            (Some(g), _) => group_span(&self.workspaces, g).map_or(index, |(_, end)| end - 1),
-            (None, Some((start, _))) if index < start => start - 1,
-            (None, Some((start, _))) => start,
-            (None, None) => self.workspaces.len() - 1,
-        };
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_workspace(ws, groups, index, to, group)
-        });
-    }
-
-    /// Move workspace `from` out of its group to the end of the list (above
-    /// the cleanup group, which stays last); dropped below the last row.
-    pub(crate) fn drop_workspace_at_end(&mut self, from: usize, cx: &mut Context<Self>) {
-        let n = self.workspaces.len();
-        if from >= n {
-            return;
+        if let Some(w) = self.workspaces.get(index) {
+            self.place(Row::Workspace(w.id), Place::Last(w.group), cx);
         }
-        let cleanup = self
-            .groups
-            .iter()
-            .find(|g| g.cleanup)
-            .and_then(|g| group_span(&self.workspaces, g.id));
-        // An index into the list without it.
-        let to = match cleanup {
-            Some((start, _)) if from < start => start - 1,
-            Some((start, _)) => start,
-            None => n - 1,
-        };
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_workspace(ws, groups, from, to, None)
-        });
     }
 
-    /// Move group `group` as a block: past one neighbor, or to the top or
-    /// bottom (above the cleanup group).
-    pub(crate) fn move_group(&mut self, group: usize, to: GroupMove, cx: &mut Context<Self>) {
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_group(ws, groups, group, to);
-        });
+    /// Add a group, to go at `to`.
+    fn add_group(&mut self, name: String, to: Option<Place>) -> usize {
+        self.next_group += 1;
+        let id = self.next_group;
+        self.groups.push(Group::new(id, name, None));
+        if let Some(to) = to {
+            workspace::place(&mut self.workspaces, &mut self.groups, Row::Group(id), to);
+        }
+        id
     }
 
-    /// A new group holding workspace `index`, named after its folder.
+    /// A new group holding workspace `index`, named after its folder, where
+    /// the workspace was.
     pub(crate) fn new_group(&mut self, index: usize, cx: &mut Context<Self>) -> Option<usize> {
         let w = self.workspaces.get(index)?;
+        let row = Row::Workspace(w.id);
         let name = w
             .cwd(cx)
             .map_or_else(|| w.name(cx), |c| folder_name(&group_key(&c)));
-        self.next_group += 1;
-        let id = self.next_group;
-        self.groups.push(Group {
-            id,
-            name,
-            color: None,
-            collapsed: false,
-            cleanup: false,
-        });
-        self.workspaces[index].group = Some(id);
-        self.rearrange(cx, |_, _| ());
+        // Out of the cleanup group, which holds no groups.
+        let to = match w.group {
+            Some(g) if self.groups.iter().any(|x| x.id == g && x.cleanup) => Place::Last(None),
+            _ => Place::Before(row),
+        };
+        let id = self.add_group(name, Some(to));
+        self.place(row, Place::First(Some(id)), cx);
         Some(id)
+    }
+
+    /// A new, empty group at `to`.
+    pub(crate) fn new_empty_group(
+        &mut self,
+        name: String,
+        to: Place,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let parent = workspace::place_parent(&self.workspaces, &self.groups, to);
+        self.unfold_group(parent);
+        let id = self.add_group(name, Some(to));
+        self.rearrange(cx, |_, _| ());
+        id
+    }
+
+    /// A new, empty group at `to`, with its name ready to type. Escape takes
+    /// it away again.
+    fn start_new_group(&mut self, to: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.new_empty_group("New Group".into(), to, cx);
+        self.start_group_rename(id, window, cx);
+        self.fresh_group = Some(id);
     }
 
     /// [`Self::new_group`], then open its header's rename field with the
@@ -523,23 +898,17 @@ impl AbroMux {
         }
     }
 
-    /// Put workspace `index` last in group `group`, or out of any with None.
+    /// Put workspace `index` last in group `group`, or, with None, out of
+    /// any: right below the outermost it was in.
     pub(crate) fn set_group(&mut self, index: usize, group: Option<usize>, cx: &mut Context<Self>) {
-        if index >= self.workspaces.len() || self.workspaces[index].group == group {
+        let Some(w) = self.workspaces.get(index).filter(|w| w.group != group) else {
             return;
-        }
-        let to = match group.and_then(|g| group_span(&self.workspaces, g)) {
-            Some((_, end)) if index < end => end - 1,
-            Some((_, end)) => end,
-            // Leaving a group: just past its end.
-            None => match self.workspaces[index].group {
-                Some(g) => group_span(&self.workspaces, g).map_or(index, |(_, e)| e - 1),
-                None => index,
-            },
         };
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_workspace(ws, groups, index, to, group)
-        });
+        let to = match (group, workspace::group_path(&self.groups, w.group).first()) {
+            (None, Some(&g)) => Place::After(Row::Group(g)),
+            _ => Place::Last(group),
+        };
+        self.place(Row::Workspace(w.id), to, cx);
     }
 
     /// Move workspace `index` into the "Cleanup" group (made if need be),
@@ -548,35 +917,136 @@ impl AbroMux {
         let Some(id) = self.workspaces.get(index).map(|w| w.id) else {
             return index;
         };
-        let group = match self.groups.iter().find(|g| g.cleanup) {
-            Some(g) => g.id,
+        let group = match self.groups.iter_mut().find(|g| g.cleanup) {
+            Some(g) => {
+                g.collapsed = false;
+                g.id
+            }
             None => {
                 self.next_group += 1;
                 self.groups.push(Group {
-                    id: self.next_group,
-                    name: workspace::CLEANUP_GROUP.into(),
-                    color: None,
-                    collapsed: false,
                     cleanup: true,
+                    ..Group::new(self.next_group, workspace::CLEANUP_GROUP.into(), None)
                 });
                 self.next_group
             }
         };
-        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group) {
-            g.collapsed = false;
-        }
-        let to = self.workspaces.len() - 1;
-        self.rearrange(cx, |ws, groups| {
-            workspace::move_workspace(ws, groups, index, to, Some(group))
-        });
+        // Straight in: an empty cleanup group doesn't outlast a tidying.
+        self.workspaces[index].group = Some(group);
+        self.workspaces[index].rank = i64::MAX;
+        self.rearrange(cx, |_, _| ());
         self.ws_index(id).unwrap_or(index)
     }
 
+    /// Dissolve group `group`: what's in it takes its place.
     pub(crate) fn ungroup(&mut self, group: usize, cx: &mut Context<Self>) {
-        self.rearrange(cx, |ws, _| {
-            for w in ws.iter_mut().filter(|w| w.group == Some(group)) {
-                w.group = None;
+        self.rearrange(cx, |ws, groups| workspace::dissolve(ws, groups, group));
+    }
+
+    /// Fold or unfold every group.
+    pub(crate) fn fold_all(&mut self, fold: bool, cx: &mut Context<Self>) {
+        for g in &mut self.groups {
+            g.collapsed = fold;
+        }
+        cx.notify();
+    }
+
+    fn has_fold_buttons(&self) -> bool {
+        !self.activity_open && !self.groups.is_empty()
+    }
+
+    /// The titlebar's Collapse All and Expand All, while there are groups in
+    /// sight. One with nothing left to do is dimmed.
+    fn fold_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.has_fold_buttons() {
+            return vec![];
+        }
+        [
+            ("collapse-all", "chevrons-down-up", "Collapse All", true),
+            ("expand-all", "chevrons-up-down", "Expand All", false),
+        ]
+        .into_iter()
+        .map(|(id, name, label, fold)| {
+            let done = self.groups.iter().all(|g| g.collapsed == fold);
+            crate::theme::icon_button(id, name)
+                .when(done, |d| d.opacity(0.4))
+                .tooltip(move |window, cx| {
+                    let action: &dyn Action = if fold {
+                        &crate::CollapseAllGroups
+                    } else {
+                        &crate::ExpandAllGroups
+                    };
+                    gpui_component::tooltip::Tooltip::new(label)
+                        .action(action, None)
+                        .build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| this.fold_all(fold, cx)))
+                .into_any_element()
+        })
+        .collect()
+    }
+
+    /// Delete group `group` and close the workspaces in it, asking first if
+    /// there are any.
+    fn delete_group(&mut self, group: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .groups
+            .iter()
+            .find(|g| g.id == group)
+            .map(|g| g.name.clone())
+        else {
+            return;
+        };
+        let n = self
+            .workspaces
+            .iter()
+            .filter(|w| workspace::in_group(&self.groups, w, group))
+            .count();
+        if n == 0 {
+            self.drop_group(group, cx);
+            return;
+        }
+        let them = if n == 1 {
+            "The workspace in it will be closed, with whatever is running there.".to_string()
+        } else {
+            format!("The {n} workspaces in it will be closed, with whatever is running there.")
+        };
+        let rx = crate::alert::confirm(
+            window,
+            cx,
+            crate::alert::Confirm {
+                message: &format!("Delete “{name}”?"),
+                info: &format!("{them} Ungroup keeps them."),
+                button: "Delete",
+                suppress: "",
+                skip_key: "",
+            },
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if rx.await == Ok(true) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.close_group(group, window, cx);
+                    this.drop_group(group, cx);
+                });
             }
+        })
+        .detach();
+    }
+
+    /// Take away group `group` and the groups in it, if no workspace is left
+    /// in them.
+    fn drop_group(&mut self, group: usize, cx: &mut Context<Self>) {
+        self.rearrange(cx, |ws, groups| {
+            if ws.iter().any(|w| workspace::in_group(groups, w, group)) {
+                return;
+            }
+            let gone: Vec<usize> = groups
+                .iter()
+                .filter(|g| workspace::group_path(groups, Some(g.id)).contains(&group))
+                .map(|g| g.id)
+                .collect();
+            groups.retain(|g| !gone.contains(&g.id));
         });
     }
 
@@ -600,15 +1070,7 @@ impl AbroMux {
                 continue;
             }
             seen.push(k);
-            self.next_group += 1;
-            let id = self.next_group;
-            self.groups.push(Group {
-                id,
-                name: folder_name(k),
-                color: None,
-                collapsed: false,
-                cleanup: false,
-            });
+            let id = self.add_group(folder_name(k), None);
             for (w, wk) in self.workspaces.iter_mut().zip(&keys) {
                 if wk.as_ref() == Some(k) {
                     w.group = Some(id);
@@ -636,15 +1098,8 @@ impl AbroMux {
             .filter(|w| w.host.as_deref() == Some(host.as_str()))
             .find_map(|w| w.group)
             .unwrap_or_else(|| {
-                self.next_group += 1;
-                self.groups.push(Group {
-                    id: self.next_group,
-                    name: crate::servers::label(&host),
-                    color: None,
-                    collapsed: false,
-                    cleanup: false,
-                });
-                self.next_group
+                let to = Place::Before(Row::Workspace(self.workspaces[wi].id));
+                self.add_group(crate::servers::label(&host), Some(to))
             });
         self.set_group(wi, Some(group), cx);
     }
@@ -665,15 +1120,7 @@ impl AbroMux {
                 v
             });
         for h in hosts {
-            self.next_group += 1;
-            let id = self.next_group;
-            self.groups.push(Group {
-                id,
-                name: crate::servers::label(&h),
-                color: None,
-                collapsed: false,
-                cleanup: false,
-            });
+            let id = self.add_group(crate::servers::label(&h), None);
             for w in self.workspaces.iter_mut() {
                 if w.group.is_none() && w.host.as_deref() == Some(&h) {
                     w.group = Some(id);
@@ -692,19 +1139,24 @@ impl AbroMux {
         }
     }
 
-    /// A new workspace in group `group`, in its first workspace's folder.
+    /// A new workspace last in group `group`, in the folder of the first
+    /// workspace in it, or in the nearest group around it with any.
     fn new_workspace_in_group(
         &mut self,
         group: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((start, _)) = group_span(&self.workspaces, group) else {
-            return;
-        };
-        let cwd = self.workspaces[start].cwd(cx);
-        // Selecting one of its workspaces makes the new one land in the group.
-        self.active = start;
+        let cwd = workspace::group_path(&self.groups, Some(group))
+            .iter()
+            .rev()
+            .find_map(|g| {
+                let mut all = self.workspaces.iter();
+                all.find(|w| workspace::in_group(&self.groups, w, *g))
+            })
+            .and_then(|w| w.cwd(cx))
+            .or_else(|| self.focused_cwd(cx));
+        self.place_next = Some(Place::Last(Some(group)));
         self.new_workspace(cwd, window, cx);
     }
 
@@ -795,11 +1247,21 @@ impl AbroMux {
                         g.name = name;
                     }
                     this.renaming_group = None;
+                    this.fresh_group = None;
                     this.focus_active(window, cx);
                     cx.notify();
                 }
-                InputEvent::Blur => {
+                // Clicking away keeps what's typed. Return and Escape have
+                // closed the field by now.
+                InputEvent::Blur if this.renaming_group.as_ref().is_some_and(|r| r.0 == group) => {
+                    let name = one_line(&input.read(cx).value());
+                    if let Some(g) = this.groups.iter_mut().find(|g| g.id == group)
+                        && !name.is_empty()
+                    {
+                        g.name = name;
+                    }
                     this.renaming_group = None;
+                    this.fresh_group = None;
                     cx.notify();
                 }
                 _ => {}
@@ -868,8 +1330,11 @@ impl AbroMux {
         let has_jira = is_worktree && app.effective_jira_key(ws, cx).is_some();
         let has_mr = is_worktree && app.effective_mr_key(ws, cx).is_some();
         let n = app.workspaces.len();
-        let groups: Vec<(usize, String)> =
-            app.groups.iter().map(|g| (g.id, g.name.clone())).collect();
+        let can = |down| {
+            workspace::nudged(&app.workspaces, &app.groups, Row::Workspace(id), down).is_some()
+        };
+        let (up, down) = (can(false), can(true));
+        let groups = app.groups_listed();
         // Every action looks the workspace up again by id: the list may
         // have changed since the menu opened.
         let act = |f: fn(&mut AbroMux, usize, &mut Window, &mut Context<AbroMux>)| {
@@ -977,22 +1442,22 @@ impl AbroMux {
         .separator()
         .item(
             PopupMenuItem::new("Move Up")
-                .disabled(index == 0)
+                .disabled(!up)
                 .on_click(act(|t, i, _, cx| t.nudge_workspace(i, false, cx))),
         )
         .item(
             PopupMenuItem::new("Move Down")
-                .disabled(index + 1 == n)
+                .disabled(!down)
                 .on_click(act(|t, i, _, cx| t.nudge_workspace(i, true, cx))),
         )
         .item(
             PopupMenuItem::new("Move to Top")
-                .disabled(index == 0)
+                .disabled(!up)
                 .on_click(act(|t, i, _, cx| t.workspace_to_top(i, cx))),
         )
         .item(
             PopupMenuItem::new("Move to Bottom")
-                .disabled(index + 1 == n)
+                .disabled(!down)
                 .on_click(act(|t, i, _, cx| t.workspace_to_bottom(i, cx))),
         )
         .when(is_worktree, |m| {
@@ -1023,22 +1488,22 @@ impl AbroMux {
                     .on_click(act(|t, i, w, cx| t.prompt_link_mr(i, w, cx))),
                 )
                 .when(has_mr, |m| {
-                    m.item(
-                        PopupMenuItem::new("Unlink Merge Request").on_click(act(|t, i, _, cx| {
+                    m.item(PopupMenuItem::new("Unlink Merge Request").on_click(act(
+                        |t, i, _, cx| {
                             t.workspaces[i].mr_key = Some(String::new());
                             t.sync_jira_watched(cx);
                             cx.notify();
-                        })),
-                    )
+                        },
+                    )))
                 })
-                .item(
-                    PopupMenuItem::new("Refresh Jira & MR Status").on_click(act(|t, _, _, cx| {
+                .item(PopupMenuItem::new("Refresh Jira & MR Status").on_click(act(
+                    |t, _, _, cx| {
                         crate::jira::store(cx).update(cx, |s, cx| s.refresh_now(cx));
                         t.sync_mr_workspaces(cx);
                         t.sync_jira_watched(cx);
                         cx.notify();
-                    })),
-                )
+                    },
+                )))
         })
         .separator()
         .when(has_folder, |m| {
@@ -1071,10 +1536,55 @@ impl AbroMux {
         let Some(g) = app.read(cx).groups.iter().find(|g| g.id == gid) else {
             return menu;
         };
-        let (color, collapsed) = (g.color, g.collapsed);
-        let (up, down) = {
+        let (color, collapsed, parent, cleanup) = (g.color, g.collapsed, g.parent, g.cleanup);
+        // The groups it can go in.
+        let targets: Vec<(usize, String)> = {
             let app = app.read(cx);
-            workspace::group_can_move(&app.workspaces, &app.groups, gid)
+            app.groups_listed()
+                .into_iter()
+                .filter(|(id, _)| {
+                    let to = Place::Last(Some(*id));
+                    workspace::fits(&app.workspaces, &app.groups, Row::Group(gid), to)
+                })
+                .collect()
+        };
+        let move_menu = {
+            let this = this.clone();
+            move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                let go = |to: Option<usize>| {
+                    let this = this.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        this.update(cx, |this, cx| {
+                            this.place(Row::Group(gid), Place::Last(to), cx);
+                        })
+                        .ok();
+                    }
+                };
+                menu = menu.item(
+                    PopupMenuItem::new("Top Level")
+                        .checked(parent.is_none())
+                        .on_click(go(None)),
+                );
+                if !targets.is_empty() {
+                    menu = menu.separator();
+                }
+                for (id, label) in &targets {
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(parent == Some(*id))
+                            .on_click(go(Some(*id))),
+                    );
+                }
+                menu
+            }
+        };
+        let (up, down, empty) = {
+            let app = app.read(cx);
+            let can = |down| {
+                workspace::nudged(&app.workspaces, &app.groups, Row::Group(gid), down).is_some()
+            };
+            let empty = workspace::rows_in(&app.workspaces, &app.groups, Some(gid)).is_empty();
+            (can(false), can(true), empty)
         };
         let act = |f: fn(&mut AbroMux, usize, &mut Window, &mut Context<AbroMux>)| {
             let this = this.clone();
@@ -1098,6 +1608,13 @@ impl AbroMux {
             PopupMenuItem::new("New Workspace in Group")
                 .on_click(act(|t, g, w, cx| t.new_workspace_in_group(g, w, cx))),
         )
+        .when(!cleanup, |m| {
+            m.item(
+                PopupMenuItem::new("New Group Inside").on_click(act(|t, g, w, cx| {
+                    t.start_new_group(Place::First(Some(g)), w, cx)
+                })),
+            )
+        })
         .item(
             PopupMenuItem::new("Rename Group…")
                 .on_click(act(|t, g, w, cx| t.start_group_rename(g, w, cx))),
@@ -1110,32 +1627,85 @@ impl AbroMux {
                 .on_click(act(|t, g, _, cx| t.toggle_group(g, cx))),
         )
         .separator()
+        .when(!cleanup, |m| {
+            m.submenu("Move to Group", window, cx, move_menu)
+        })
         .item(
             PopupMenuItem::new("Move Up")
                 .disabled(!up)
-                .on_click(act(|t, g, _, cx| t.move_group(g, GroupMove::Up, cx))),
+                .on_click(act(|t, g, _, cx| t.nudge(Row::Group(g), false, cx))),
         )
         .item(
             PopupMenuItem::new("Move Down")
                 .disabled(!down)
-                .on_click(act(|t, g, _, cx| t.move_group(g, GroupMove::Down, cx))),
+                .on_click(act(|t, g, _, cx| t.nudge(Row::Group(g), true, cx))),
         )
         .item(
             PopupMenuItem::new("Move to Top")
                 .disabled(!up)
-                .on_click(act(|t, g, _, cx| t.move_group(g, GroupMove::Top, cx))),
+                .on_click(act(|t, g, _, cx| t.group_to_end(g, false, cx))),
         )
         .item(
             PopupMenuItem::new("Move to Bottom")
                 .disabled(!down)
-                .on_click(act(|t, g, _, cx| t.move_group(g, GroupMove::Bottom, cx))),
+                .on_click(act(|t, g, _, cx| t.group_to_end(g, true, cx))),
         )
         .separator()
-        .item(PopupMenuItem::new("Ungroup").on_click(act(|t, g, _, cx| t.ungroup(g, cx))))
         .item(
-            PopupMenuItem::new("Close Workspaces in Group")
-                .on_click(act(|t, g, w, cx| t.close_group(g, w, cx))),
+            PopupMenuItem::new("Ungroup")
+                .disabled(empty)
+                .on_click(act(|t, g, _, cx| t.ungroup(g, cx))),
         )
+        .item(
+            PopupMenuItem::new(if empty {
+                "Delete Group"
+            } else {
+                "Delete Group…"
+            })
+            .on_click(act(|t, g, w, cx| t.delete_group(g, w, cx))),
+        )
+    }
+
+    /// The menu of the sidebar's empty space.
+    fn list_menu(this: WeakEntity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let none = this
+            .upgrade()
+            .is_none_or(|app| app.read(cx).groups.is_empty());
+        let act = |f: fn(&mut AbroMux, &mut Window, &mut Context<AbroMux>)| {
+            let this = this.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                this.update(cx, |this, cx| f(this, window, cx)).ok();
+            }
+        };
+        menu.item(
+            PopupMenuItem::new("New Workspace").on_click(act(|t, w, cx| {
+                t.place_next = Some(Place::Last(None));
+                t.new_workspace_here(w, cx)
+            })),
+        )
+        .item(
+            PopupMenuItem::new("New Group")
+                .on_click(act(|t, w, cx| t.start_new_group(Place::Last(None), w, cx))),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Collapse All")
+                .disabled(none)
+                .on_click(act(|t, _, cx| t.fold_all(true, cx))),
+        )
+        .item(
+            PopupMenuItem::new("Expand All")
+                .disabled(none)
+                .on_click(act(|t, _, cx| t.fold_all(false, cx))),
+        )
+    }
+
+    /// Group `group` to the top or bottom of the group it's in.
+    fn group_to_end(&mut self, group: usize, bottom: bool, cx: &mut Context<Self>) {
+        let row = Row::Group(group);
+        let parent = workspace::parent_of(&self.workspaces, &self.groups, row);
+        let to = if bottom { Place::Last } else { Place::First };
+        self.place(row, to(parent), cx);
     }
 
     /// Close every workspace but `index`.
@@ -1165,7 +1735,7 @@ impl AbroMux {
         let ids: Vec<usize> = self
             .workspaces
             .iter()
-            .filter(|w| w.group == Some(group))
+            .filter(|w| workspace::in_group(&self.groups, w, group))
             .map(|w| w.id)
             .collect();
         for id in ids {
@@ -1178,96 +1748,70 @@ impl AbroMux {
     // ---- rendering ------------------------------------------------------
 
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let shown = self.shown_rows();
+        let sizes: Vec<(Row, usize, f32)> = shown
+            .iter()
+            .map(|r| (r.row, r.depth, self.row_height(r.row)))
+            .collect();
+        self.anim.row_tops.borrow_mut().track(
+            &sizes,
+            !self.anim.folding.is_empty(),
+            crate::motion::current(crate::motion::Kind::Glide, cx),
+        );
+        let drop = self.row_drop.filter(|_| cx.has_active_drag());
+        // Whether row `i` is `row` or in it.
+        let within = |i: usize, row: Row| {
+            shown[i].row == row || matches!(row, Row::Group(g) if shown[i].path.contains(&g))
+        };
         let mut rows: Vec<AnyElement> = vec![];
+        let mut held = None;
         // The selected workspace's row, to scroll into view when asked.
         let mut active_row = None;
-        let mut prev_group = None;
-        for (i, ws) in self.workspaces.iter().enumerate() {
-            if ws.group != prev_group
-                && let Some(g) = ws
-                    .group
-                    .and_then(|g| self.groups.iter().find(|x| x.id == g))
-            {
-                rows.push(self.render_group_header(g, cx));
-            }
-            prev_group = ws.group;
-            let folded = ws
-                .group
-                .and_then(|g| self.groups.iter().find(|x| x.id == g))
-                .is_some_and(|g| g.collapsed);
-            // A folded group still shows its selected workspace. Its other
-            // rows shrink away as it folds and grow back as it unfolds.
-            let fold = ws
-                .group
-                .and_then(|g| self.anim.folding.get(&g).copied())
-                .filter(|_| i != self.active);
-            if !folded || i == self.active || fold.is_some() {
-                let row = self.render_workspace_row(i, ws, cx);
-                let (id, heights) = (ws.id, self.anim.row_heights.clone());
-                let measured = {
-                    let heights = heights.clone();
-                    div()
-                        .flex_none()
-                        .relative()
-                        .child(
-                            canvas(
-                                move |b, _, _| {
-                                    heights.borrow_mut().insert(id, b.size.height);
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .size_full(),
-                        )
-                        .child(row)
-                };
-                rows.push(match fold {
-                    Some((folding, n, m)) => {
-                        let shown = move |t: f32| if folding { 1. - t } else { t };
-                        let key = ElementId::Name(format!("fold-{n}-{id}").into());
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(measured)
-                            .with_animation(key, m.animation(), move |d, t| {
-                                let p = shown(t);
-                                // First frame of a group that started collapsed:
-                                // hide at 0px while `measured` records its height
-                                // for the next frame.
-                                match heights.borrow().get(&id).copied() {
-                                    Some(h) => d.h(h * p).mt(px(-2. * (1. - p))).opacity(p),
-                                    None if !folding => d.h(px(0.)).mt(px(-2.)).opacity(0.),
-                                    None => d.opacity(p),
-                                }
-                            })
-                            .into_any_element()
-                    }
-                    None => measured.into_any_element(),
-                });
-            }
-            if i == self.active {
-                active_row = Some(rows.len() - 1);
-                if let Some(links) = self.render_links(i, cx) {
-                    // A group dropped on the pinned links lands as if on
-                    // their workspace's row.
-                    let id = ws.id;
-                    rows.push(
-                        div()
-                            .id(("ws-links", id))
-                            .rounded(px(6.))
-                            .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-                            .on_drop(cx.listener(move |this, d: &DraggedGroup, _, cx| {
-                                if let Some(onto) = this.ws_index(id) {
-                                    this.drop_group(d.id, onto, cx);
-                                }
-                            }))
-                            .child(links)
-                            .into_any_element(),
-                    );
+        for (i, r) in shown.iter().enumerate() {
+            // The one in hand is drawn under the pointer, so not set in.
+            let depth = if self.holds(r.row) { 0 } else { r.depth };
+            let (content, fold) = match r.row {
+                Row::Group(id) => {
+                    let Some(g) = self.groups.iter().find(|g| g.id == id) else {
+                        continue;
+                    };
+                    let header = self.render_group_header(g, depth, cx);
+                    (div().child(header), self.fold_of(&r.path))
                 }
-            }
+                Row::Workspace(id) => {
+                    let Some(wi) = self.ws_index(id) else {
+                        continue;
+                    };
+                    let row = self.render_workspace_row(wi, &self.workspaces[wi], depth, cx);
+                    if wi == self.active {
+                        active_row = Some(rows.len());
+                        let links = self.render_links(wi, depth, cx);
+                        let d = div().child(row);
+                        (
+                            d.children(links.map(|l| div().mt(px(ROW_GAP)).child(l))),
+                            None,
+                        )
+                    } else {
+                        (div().child(row), self.fold_of(&r.path))
+                    }
+                }
+            };
+            // Where it would land is a gap as tall as it is.
+            let content = if self.holds(r.row) {
+                held = Some(self.held_row(content.into_any_element()));
+                div().h(px(self.row_height(r.row)))
+            } else {
+                content
+            };
+            // A folded group about to take it in is lit.
+            let lit = match drop {
+                Some(Place::First(Some(g))) if within(i, Row::Group(g)) => {
+                    let depth = shown.iter().find(|r| r.row == Row::Group(g));
+                    depth.map(|r| r.depth)
+                }
+                _ => None,
+            };
+            rows.push(self.tree_row(r, fold, lit, content.into_any_element()));
         }
         if let Some(row) = active_row
             && self.reveal_active.take()
@@ -1291,6 +1835,15 @@ impl AbroMux {
             .border_r_1()
             .border_color(rgb(pal().border))
             .when_some(tint, |d, t| d.child(div().absolute().inset_0().bg(t)))
+            // A drag is followed here for the whole list, so it lands
+            // somewhere sensible between rows and beyond them too.
+            .when(!self.activity_open, |d| {
+                d.on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DraggedRow>, _, cx| {
+                    let held = ev.drag(cx).clone();
+                    this.drag_row_to(&held, ev.event.position, cx);
+                }))
+                .on_drop(cx.listener(|this, d: &DraggedRow, _, cx| this.drop_row(d.row, cx)))
+            })
             .child(
                 // Titlebar row: traffic lights live on the left.
                 div()
@@ -1304,29 +1857,6 @@ impl AbroMux {
                     .on_mouse_down(MouseButton::Left, |ev, window, _| {
                         titlebar::drag_or_zoom(ev, window)
                     })
-                    // A group or workspace dropped above the first row goes
-                    // to the top of the list.
-                    .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-                    .on_drop(cx.listener(|this, d: &DraggedGroup, _, cx| {
-                        this.move_group(d.id, GroupMove::Top, cx);
-                    }))
-                    .on_drag_move(cx.listener(
-                        |this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| {
-                            if ev.bounds.contains(&ev.event.position) && this.ws_drop.is_some() {
-                                this.ws_drop = None;
-                                cx.notify();
-                            }
-                        },
-                    ))
-                    .drag_over::<DraggedWorkspace>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-                    .on_drop(cx.listener(|this, d: &DraggedWorkspace, _, cx| {
-                        this.ws_drop = None;
-                        if let Some(from) = this.ws_index(d.id) {
-                            this.rearrange(cx, |ws, groups| {
-                                workspace::move_workspace(ws, groups, from, 0, None)
-                            });
-                        }
-                    }))
                     // Hide while sliding out (the pane titlebar already shows
                     // them, and these would pass under the traffic lights);
                     // fade in on macOS as they clear the traffic lights.
@@ -1335,14 +1865,18 @@ impl AbroMux {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .children(self.fold_buttons(cx))
                             .children(self.titlebar_buttons(cx));
                         let w = self.sidebar_width;
+                        // How wide the sidebar is once they're clear of them.
+                        let clear = if self.has_fold_buttons() { 206. } else { 150. };
+                        let fade = (w - clear).clamp(1., 30.);
                         match self.anim.sidebar {
                             Some((true, n, m)) if abromux_platform::MACOS => {
                                 d.child(buttons.with_animation(
                                     ("sidebar-buttons-in", n),
                                     m.animation(),
-                                    move |d, t| d.opacity(((w * t - 150.) / 30.).clamp(0., 1.)),
+                                    move |d, t| d.opacity(((w * t - clear) / fade).clamp(0., 1.)),
                                 ))
                             }
                             _ => d.child(buttons),
@@ -1363,88 +1897,80 @@ impl AbroMux {
                         .gap(px(2.))
                         .pb_2()
                         .children(rows)
-                        // The space below the last row: a group or workspace
-                        // dropped here goes to the end of the list, and a tab
-                        // dropped here becomes a new workspace.
+                        // The space below the last row, with its own menu: a
+                        // tab dropped here becomes a new workspace.
                         .child(
                             div()
-                                .id("sidebar-end")
+                                .id("sidebar-end-menu")
                                 .flex_1()
-                                .min_h(px(24.))
-                                .mx(px(8.))
-                                .rounded(px(6.))
-                                .when(self.tab_over_new_ws && cx.has_active_drag(), |d| {
-                                    d.min_h(px(36.))
-                                        .flex()
-                                        .justify_center()
-                                        .pt(px(10.))
-                                        .border_1()
-                                        .border_dashed()
-                                        .border_color(rgb(pal().accent))
-                                        .text_size(px(12.))
-                                        .text_color(rgb(pal().text))
-                                        .child(
-                                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .id("sidebar-end")
+                                        .flex_1()
+                                        .min_h(px(24.))
+                                        .mx(px(8.))
+                                        .rounded(px(6.))
+                                        .when(self.tab_over_new_ws && cx.has_active_drag(), |d| {
+                                            d.min_h(px(36.))
                                                 .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .h(px(16.))
+                                                .justify_center()
+                                                .pt(px(10.))
+                                                .border_1()
+                                                .border_dashed()
+                                                .border_color(rgb(pal().accent))
+                                                .text_size(px(12.))
+                                                .text_color(rgb(pal().text))
                                                 .child(
-                                                    icon("plus")
-                                                        .size(px(12.))
-                                                        .text_color(rgb(pal().accent)),
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .h(px(16.))
+                                                        .child(
+                                                            icon("plus")
+                                                                .size(px(12.))
+                                                                .text_color(rgb(pal().accent)),
+                                                        )
+                                                        .child("New workspace"),
                                                 )
-                                                .child("New workspace"),
-                                        )
-                                })
-                                .on_drag_move(cx.listener(
-                                    |this, ev: &DragMoveEvent<crate::DraggedTab>, _, cx| {
-                                        let over = ev.bounds.contains(&ev.event.position);
-                                        if this.tab_over_new_ws != over {
-                                            this.tab_over_new_ws = over;
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                                .drag_over::<crate::DraggedTab>(|d, _, _, _| {
-                                    d.bg(rgba(pal().drop_tint))
-                                })
-                                .on_drop(cx.listener(|this, d: &crate::DraggedTab, window, cx| {
-                                    this.tab_over_new_ws = false;
-                                    this.tab_drop = None;
-                                    if let Err(e) =
-                                        this.tab_to_new_workspace(d.sid, None, true, window, cx)
-                                    {
-                                        window.push_notification(
-                                            Notification::warning(e.to_string()),
-                                            cx,
-                                        );
-                                    }
-                                    cx.notify();
-                                }))
-                                .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-                                .on_drop(cx.listener(|this, d: &DraggedGroup, _, cx| {
-                                    this.move_group(d.id, GroupMove::Bottom, cx);
-                                }))
-                                .on_drag_move(cx.listener(
-                                    |this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| {
-                                        if ev.bounds.contains(&ev.event.position)
-                                            && this.ws_drop.is_some()
-                                        {
-                                            this.ws_drop = None;
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                                .drag_over::<DraggedWorkspace>(|d, _, _, _| {
-                                    d.bg(rgba(pal().drop_tint))
-                                })
-                                .on_drop(cx.listener(|this, d: &DraggedWorkspace, _, cx| {
-                                    this.ws_drop = None;
-                                    if let Some(from) = this.ws_index(d.id) {
-                                        this.drop_workspace_at_end(from, cx);
-                                    }
-                                })),
+                                        })
+                                        .on_drag_move(cx.listener(
+                                            |this, ev: &DragMoveEvent<crate::DraggedTab>, _, cx| {
+                                                let over = ev.bounds.contains(&ev.event.position);
+                                                if this.tab_over_new_ws != over {
+                                                    this.tab_over_new_ws = over;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .drag_over::<crate::DraggedTab>(|d, _, _, _| {
+                                            d.bg(rgba(pal().drop_tint))
+                                        })
+                                        .on_drop(cx.listener(
+                                            |this, d: &crate::DraggedTab, window, cx| {
+                                                this.tab_over_new_ws = false;
+                                                this.tab_drop = None;
+                                                if let Err(e) = this.tab_to_new_workspace(
+                                                    d.sid, None, true, window, cx,
+                                                ) {
+                                                    window.push_notification(
+                                                        Notification::warning(e.to_string()),
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .context_menu({
+                                            let this = cx.entity().downgrade();
+                                            move |menu, window, cx| {
+                                                crate::browser::track_menu(window, cx);
+                                                Self::list_menu(this.clone(), menu, cx)
+                                            }
+                                        }),
+                                ),
                         ),
                 )
             })
@@ -1464,6 +1990,7 @@ impl AbroMux {
                     .border_color(rgb(pal().border))
                     .child(p)
             }))
+            .children(held)
             .child(
                 // Drag the right edge to resize; double-click resets.
                 div()
@@ -1490,29 +2017,162 @@ impl AbroMux {
             .into_any_element()
     }
 
-    fn render_group_header(&self, g: &Group, cx: &mut Context<Self>) -> AnyElement {
+    fn is_folded(&self, group: usize) -> bool {
+        // One being dragged goes as its header alone.
+        self.holds(Row::Group(group)) || self.groups.iter().any(|g| g.id == group && g.collapsed)
+    }
+
+    /// Whether a row in the groups of `path` is out of sight: one of them is
+    /// folded, and done folding.
+    fn folded_away(&self, path: &[usize]) -> bool {
+        path.iter()
+            .any(|g| self.is_folded(*g) && !self.anim.folding.contains_key(g))
+    }
+
+    /// The fold a row in the groups of `path` moves with: the outermost
+    /// running.
+    fn fold_of(&self, path: &[usize]) -> Option<(bool, usize, Motion)> {
+        path.iter().find_map(|g| self.anim.folding.get(g).copied())
+    }
+
+    /// A sidebar row, with a line down from the header of each group it's in.
+    /// It's tinted `lit` groups in if a drop there goes in it. While a group
+    /// around it folds, it shrinks away, and grows back as it unfolds.
+    fn tree_row(
+        &self,
+        shown: &Shown,
+        fold: Option<(bool, usize, Motion)>,
+        lit: Option<usize>,
+        row: AnyElement,
+    ) -> AnyElement {
+        let key = shown.row;
+        let tops = self.anim.row_tops.borrow();
+        let across = tops
+            .glide
+            .as_ref()
+            .and_then(|g| g.dropped)
+            .filter(|(row, _)| *row == key)
+            .map(|(_, x)| x);
+        let glide = tops
+            .glide
+            .as_ref()
+            .and_then(|g| Some((g.n, g.motion, *g.from.get(&key)?)))
+            .filter(|(_, _, from)| across.is_some() || from.is_none_or(|d| d.abs() > 0.5));
+        // The row glides; the tree's lines are where they belong at once.
+        let row = match glide {
+            Some((n, m, from)) => {
+                let row = div().relative().child(row).with_animation(
+                    ElementId::Name(format!("glide-{n}-{key:?}").into()),
+                    m.animation(),
+                    move |d, t| match from {
+                        Some(from) => d
+                            .top(px(from * (1. - t)))
+                            .left(px(across.unwrap_or(0.) * (1. - t))),
+                        None => d.opacity(t),
+                    },
+                );
+                // The one just let go lands on top of the others.
+                if across.is_some() {
+                    deferred(row).into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            }
+            None => row,
+        };
+        drop(tops);
+        let heights = self.anim.row_heights.clone();
+        let measured = {
+            let heights = heights.clone();
+            div()
+                .flex_none()
+                .relative()
+                .child(
+                    canvas(
+                        move |b, _, _| {
+                            heights.borrow_mut().insert(key, b.size.height);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .when_some(lit, |d, depth| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(indent(depth))
+                            .right(px(8.))
+                            .top_0()
+                            .bottom(px(-ROW_GAP))
+                            .bg(rgba(pal().drop_tint)),
+                    )
+                })
+                .children((0..shown.depth.min(MAX_INDENTS)).map(|d| {
+                    div()
+                        .absolute()
+                        .left(indent(d) + px(10.))
+                        .top_0()
+                        // Over the gap to the next row.
+                        .bottom(px(-ROW_GAP))
+                        .w(px(1.))
+                        .bg(rgb(pal().border))
+                }))
+                .child(row)
+        };
+        if let Some((folding, n, m)) = fold {
+            let shown = move |t: f32| if folding { 1. - t } else { t };
+            return div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(measured)
+                .with_animation(
+                    ElementId::Name(format!("fold-{n}-{key:?}").into()),
+                    m.animation(),
+                    move |d, t| {
+                        let p = shown(t);
+                        // First frame of a group that started collapsed: hide
+                        // at 0px while `measured` records its height for the
+                        // next frame.
+                        match heights.borrow().get(&key).copied() {
+                            Some(h) => d.h(h * p).mt(px(-ROW_GAP * (1. - p))).opacity(p),
+                            None if !folding => d.h(px(0.)).mt(px(-ROW_GAP)).opacity(0.),
+                            None => d.opacity(p),
+                        }
+                    },
+                )
+                .into_any_element();
+        }
+        measured.into_any_element()
+    }
+
+    fn render_group_header(&self, g: &Group, depth: usize, cx: &mut Context<Self>) -> AnyElement {
         let gid = g.id;
-        let drop_above = self.ws_drop.is_some_and(|(t, after)| {
-            !after
-                && cx.has_active_drag()
-                && self
-                    .workspaces
-                    .iter()
-                    .find(|w| w.group == Some(gid))
-                    .map(|w| w.id)
-                    == Some(t)
-        });
         let z = cx.global::<Settings>().sidebar.font_size / 12.5;
-        let count = self
-            .workspaces
-            .iter()
-            .filter(|w| w.group == Some(gid))
-            .count();
-        let unread = self
-            .workspaces
-            .iter()
-            .filter(|w| w.group == Some(gid))
-            .any(|w| self.ws_unread(w));
+        let inside = || {
+            self.workspaces
+                .iter()
+                .filter(|w| workspace::in_group(&self.groups, w, gid))
+        };
+        let count = inside().count();
+        let unread = inside().any(|w| self.ws_unread(w));
+        // The chevron turns as the group folds.
+        let turned = |open: f32| Transformation::rotate(percentage(0.25 * open));
+        let chevron = icon("chevron-right")
+            .size(px(10. * z))
+            .text_color(rgb(pal().muted));
+        let chevron = match self.anim.folding.get(&gid).copied() {
+            Some((folding, n, m)) => chevron
+                .with_animation(("group-chevron", n), m.animation(), move |i, t| {
+                    i.with_transformation(turned(if folding { 1. - t } else { t }))
+                })
+                .into_any_element(),
+            None => chevron
+                .with_transformation(turned(if self.is_folded(gid) { 0. } else { 1. }))
+                .into_any_element(),
+        };
         let group: SharedString = format!("group-{gid}").into();
         let this = cx.entity().downgrade();
         let renaming = self
@@ -1524,22 +2184,8 @@ impl AbroMux {
             .id(("group", gid))
             .group(group.clone())
             .relative()
-            .mx(px(8.))
-            .mt(px(6.))
-            // Dropping above the group's first workspace lands outside the
-            // group, so the line shows above its header.
-            .when(drop_above, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(4.))
-                        .right(px(4.))
-                        .top(px(-4.))
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(rgb(pal().accent_bright)),
-                )
-            })
+            .mr(px(8.))
+            .ml(indent(depth))
             .px(px(6.))
             .py(px(4.))
             .rounded(px(6.))
@@ -1547,15 +2193,16 @@ impl AbroMux {
             .items_center()
             .gap(px(5.))
             .cursor_pointer()
-            .text_size(px(11. * z))
+            .text_size(px(12. * z))
+            .line_height(px(18. * z))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(g.color.map_or(rgb(pal().muted), rgb))
-            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                this.set_hover(HoverRow::Group(gid), *on, cx)
-            }))
+            .text_color(rgb(pal().text))
+            .on_hover(
+                cx.listener(move |this, on: &bool, _, cx| this.set_hover(Row::Group(gid), *on, cx)),
+            )
             .child(
                 self.hover_fades
-                    .apply(HoverRow::Group(gid), "group-hover-bg", hover_tint(6.)),
+                    .apply(Row::Group(gid), "group-hover-bg", hover_tint(6.)),
             )
             // On release, not press, so dragging the header doesn't fold
             // or unfold it (a drag cancels the click).
@@ -1563,38 +2210,31 @@ impl AbroMux {
                 this.toggle_group(gid, cx);
             }))
             .on_drag(
-                DraggedGroup {
-                    id: gid,
-                    name: g.name.clone().into(),
+                DraggedRow {
+                    row: Row::Group(gid),
+                    grip: Rc::default(),
                 },
-                |d, _, _, cx| cx.new(|_| d.clone()),
+                |d, grip, _, cx| {
+                    d.grip.set(grip);
+                    cx.new(|_| d.clone())
+                },
             )
-            .drag_over::<DraggedWorkspace>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-            .on_drop(cx.listener(move |this, d: &DraggedWorkspace, _, cx| {
-                if let Some(from) = this.ws_index(d.id) {
-                    this.drop_on_group(from, gid, cx);
-                }
-            }))
-            .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-            .on_drop(cx.listener(move |this, d: &DraggedGroup, _, cx| {
-                if let Some((start, _)) = group_span(&this.workspaces, gid) {
-                    this.drop_group(d.id, start, cx);
-                }
-            }))
+            .child(chevron)
             .child(
-                icon(if g.collapsed {
-                    "chevron-right"
+                icon(if self.is_folded(gid) {
+                    "folder"
                 } else {
-                    "chevron-down"
+                    "folder-open"
                 })
-                .size(px(10. * z))
-                .text_color(rgb(pal().muted)),
+                .size(px(13. * z))
+                .text_color(g.color.map_or(rgb(pal().muted), rgb)),
             )
             .child(match renaming {
                 Some(input) => div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(18.))
+                    .h(px(18. * z))
+                    .ml(px(-5.))
                     .px(px(4.))
                     .flex()
                     .items_center()
@@ -1608,6 +2248,9 @@ impl AbroMux {
                     .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
                             this.renaming_group = None;
+                            if let Some(g) = this.fresh_group.take() {
+                                this.drop_group(g, cx);
+                            }
                             this.focus_active(window, cx);
                             cx.notify();
                         }
@@ -1615,7 +2258,7 @@ impl AbroMux {
                     .child(
                         Input::new(&input)
                             .appearance(false)
-                            .text_size(px(11. * z))
+                            .text_size(px(12. * z))
                             .h_full()
                             .px_0()
                             .py_0(),
@@ -1625,7 +2268,7 @@ impl AbroMux {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(g.name.to_uppercase())
+                    .child(g.name.clone())
                     .into_any_element(),
             })
             .when(g.collapsed && unread, |d| {
@@ -1637,29 +2280,63 @@ impl AbroMux {
                         .bg(rgb(pal().accent_bright)),
                 )
             })
+            // The count, whose place the buttons take under the mouse.
             .child(
                 div()
+                    .relative()
                     .flex_none()
-                    .text_color(rgb(pal().muted))
-                    .font_weight(FontWeight::NORMAL)
-                    .child(count.to_string()),
-            )
-            .child(
-                self.hover_fades.apply(
-                    HoverRow::Group(gid),
-                    "group-new-fade",
-                    div()
-                        .id(("group-new", gid))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .p(px(2.))
-                        .hover(|s| s.bg(tint(0x22)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.new_workspace_in_group(gid, window, cx)
-                        }))
-                        .child(icon("plus").size(px(11. * z)).text_color(rgb(pal().muted))),
-                ),
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .min_w(px(38. * z))
+                    .h(px(18. * z))
+                    .when(count > 0, |d| {
+                        d.child(
+                            self.hover_fades.apply_inverse(
+                                Row::Group(gid),
+                                "group-count-fade",
+                                div()
+                                    .pr(px(3.))
+                                    .text_size(px(11. * z))
+                                    .text_color(rgb(pal().muted))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .child(count.to_string()),
+                            ),
+                        )
+                    })
+                    .child(
+                        self.hover_fades.apply(
+                            Row::Group(gid),
+                            "group-new-fade",
+                            div()
+                                .absolute()
+                                .right_0()
+                                .flex()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .when(!g.cleanup, |d| {
+                                    d.child(
+                                        header_button("group-new-group", gid, "folder-plus", z)
+                                            .tooltip(tip("New Group Inside"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.start_new_group(
+                                                    Place::First(Some(gid)),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    header_button("group-new", gid, "plus", z)
+                                        .tooltip(tip("New Workspace in Group"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.new_workspace_in_group(gid, window, cx)
+                                        })),
+                                ),
+                        ),
+                    ),
             )
             .context_menu(move |menu, window, cx| {
                 crate::browser::track_menu(window, cx);
@@ -1684,10 +2361,16 @@ impl AbroMux {
             }))
             .child(icon("x").size(px(11. * z)).text_color(color));
         self.hover_fades
-            .apply(HoverRow::Workspace(id), "ws-close-fade", button)
+            .apply(Row::Workspace(id), "ws-close-fade", button)
     }
 
-    fn render_workspace_row(&self, i: usize, ws: &Workspace, cx: &mut Context<Self>) -> AnyElement {
+    fn render_workspace_row(
+        &self,
+        i: usize,
+        ws: &Workspace,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let settings = cx.global::<Settings>();
         let sb = settings.sidebar.clone();
         let colors_selection = settings.workspace_colors.selection_color;
@@ -1842,36 +2525,28 @@ impl AbroMux {
         let id = ws.id;
         let this = cx.entity().downgrade();
         // Above a group's first workspace, the header draws the line.
-        let first_of_group =
-            ws.group.is_some() && (i == 0 || self.workspaces[i - 1].group != ws.group);
-        let drop_line = self
-            .ws_drop
-            .filter(|(t, after)| *t == id && cx.has_active_drag() && (*after || !first_of_group))
-            .map(|(_, after)| after);
-
         div()
             .id(("ws", ws.id))
             .group(group.clone())
             .relative()
             .when(away, |s| s.opacity(0.5))
-            .mx(px(8.))
+            .mr(px(8.))
             // A group's workspaces sit in from its header.
-            .when(ws.group.is_some(), |s| s.ml(px(GROUP_INDENT)))
+            .ml(indent(depth))
             .px(px(10.))
             .py(px(7.))
             .rounded(px(7.))
             .cursor_pointer()
             .when_some(bg, |s, bg| s.bg(bg))
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                this.set_hover(HoverRow::Workspace(id), *on, cx)
+                this.set_hover(Row::Workspace(id), *on, cx)
             }))
             // A filled row keeps its fill under the mouse.
             .when(!filled, |s| {
-                s.child(self.hover_fades.apply(
-                    HoverRow::Workspace(id),
-                    "ws-hover-bg",
-                    hover_tint(7.),
-                ))
+                s.child(
+                    self.hover_fades
+                        .apply(Row::Workspace(id), "ws-hover-bg", hover_tint(7.)),
+                )
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -1882,59 +2557,15 @@ impl AbroMux {
                 }),
             )
             .on_drag(
-                DraggedWorkspace {
-                    id,
-                    name: name.clone().into(),
+                DraggedRow {
+                    row: Row::Workspace(id),
+                    grip: Rc::default(),
                 },
-                |d, _, _, cx| cx.new(|_| d.clone()),
+                |d, grip, _, cx| {
+                    d.grip.set(grip);
+                    cx.new(|_| d.clone())
+                },
             )
-            // Where it would land shows as a line between rows: above this
-            // one over its top half, below it over the bottom half.
-            .on_drag_move(
-                cx.listener(move |this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| {
-                    if !ev.bounds.contains(&ev.event.position) {
-                        return;
-                    }
-                    let at = Some((id, ev.event.position.y > ev.bounds.center().y));
-                    if this.ws_drop != at {
-                        this.ws_drop = at;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_drop(cx.listener(move |this, d: &DraggedWorkspace, _, cx| {
-                let after = this
-                    .ws_drop
-                    .take()
-                    .is_some_and(|(t, after)| t == id && after);
-                if let (Some(from), Some(onto)) = (this.ws_index(d.id), this.ws_index(id)) {
-                    this.drop_workspace(from, onto, after, cx);
-                }
-            }))
-            .when_some(drop_line, |s, after| {
-                s.child(
-                    div()
-                        .absolute()
-                        .left(px(4.))
-                        .right(px(4.))
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(rgb(pal().accent_bright))
-                        .map(|d| {
-                            if after {
-                                d.bottom(px(-2.))
-                            } else {
-                                d.top(px(-2.))
-                            }
-                        }),
-                )
-            })
-            .drag_over::<DraggedGroup>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
-            .on_drop(cx.listener(move |this, d: &DraggedGroup, _, cx| {
-                if let Some(onto) = this.ws_index(id) {
-                    this.drop_group(d.id, onto, cx);
-                }
-            }))
             // A tab dropped on a workspace moves into it.
             .drag_over::<crate::DraggedTab>(|d, _, _, _| d.bg(rgba(pal().drop_tint)))
             .on_drop(cx.listener(move |this, d: &crate::DraggedTab, window, cx| {
@@ -2036,7 +2667,7 @@ impl AbroMux {
                                 .when(working, |d| {
                                     d.child(
                                         self.hover_fades.apply_inverse(
-                                            HoverRow::Workspace(id),
+                                            Row::Workspace(id),
                                             "ws-dots-fade",
                                             div()
                                                 .absolute()
@@ -2197,7 +2828,11 @@ impl AbroMux {
                 }))
             })
             .when_some(worktree_links.0, |s, jira_key| {
-                let issue = crate::jira::store(cx).read(cx).issues.get(&jira_key).cloned();
+                let issue = crate::jira::store(cx)
+                    .read(cx)
+                    .issues
+                    .get(&jira_key)
+                    .cloned();
                 let tip: SharedString = issue
                     .as_ref()
                     .and_then(|iss| iss.summary.as_ref())
@@ -2316,52 +2951,59 @@ impl AbroMux {
                     } else {
                         ("Open", rgba(0x10854814), rgb(0x108548))
                     };
-                    let pipe = (l.state == "opened").then_some(l.pipeline).flatten().and_then(|p| {
-                        let (ico, col) = match p.as_str() {
-                            "success" => (
-                                "check",
-                                if filled {
-                                    rgb(0xffffff)
-                                } else if dark {
-                                    rgb(0x35b597)
-                                } else {
-                                    rgb(0x108548)
-                                },
-                            ),
-                            "failed" => (
-                                "circle-x",
-                                if filled {
-                                    rgb(0xffffff)
-                                } else if dark {
-                                    rgb(0xfc7988)
-                                } else {
-                                    rgb(0xdd2b0e)
-                                },
-                            ),
-                            "running" => (
-                                "rotate-cw",
-                                if filled {
-                                    rgb(0xffffff)
-                                } else if dark {
-                                    rgb(0x63a6e9)
-                                } else {
-                                    rgb(0x1068bf)
-                                },
-                            ),
-                            "pending" | "created" | "preparing" | "waiting_for_resource" | "scheduled" => (
-                                "info",
-                                if filled {
-                                    rgb(0xffffff)
-                                } else if dark {
-                                    rgb(0xe9a03b)
-                                } else {
-                                    rgb(0xc17d10)
-                                },
-                            ),
-                            _ => return None,
-                        };
-                        Some(icon(ico).size(px(10. * z)).text_color(col))
-                    });
+                    let pipe = (l.state == "opened")
+                        .then_some(l.pipeline)
+                        .flatten()
+                        .and_then(|p| {
+                            let (ico, col) = match p.as_str() {
+                                "success" => (
+                                    "check",
+                                    if filled {
+                                        rgb(0xffffff)
+                                    } else if dark {
+                                        rgb(0x35b597)
+                                    } else {
+                                        rgb(0x108548)
+                                    },
+                                ),
+                                "failed" => (
+                                    "circle-x",
+                                    if filled {
+                                        rgb(0xffffff)
+                                    } else if dark {
+                                        rgb(0xfc7988)
+                                    } else {
+                                        rgb(0xdd2b0e)
+                                    },
+                                ),
+                                "running" => (
+                                    "rotate-cw",
+                                    if filled {
+                                        rgb(0xffffff)
+                                    } else if dark {
+                                        rgb(0x63a6e9)
+                                    } else {
+                                        rgb(0x1068bf)
+                                    },
+                                ),
+                                "pending"
+                                | "created"
+                                | "preparing"
+                                | "waiting_for_resource"
+                                | "scheduled" => (
+                                    "info",
+                                    if filled {
+                                        rgb(0xffffff)
+                                    } else if dark {
+                                        rgb(0xe9a03b)
+                                    } else {
+                                        rgb(0xc17d10)
+                                    },
+                                ),
+                                _ => return None,
+                            };
+                            Some(icon(ico).size(px(10. * z)).text_color(col))
+                        });
                     div()
                         .flex_none()
                         .flex()
@@ -2451,7 +3093,12 @@ impl<E: IntoElement> OwnId for E {}
 
 impl AbroMux {
     /// The selected workspace's pinned tabs, under its row in the sidebar.
-    pub(crate) fn render_links(&self, wi: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_links(
+        &self,
+        wi: usize,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let items = self.workspaces[wi].pinned_surfaces();
         if items.is_empty() || !cx.global::<Settings>().sidebar.show_links {
             return None;
@@ -2460,7 +3107,6 @@ impl AbroMux {
         let visible = self.visible_tabs(wi);
         let hints = self.hints == Some(Hints::Links);
         let ws = &self.workspaces[wi];
-        let grouped = ws.group.is_some();
         let mut rows: Vec<AnyElement> = vec![];
         for (i, (tab, hidden)) in items.into_iter().enumerate() {
             let id = tab.entity_id();
@@ -2567,8 +3213,8 @@ impl AbroMux {
         Some(
             div()
                 .id("links")
-                .mx(px(8.))
-                .when(grouped, |d| d.ml(px(8. + 18.)))
+                .mr(px(8.))
+                .ml(indent(depth) + px(if depth > 0 { 8. } else { 0. }))
                 .pl(px(10.))
                 .pb(px(4.))
                 .flex()
@@ -2577,6 +3223,21 @@ impl AbroMux {
                 .into_any_element(),
         )
     }
+}
+
+/// A small button in a group's header.
+fn header_button(id: &'static str, group: usize, name: &str, z: f32) -> Stateful<Div> {
+    div()
+        .id((id, group))
+        .flex_none()
+        .rounded(px(4.))
+        .p(px(3.))
+        .hover(|s| s.bg(tint(0x22)))
+        .child(icon(name).size(px(12. * z)).text_color(rgb(pal().muted)))
+}
+
+fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| gpui_component::tooltip::Tooltip::new(text).build(window, cx)
 }
 
 /// A row's hover tint, under its content, so it can fade.
@@ -2594,11 +3255,11 @@ fn hover_tint(radius: f32) -> Div {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in.
-    use super::{HoverFades, HoverRow, short_path};
+    use super::{HoverFades, Row, short_path};
 
     #[test]
     fn hover_fade_turns_back_from_where_it_was() {
-        let row = HoverRow::Workspace(1);
+        let row = Row::Workspace(1);
         let mut fades = HoverFades::default();
         // Leaving a row that never faded in starts nothing.
         assert!(!fades.set(row, false));
